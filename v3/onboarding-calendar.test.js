@@ -656,3 +656,196 @@ test('a blocked pop-up and a refused Google account show in the calendar card; a
   assert.equal(calendarLine(taken).textContent, '')
   assert.equal(taken.calendarCard.querySelectorAll('[data-calls-step-output="calendar-error"]').length, 1, 'the line is reused')
 })
+
+// Build Profile hours on reload (Kaeser round 4, BP1, 2026-11-30).
+const DRAFT_KEY = 'starters-build-profile-hours:mem_onb03'
+const SAVED_ITEMS = { general: { days: [1, 3], start: '10:00', end: '14:00', defaultDays: [1, 3] } }
+
+function fire(node, type) {
+  const event = { type, target: node, preventDefault() {}, stopImmediatePropagation() {} }
+  const chain = []
+  for (let n = node; n; n = n.parent) chain.push(n)
+  for (const n of chain.slice().reverse()) for (const l of n.listeners) if (l.type === type && l.capture) l.fn(event)
+  for (const n of chain) for (const l of n.listeners) if (l.type === type && !l.capture) l.fn(event)
+}
+
+function makeHoursPage({ path = '/build-profile/consult-test', starter, storage, ensureStatus } = {}) {
+  const page = makeBuildPage({ path })
+  const fetch = page.win.fetch
+  page.win.fetch = (url, options) => {
+    if (url === STARTER && starter) {
+      page.calls.push({ url, body: JSON.parse(options.body) })
+      return Promise.resolve(response(200, starter))
+    }
+    if (url === ENSURE && ensureStatus) {
+      page.calls.push({ url, body: JSON.parse(options.body) })
+      return Promise.resolve(response(ensureStatus, {}))
+    }
+    return fetch(url, options)
+  }
+  if (storage) page.win.localStorage = storage
+  const day = new Node({ 'data-day': '5', tag: 'button' })
+  const availability = new Node({ 'data-calls-step-element': 'availability' }, [day])
+  page.connect.parent.appendChild(availability)
+  const editor = page.win.StarterProfileCallsStep.editorFor()
+  const loads = []
+  let current = { timezone: 'Asia/Manila', days: [1, 2], windows: [{ start: '9:00 AM', end: '12:00 PM' }], extra: null }
+  editor.read = () => current
+  editor.load = (state) => { loads.push(state); current = { ...current, ...state } }
+  editor.validate = () => ''
+  return { ...page, day, loads, edit(next) { current = next; fire(day, 'click') } }
+}
+
+const EDITED = { timezone: 'Europe/London', days: [5], windows: [{ start: '1:00 PM', end: '3:00 PM' }], extra: null }
+const savedStarter = () => ({ timezone: 'America/New_York', availability: { manager: 'platform', items: SAVED_ITEMS } })
+
+test('Build Profile reload fills the editor with the saved hours and marks them saved', async () => {
+  const page = makeHoursPage({ starter: savedStarter() })
+  createController(page.win).mount()
+  await settle()
+  assert.equal(page.loads.length, 1)
+  assert.deepEqual(page.loads[0].days, [1, 3])
+  assert.deepEqual(page.loads[0].windows, [{ start: '10:00', end: '14:00' }])
+  assert.equal(page.loads[0].timezone, 'America/New_York')
+  assert.ok(page.statuses.some((s) => s.hoursSaved === true))
+  assert.equal(page.calls.filter((c) => c.url === STARTER).length, 1, 'one starter read serves status and hours')
+})
+
+test('Build Profile with no saved hours keeps the authored defaults', async () => {
+  const page = makeHoursPage({ starter: { availability: null } })
+  createController(page.win).mount()
+  await settle()
+  assert.deepEqual(page.loads, [])
+  assert.equal(page.statuses.some((s) => s.hoursSaved === true), false)
+})
+
+test('an hours edit is kept as a draft and a reload before Continue shows it, not the saved hours', async () => {
+  const first = makeHoursPage({ starter: savedStarter() })
+  createController(first.win).mount()
+  await settle()
+  first.edit(EDITED)
+  await settle()
+  assert.deepEqual(JSON.parse(first.storage.get(DRAFT_KEY)).hours, EDITED)
+  assert.equal(first.calls.some((c) => c.url === ENSURE), false, 'a draft is not a save')
+
+  const reload = makeHoursPage({ starter: savedStarter(), storage: first.win.localStorage })
+  createController(reload.win).mount()
+  await settle()
+  assert.deepEqual(reload.loads, [EDITED])
+  assert.equal(reload.statuses.some((s) => s.hoursSaved === true), false)
+})
+
+test('Continue saves the hours and removes the draft', async () => {
+  const page = makeHoursPage({ starter: savedStarter() })
+  createController(page.win).mount()
+  await settle()
+  page.edit(EDITED)
+  await settle()
+  assert.ok(page.storage.has(DRAFT_KEY))
+  page.nextBtn.click()
+  await settle()
+  assert.equal(page.calls.filter((c) => c.url === ENSURE).length, 1)
+  // the fake form logs every other click (the day button) as 'back'
+  assert.deepEqual(page.formClicks.filter((c) => c === 'next'), ['next'])
+  assert.equal(page.storage.has(DRAFT_KEY), false)
+})
+
+test('Connect Google saves the hours and removes the draft', async () => {
+  const page = makeHoursPage({ starter: { availability: { manager: 'platform', items: {} } } })
+  createController(page.win).mount()
+  await settle()
+  page.edit(EDITED)
+  await settle()
+  page.connect.click()
+  await settle()
+  assert.equal(page.calls.filter((c) => c.url === ENSURE).length, 1)
+  assert.equal(page.storage.has(DRAFT_KEY), false)
+})
+
+test('a failed Continue keeps the draft', async () => {
+  const page = makeHoursPage({ starter: { availability: { manager: 'platform', items: {} } }, ensureStatus: 500 })
+  createController(page.win).mount()
+  await settle()
+  page.edit(EDITED)
+  await settle()
+  page.nextBtn.click()
+  await settle()
+  assert.equal(page.formClicks.includes('next'), false)
+  assert.ok(page.storage.has(DRAFT_KEY))
+})
+
+test('an edit made before the saved hours arrive is not overwritten by the load', async () => {
+  const page = makeHoursPage({ starter: savedStarter() })
+  createController(page.win).mount()
+  page.edit(EDITED)
+  await settle()
+  assert.deepEqual(page.loads, [])
+  assert.deepEqual(JSON.parse(page.storage.get(DRAFT_KEY)).hours, EDITED)
+})
+
+function holdStarterRead(page) {
+  const fetch = page.win.fetch
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  page.win.fetch = (url, options) => (url === STARTER ? gate.then(() => fetch(url, options)) : fetch(url, options))
+  return release
+}
+
+test('a click that changes nothing before the saved hours arrive still lets them load and keeps no draft', async () => {
+  const page = makeHoursPage({ starter: savedStarter() })
+  const release = holdStarterRead(page)
+  createController(page.win).mount()
+  fire(page.day, 'click')
+  await settle()
+  assert.equal(page.storage.has(DRAFT_KEY), false)
+  release()
+  await settle()
+  assert.equal(page.loads.length, 1)
+  assert.deepEqual(page.loads[0].days, [1, 3])
+  assert.ok(page.statuses.some((s) => s.hoursSaved === true))
+  fire(page.day, 'click')
+  await settle()
+  assert.equal(page.storage.has(DRAFT_KEY), false, 'a no-op click after the load writes nothing')
+})
+
+test('a real edit still inside the draft delay when the saved hours arrive is kept', async () => {
+  const page = makeHoursPage({ starter: savedStarter() })
+  const setTimeout = page.win.setTimeout
+  page.win.setTimeout = (fn, ms) => (ms === 300 ? 1 : setTimeout(fn, ms))
+  createController(page.win).mount()
+  page.edit(EDITED)
+  await settle()
+  assert.deepEqual(page.loads, [])
+  assert.deepEqual(JSON.parse(page.storage.get(DRAFT_KEY)).hours, EDITED)
+})
+
+test('a broken or old draft is ignored and the saved hours load', async () => {
+  const old = Date.now() - 31 * 24 * 60 * 60 * 1000
+  for (const stored of ['not json', JSON.stringify({ v: 1, at: Date.now(), hours: { days: 'x' } }),
+    JSON.stringify({ v: 1, at: old, hours: EDITED })]) {
+    const page = makeHoursPage({ starter: savedStarter() })
+    page.storage.set(DRAFT_KEY, stored)
+    createController(page.win).mount()
+    await settle()
+    assert.equal(page.loads.length, 1, stored.slice(0, 20))
+    assert.deepEqual(page.loads[0].days, [1, 3])
+  }
+})
+
+test('a draft belongs to one member: another member on this browser gets their own saved hours', async () => {
+  const page = makeHoursPage({ starter: savedStarter() })
+  page.storage.set('starters-build-profile-hours:mem_other', JSON.stringify({ v: 1, at: Date.now(), hours: EDITED }))
+  createController(page.win).mount()
+  await settle()
+  assert.deepEqual(page.loads[0].days, [1, 3])
+})
+
+test('onboarding v2 does not load hours or keep a Build Profile draft', async () => {
+  const page = makePage({ starter: { ...savedStarter(), nylas_grant_id: 'v-1' } })
+  const loads = []
+  page.win.StarterProfileCallsStep.editorFor().load = (s) => loads.push(s)
+  createController(page.win).mount()
+  await settle()
+  assert.deepEqual(loads, [])
+  assert.equal([...page.storage.keys()].some((k) => k.startsWith('starters-build-profile-hours:')), false)
+})

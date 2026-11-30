@@ -60,6 +60,10 @@
       : '[data-calls-step="root"][data-calls-step-context="onboarding"]'
   }
   const CONNECT = '[data-calls-step-action="connect-google"]'
+  const AVAILABILITY = '[data-calls-step-element="availability"]'
+  const HOURS_DRAFT_KEY = 'starters-build-profile-hours:'
+  const HOURS_DRAFT_DELAY_MS = 300
+  const HOURS_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
   const REQUEST_TIMEOUT_MS = 20000
   const SAVE_ERROR = 'We couldn’t save your availability. Please try again.'
   const GOOGLE_ERROR = 'We couldn’t connect your Google Calendar. Please try again.'
@@ -74,6 +78,20 @@
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
     return Boolean(win.document && win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+  }
+
+  // A stored hours draft must have the editor's read() shape before it is loaded.
+  function validDraftHours(hours) {
+    const time = function (value) { return typeof value === 'string' && value.length > 0 && value.length < 16 }
+    const dayList = function (list) {
+      return Array.isArray(list) && list.length <= 7 && list.every(function (day) { return Number.isInteger(Number(day)) && Number(day) >= 0 && Number(day) <= 6 })
+    }
+    if (!hours || typeof hours !== 'object') return false
+    if (typeof hours.timezone !== 'string' || !dayList(hours.days)) return false
+    if (!Array.isArray(hours.windows) || hours.windows.length > 24) return false
+    if (!hours.windows.every(function (window) { return window && time(window.start) && time(window.end) })) return false
+    if (hours.extra === null) return true
+    return Boolean(hours.extra && dayList(hours.extra.days) && time(hours.extra.start) && time(hours.extra.end))
   }
 
   // "9:00 AM" -> "09:00". Returns '' for anything else.
@@ -248,17 +266,112 @@
       return result
     }
 
+    function applyCalendarStatus(editor, starter) {
+      const google = Boolean(starter && starter.availability && starter.availability.manager === 'calendar' && starter.nylas_grant_id)
+      editor.setStatus({ calendar: google ? 'connected' : 'disconnected', email: google ? (starter.nylas_grant_email || '') : '' })
+      if (typeof settings.onCalendarStatus === 'function') settings.onCalendarStatus(google)
+      return google
+    }
+
     async function refreshStatus(editor) {
       try {
         const starter = await post(STARTER_PATH, { member_id: await memberId() })
-        const google = Boolean(starter && starter.availability && starter.availability.manager === 'calendar' && starter.nylas_grant_id)
-        editor.setStatus({ calendar: google ? 'connected' : 'disconnected', email: google ? (starter.nylas_grant_email || '') : '' })
-        if (typeof settings.onCalendarStatus === 'function') settings.onCalendarStatus(google)
-        return google
+        return applyCalendarStatus(editor, starter)
       } catch (error) {
         warn('calendar status read failed', error && error.message)
         return null
       }
+    }
+
+    // Build Profile hours on reload (Kaeser round 4, BP1, 2026-11-30). The
+    // step saved the hours only on Continue or Connect Google and never read
+    // them back, so a reload showed the authored defaults. Now:
+    //   - each hours edit is kept in this browser as a draft for this member
+    //     (localStorage, hours fields only) until a save succeeds;
+    //   - on load the draft fills the editor; with no draft, the saved hours
+    //     from starter/get_by_memberstack/v3 do (as Edit Profile v2 does).
+    // An edit made before the load finishes wins: the load then changes nothing.
+    function storage() {
+      try { return win.localStorage || null } catch (_error) { return null }
+    }
+
+    function readHoursDraft(id) {
+      const store = storage()
+      if (!store) return null
+      try {
+        const draft = JSON.parse(store.getItem(HOURS_DRAFT_KEY + id) || 'null')
+        if (!draft || draft.v !== 1 || !(Date.now() - draft.at < HOURS_DRAFT_MAX_AGE_MS)) return null
+        return validDraftHours(draft.hours) ? draft.hours : null
+      } catch (_error) {
+        return null
+      }
+    }
+
+    function writeHoursDraft(id, hours) {
+      const store = storage()
+      if (!store || !validDraftHours(hours)) return
+      try {
+        store.setItem(HOURS_DRAFT_KEY + id, JSON.stringify({ v: 1, at: Date.now(), hours }))
+      } catch (_error) { /* storage full or blocked: the reload shows saved hours */ }
+    }
+
+    function clearHoursDraft(root) {
+      const state = rootState(root)
+      if (state.draftTimer !== null) { win.clearTimeout(state.draftTimer); state.draftTimer = null }
+      if (!state.draftId) return
+      const store = storage()
+      try { if (store) store.removeItem(HOURS_DRAFT_KEY + state.draftId) } catch (_error) { /* ignore */ }
+    }
+
+    function keepHoursDraft(state, editor, idPromise) {
+      const hours = editor.read()
+      if (!state.touched && JSON.stringify(hours) === state.baseline) return false
+      state.touched = true
+      idPromise.then(function (id) { if (id) writeHoursDraft(id, hours) })
+      return true
+    }
+
+    function watchHoursDraft(root, editor, idPromise) {
+      const state = rootState(root)
+      const area = root.querySelector(AVAILABILITY) || root
+      state.baseline = JSON.stringify(editor.read())
+      const onEdit = function (event) {
+        if (!area.contains(event.target)) return
+        if (state.draftTimer !== null) win.clearTimeout(state.draftTimer)
+        state.draftTimer = win.setTimeout(function () {
+          state.draftTimer = null
+          keepHoursDraft(state, editor, idPromise)
+        }, HOURS_DRAFT_DELAY_MS)
+      }
+      // Capture phase: a Remove click detaches its row before bubbling ends, so
+      // the target is checked before the editor handles the click.
+      ;['click', 'input', 'change'].forEach(function (type) { root.addEventListener(type, onEdit, true) })
+    }
+
+    async function restoreBuildProfileHours(root, editor) {
+      const state = rootState(root)
+      const idPromise = memberId().catch(function () { return null })
+      watchHoursDraft(root, editor, idPromise)
+      const id = await idPromise
+      if (!id) return
+      state.draftId = id
+      let starter = null
+      try {
+        starter = await post(STARTER_PATH, { member_id: id })
+        applyCalendarStatus(editor, starter)
+      } catch (error) {
+        warn('calendar status read failed', error && error.message)
+      }
+      if (keepHoursDraft(state, editor, idPromise) || typeof editor.load !== 'function') return
+      const draft = readHoursDraft(id)
+      const parsed = !draft && starter && starter.availability ? fromItems(starter.availability.items) : null
+      const hours = draft || (parsed && parsed.hours)
+      if (!hours) return
+      const next = Object.assign({}, hours)
+      if (!draft && starter && starter.timezone) next.timezone = starter.timezone
+      editor.load(next)
+      state.baseline = JSON.stringify(editor.read())
+      if (!draft) editor.setStatus({ hoursSaved: true })
     }
 
     // Kaeser 2026-11-26 ("Connect calendar does nothing"): Google messages
@@ -329,6 +442,7 @@
         try {
           await save(editor)
           editor.setStatus({ hoursSaved: true })
+          clearHoursDraft(root)
           passThrough = true
           try { nextEl.click() } finally { passThrough = false }
         } catch (error) {
@@ -344,7 +458,7 @@
     }
 
     function rootState(root) {
-      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false })
+      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '' })
       return stepState.get(root)
     }
 
@@ -375,6 +489,7 @@
           try {
             await save(editor)
             editor.setStatus({ hoursSaved: true })
+            clearHoursDraft(root)
             const id = await memberId()
             const url = await googleConnect.start({ offerIntroCall: offerIntroCall(editor) })
             tab.location.replace(url)
@@ -457,7 +572,8 @@
         if (!editor) return
         if (wireStep(root, editor)) {
           count++
-          refreshStatus(editor)
+          if (BUILD_PROFILE_ROUTES.has(win.location.pathname.replace(/\/$/, ''))) restoreBuildProfileHours(root, editor)
+          else refreshStatus(editor)
         }
       })
       return count
