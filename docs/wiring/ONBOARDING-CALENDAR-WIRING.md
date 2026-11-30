@@ -18,7 +18,7 @@
   Next rule. Until 2026-11-16 the Paid row and the Stripe card were hidden and Next needed valid hours only.
 - Next: same #12047 save as onboarding, with `offer_intro_call` = the Free switch. Then the click reaches the
   multistep form.
-- Hours on reload (Kaeser round 4, BP1, 2026-11-30): each hours edit (inside
+- Hours on reload: each hours edit (inside
   `[data-calls-step-element="availability"]`) is kept in `localStorage` under
   `starters-build-profile-hours:<member id>` (hours fields only, 30-day limit) until Next or Connect Google
   saves. On load, one `starter/get_by_memberstack/v3` read sets the calendar status; then the draft, or with
