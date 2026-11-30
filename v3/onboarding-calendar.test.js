@@ -783,6 +783,42 @@ test('an edit made before the saved hours arrive is not overwritten by the load'
   assert.deepEqual(JSON.parse(page.storage.get(DRAFT_KEY)).hours, EDITED)
 })
 
+function holdStarterRead(page) {
+  const fetch = page.win.fetch
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  page.win.fetch = (url, options) => (url === STARTER ? gate.then(() => fetch(url, options)) : fetch(url, options))
+  return release
+}
+
+test('a click that changes nothing before the saved hours arrive still lets them load and keeps no draft', async () => {
+  const page = makeHoursPage({ starter: savedStarter() })
+  const release = holdStarterRead(page)
+  createController(page.win).mount()
+  fire(page.day, 'click')
+  await settle()
+  assert.equal(page.storage.has(DRAFT_KEY), false)
+  release()
+  await settle()
+  assert.equal(page.loads.length, 1)
+  assert.deepEqual(page.loads[0].days, [1, 3])
+  assert.ok(page.statuses.some((s) => s.hoursSaved === true))
+  fire(page.day, 'click')
+  await settle()
+  assert.equal(page.storage.has(DRAFT_KEY), false, 'a no-op click after the load writes nothing')
+})
+
+test('a real edit still inside the draft delay when the saved hours arrive is kept', async () => {
+  const page = makeHoursPage({ starter: savedStarter() })
+  const setTimeout = page.win.setTimeout
+  page.win.setTimeout = (fn, ms) => (ms === 300 ? 1 : setTimeout(fn, ms))
+  createController(page.win).mount()
+  page.edit(EDITED)
+  await settle()
+  assert.deepEqual(page.loads, [])
+  assert.deepEqual(JSON.parse(page.storage.get(DRAFT_KEY)).hours, EDITED)
+})
+
 test('a broken or old draft is ignored and the saved hours load', async () => {
   const old = Date.now() - 31 * 24 * 60 * 60 * 1000
   for (const stored of ['not json', JSON.stringify({ v: 1, at: Date.now(), hours: { days: 'x' } }),

@@ -323,16 +323,24 @@
       try { if (store) store.removeItem(HOURS_DRAFT_KEY + state.draftId) } catch (_error) { /* ignore */ }
     }
 
+    function keepHoursDraft(state, editor, idPromise) {
+      const hours = editor.read()
+      if (!state.touched && JSON.stringify(hours) === state.baseline) return false
+      state.touched = true
+      idPromise.then(function (id) { if (id) writeHoursDraft(id, hours) })
+      return true
+    }
+
     function watchHoursDraft(root, editor, idPromise) {
       const state = rootState(root)
       const area = root.querySelector(AVAILABILITY) || root
+      state.baseline = JSON.stringify(editor.read())
       const onEdit = function (event) {
         if (!area.contains(event.target)) return
-        state.touched = true
         if (state.draftTimer !== null) win.clearTimeout(state.draftTimer)
         state.draftTimer = win.setTimeout(function () {
           state.draftTimer = null
-          idPromise.then(function (id) { if (id) writeHoursDraft(id, editor.read()) })
+          keepHoursDraft(state, editor, idPromise)
         }, HOURS_DRAFT_DELAY_MS)
       }
       // Capture phase: a Remove click detaches its row before bubbling ends, so
@@ -354,7 +362,7 @@
       } catch (error) {
         warn('calendar status read failed', error && error.message)
       }
-      if (state.touched || typeof editor.load !== 'function') return
+      if (keepHoursDraft(state, editor, idPromise) || typeof editor.load !== 'function') return
       const draft = readHoursDraft(id)
       const parsed = !draft && starter && starter.availability ? fromItems(starter.availability.items) : null
       const hours = draft || (parsed && parsed.hours)
@@ -362,6 +370,7 @@
       const next = Object.assign({}, hours)
       if (!draft && starter && starter.timezone) next.timezone = starter.timezone
       editor.load(next)
+      state.baseline = JSON.stringify(editor.read())
       if (!draft) editor.setStatus({ hoursSaved: true })
     }
 
@@ -449,7 +458,7 @@
     }
 
     function rootState(root) {
-      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, touched: false, draftTimer: null, draftId: '' })
+      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '' })
       return stepState.get(root)
     }
 
