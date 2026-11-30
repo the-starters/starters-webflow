@@ -18,6 +18,12 @@
   Next rule. Until 2026-11-16 the Paid row and the Stripe card were hidden and Next needed valid hours only.
 - Next: same #12047 save as onboarding, with `offer_intro_call` = the Free switch. Then the click reaches the
   multistep form.
+- Hours on reload (Kaeser round 4, BP1, 2026-11-30): each hours edit (inside
+  `[data-calls-step-element="availability"]`) is kept in `localStorage` under
+  `starters-build-profile-hours:<member id>` (hours fields only, 30-day limit) until Next or Connect Google
+  saves. On load, one `starter/get_by_memberstack/v3` read sets the calendar status; then the draft, or with
+  no draft the saved hours (`fromItems`, plus the Starter's timezone), fill the editor. An edit made before
+  that read returns is kept and not overwritten. Onboarding v2 is unchanged.
 - Connect Google: same pop-up flow; `redirect_uri` = the Build Profile page, and the intent stores
   `offerIntroCall` so the return keeps the Free choice. The Build Profile paths must be on the #1456/#1457
   allowlist and the Nylas callback URIs before `calendar-google-connect.js` is pinned there (done
