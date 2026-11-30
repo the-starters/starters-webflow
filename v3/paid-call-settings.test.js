@@ -2705,6 +2705,34 @@ test('a sub-dollar published Paid rate uses native validation instead of failing
   assert.equal(result.dom.price.getAttribute('aria-invalid'), 'false')
 })
 
+test('the paid title takes up to 140 characters (Jai 2026-11-27)', async () => {
+  const result = load({
+    cardMode: true,
+    cardRadioNames: {
+      disabled: 'consulting-calls-paid',
+      enabled: 'consulting-calls-paid',
+    },
+    initial: canonical(),
+  })
+  await settle()
+  result.dom.enabled.checked = true
+  await result.dom.enabled.dispatch('change')
+  result.dom.price.value = '150'
+  result.dom.title.value = 'x'.repeat(141)
+  await result.dom.save.dispatch('click')
+  await settle()
+  assert.equal(result.calls.some((call) => call.method === 'POST'), false)
+  assert.equal(result.dom.title.validationMessage, 'Use a title between 3 and 140 characters.')
+
+  result.dom.title.value = 'x'.repeat(140)
+  await result.dom.title.dispatch('input')
+  await result.dom.save.dispatch('click')
+  await settle()
+  const upserts = result.calls.filter((call) => call.path === '/starter/paid-call-settings/upsert/v3')
+  assert.equal(upserts.length, 1)
+  assert.equal(upserts[0].body.title.length, 140)
+})
+
 test('a rejected rate never blocks turning published Paid calls off', async () => {
   const result = load({
     cardMode: true,

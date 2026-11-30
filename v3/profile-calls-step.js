@@ -15,6 +15,7 @@
   // card and reports through setStatus({ stripe }).
   const consultPaths = new Set(['/build-profile/consult-test', '/build-profile/consult'])
   const buildProfilePaths = new Set(['/build-profile/full-profile-test', '/build-profile/consult-test', '/build-profile/full-profile', '/build-profile/consult'])
+  const DESCRIPTION_MAX = 140
   const routes = new Set(['/starter-edit-profile-test', standalonePath, ...buildProfilePaths, ...onboardingPaths])
 
   // Staff-only on production until launch (JP 2026-11-09): a production host
@@ -182,7 +183,6 @@
     }
     const timeFields = Object.entries(defaults).map(([key, fallback]) => [get('input', key), fallback])
     if (timeFields.some(([field]) => !field)) return null
-    if (edit && paidDescription) paidDescription.maxLength = 80
     for (const [field, fallback] of timeFields) fillTimes(field, fallback)
     const template = source.cloneNode(true)
     for (const field of template.querySelectorAll('[id]')) field.removeAttribute('id')
@@ -462,6 +462,9 @@
     const free = services.find((service) => service.getAttribute('data-call-settings-service') === 'free')
     const freeToggle = free?.querySelector(enabledSelector)
     const freeDescription = free?.querySelector('[data-call-settings-input="description"]')
+    // Jai 2026-11-27: both call descriptions take 140 characters (the /hire
+    // limit). The authored maxlength is 60 or 80, so set it on every page mode.
+    for (const field of [freeDescription, paidDescription]) if (field) field.maxLength = DESCRIPTION_MAX
 
     function setTime(select, time) {
       const shown = to12h(time)

@@ -74,6 +74,8 @@
   const PAID_DURATION_MINUTES = 60
   // #5674 refuses more than 140 characters (B76); the markup limits input to 60.
   const FREE_DESCRIPTION_MAX = 140
+  // Jai 2026-11-27: the paid title takes 140 characters too (Xano #2925).
+  const PAID_TITLE_MAX = 140
   const COPY = {
     loadFailed: 'We couldn’t load your call settings. Reload the page to try again.',
     hoursFailed: 'We couldn’t save your availability. Please try again.',
@@ -82,7 +84,7 @@
     freeTooLong: 'Free call description must be 140 characters or fewer.',
     freeFailed: 'We couldn’t save your free call. Please try again.',
     paidFailed: 'We couldn’t save your paid call. Please try again.',
-    title: 'Use a title between 3 and 80 characters.',
+    title: 'Use a title between 3 and 140 characters.',
     price: 'Use a whole-dollar rate from $1 to $1,000.',
     calendar: 'To turn on paid calls, first connect your calendar and set your availability.',
     stripe: 'To turn on paid calls, connect Stripe on your dashboard first. Stripe sends call payments to you.',
@@ -137,7 +139,7 @@
   // Paid title + price from the form, or {error}.
   function paidIntent(titleValue, priceValue) {
     const title = String(titleValue || '').trim()
-    if (title.length < 3 || title.length > 80) return { error: COPY.title }
+    if (title.length < 3 || title.length > PAID_TITLE_MAX) return { error: COPY.title }
     const raw = String(priceValue || '').trim()
     const price = /^[0-9]+$/.test(raw) ? Number(raw) : NaN
     if (!Number.isSafeInteger(price) || price < 1 || price > 1000) return { error: COPY.price }
