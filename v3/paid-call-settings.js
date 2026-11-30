@@ -5,6 +5,8 @@
   // Xano is the only service authority. The DOM holds editable intent only;
   // every terminal state comes from starter/paid-call-settings/get/v3.
   const STAGING_HOST = 'the-starters-3-0.webflow.io'
+  // Jai 2026-11-27: the paid title takes 140 characters (Xano #2925 must allow it).
+  const PAID_TITLE_MAX = 140
   const PRODUCTION_HOSTS = new Set(['thestarters.com', 'www.thestarters.com'])
   const API_BASE = 'https://x08a-5ko8-jj1r.n7c.xano.io/api:tCpV3oqd'
   const CALL_SETTINGS_ROOT_SELECTOR = '[data-call-settings-service="paid"]'
@@ -112,7 +114,7 @@
     ) return null
     if (!Number.isSafeInteger(price) || price < 1 || price > 1000) return null
     const title = String(paid.title || '').trim()
-    if (title.length < 3 || title.length > 80) return null
+    if (title.length < 3 || title.length > PAID_TITLE_MAX) return null
     return { enabled: true, title: title, price_dollars: price }
   }
 
@@ -1349,8 +1351,8 @@
     const price = /^[0-9]+$/.test(rawPrice) ? Number(rawPrice) : NaN
     const duration = FIXED_DURATION_MINUTES
     clearFieldValidity()
-    if (title.length < 3 || title.length > 80) {
-      const message = 'Use a title between 3 and 80 characters.'
+    if (title.length < 3 || title.length > PAID_TITLE_MAX) {
+      const message = 'Use a title between 3 and 140 characters.'
       reportFieldInvalid(titleInput, message)
       throw new Error(message)
     }

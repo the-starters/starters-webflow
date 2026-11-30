@@ -45,7 +45,7 @@
       "company-autocomplete.js": { "path": "v3/build-profile/company-autocomplete.js", "bytes": 14773, "sha256": "92e8029557b57fa4f29fa218586988d1363f07eab008971327386bdb2427d1b3" },
       "work-dates.js": { "path": "v3/build-profile/work-dates.js", "bytes": 2700, "sha256": "4bf43605286b1f6dd796f8227a3f72e7c43aea5f41131f21bd78c283473002b6" },
       "company-experience-crud.js": { "path": "v3/build-profile/company-experience-crud.js", "bytes": 63292, "sha256": "e771061fbb8480cb18852b76dd5f54219f3abf2f622096afbe6788bb949a28a0" },
-      "field-counters.js": { "path": "v3/build-profile/field-counters.js", "bytes": 5140, "sha256": "2be0a4206b8ae51195f93a99b62fe083972ea7d4d84c2b3e5c3e720a025be737" },
+      "field-counters.js": { "path": "v3/build-profile/field-counters.js", "bytes": 6068, "sha256": "9fa4687ca8fff0ccf51edd215b58472aea14c5e1a4bdf34bd3d090de843e89aa" },
       "bio-editor.js": { "path": "v3/build-profile/bio-editor.js", "bytes": 12246, "sha256": "df9f20286ded40b99a04dfe9e9cae41a9737b351ef6e55dda0f7b346091082cc" },
       "grouped-selects.js": { "path": "v3/build-profile/grouped-selects.js", "bytes": 1649, "sha256": "9fc122b55ae5a0e40bbea47932fbb446d74de656d7818cc3744511adc0a8db22" }
     }

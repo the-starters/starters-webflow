@@ -491,7 +491,16 @@ test('Build Profile points invalid Call Settings copy at the exact authored fiel
   assert.equal(paid.requests.length, 0)
   assert.equal(paid.inputs['[name="paid-call-description"]'].focusCount, 1)
   assert.equal(paid.inputs['[name="paid-call-description"]'].reportValidityCount, 1)
-  assert.match(paid.inputs['[name="paid-call-description"]'].validationMessage, /between 3 and 80/)
+  assert.match(paid.inputs['[name="paid-call-description"]'].validationMessage, /between 3 and 140/)
+
+  // Jai 2026-11-27: a 140-character paid title passes, 141 is refused.
+  const longest = load({ 'paid-consulting-calls': 'yes', 'paid-call-description': 'x'.repeat(140), 'paid-call-rate': '250' })
+  await longest.submit.click()
+  assert.equal(longest.inputs['[name="paid-call-description"]'].reportValidityCount, 0)
+  const tooLong = load({ 'paid-consulting-calls': 'yes', 'paid-call-description': 'x'.repeat(141), 'paid-call-rate': '250' })
+  await tooLong.submit.click()
+  assert.equal(tooLong.requests.length, 0)
+  assert.equal(tooLong.inputs['[name="paid-call-description"]'].reportValidityCount, 1)
 })
 
 // A consult save persists Hourly_Rate 0 for the profile-inapplicable control, and

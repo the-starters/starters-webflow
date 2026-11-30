@@ -607,7 +607,7 @@ test('Paid on with a bad title or price shows the reason and writes nothing', as
   page.paidToggle.checked = true
   page.paidToggle.dispatch('change')
   await page.tick()
-  assert.equal(page.paidStatus.textContent, 'Use a title between 3 and 80 characters.')
+  assert.equal(page.paidStatus.textContent, 'Use a title between 3 and 140 characters.')
   page.title.value = 'Good title'
   page.price.value = '12.50'
   page.price.dispatch('change')
@@ -726,7 +726,9 @@ test('paidBlocker and paidIntent follow the dashboard card rules', () => {
   assert.deepEqual(paidIntent(' Call ', '1000'), { title: 'Call', price_cents: 100000, duration_minutes: 60 })
   assert.ok(paidIntent('Call', '0').error)
   assert.ok(paidIntent('Call', '1001').error)
-  assert.ok(paidIntent('x'.repeat(81), '5').error)
+  // Jai 2026-11-27: the paid title takes up to 140 characters.
+  assert.equal(paidIntent('x'.repeat(140), '5').title.length, 140)
+  assert.ok(paidIntent('x'.repeat(141), '5').error)
 })
 
 // ---- calendar ----

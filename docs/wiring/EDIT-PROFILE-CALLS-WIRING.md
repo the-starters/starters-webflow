@@ -58,10 +58,10 @@ Already authored:
 | --- | --- |
 | Free row | `[data-call-settings-service="free"]` |
 | Free switch | `input#free-consulting-calls[data-call-settings-input="enabled"]` (checkbox) |
-| Free description | `input#free-call-description[data-call-settings-input="description"]` (maxlength 60; the server limit is 140) |
+| Free description | `input#free-call-description[data-call-settings-input="description"]` (authored maxlength 60; `profile-calls-step.js` sets 140, the server limit) |
 | Paid row | `[data-call-settings-service="paid"]` |
 | Paid switch | `[data-call-settings-input="enabled"]` |
-| Paid title | `#paid-call-description[data-call-settings-input="title"]` (3 to 80 characters) |
+| Paid title | `#paid-call-description[data-call-settings-input="title"]` (3 to 140 characters; `profile-calls-step.js` sets maxlength 140) |
 | Paid price | `#paid-call-rate[data-call-settings-input="price"]` (whole dollars, 1 to 1000) |
 | Panels | `[data-call-settings-element="panel"]` in each row |
 | Hours | `[data-calls-step-element]` availability, days, windows, window, extra, extra-days, error, calendar, calendar-none, calendar-connecting, calendar-connected; `[data-calls-step-input]` timezone, window-start, window-end, extra-start, extra-end; outputs live-tag, timezone-now, calendar-tag, calendar-title, calendar-body; day buttons `[data-day]` |

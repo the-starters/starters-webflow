@@ -7,7 +7,7 @@
  * A counter group whose wrapper holds a `[data-editor-id]` element belongs to the
  * rich-text editor that renders it, not to this generic counter. See bio-editor.js.
  *
- * @release v1.59.312
+ * @release v1.59.312 (2026-11-30: live limit + max label)
  */
 	function counterFields(wrapper = null) {
 		const inputs = qsa(
@@ -34,9 +34,31 @@
 
 			const byWords = input.hasAttribute('count-by-words');
 
-			const maxLength = byWords
-				? Number(input.dataset.maxWords || 160)
-				: Number(input.maxLength || 80);
+			// Read the limit live: another controller can change maxlength after this
+			// runs (2026-11-30: the calls step sets 140 on both call descriptions).
+			function currentMax() {
+				if (byWords) return Number(input.dataset.maxWords || 160);
+				const max = Number(input.maxLength);
+				return max > 0 ? max : 80;
+			}
+
+			// The authored label is "<span class=count-input>00</span>/60". Keep the
+			// "/60" part equal to the real limit, else the counter reads "140/60".
+			function paintMax() {
+				// Word counters keep their authored label (/200, /300).
+				if (byWords) return;
+				const label = countSpan.nextSibling;
+				if (!label || label.nodeType !== 3) return;
+				if (!/^\s*\/\s*\d+\s*$/.test(label.nodeValue || '')) return;
+				label.nodeValue = '/' + currentMax();
+			}
+
+			if (!byWords && typeof MutationObserver === 'function') {
+				new MutationObserver(paintMax).observe(input, {
+					attributes: true,
+					attributeFilter: ['maxlength'],
+				});
+			}
 
 
 			function getCurrentCount(value) {
@@ -62,6 +84,7 @@
 				const currentLength = getCurrentCount(input.value);
 
 				countSpan.textContent = String(currentLength).padStart(2, '0');
+				paintMax();
 			}
 
 			function getSelectedTextLength() {
@@ -72,11 +95,11 @@
 			}
 
 			function wouldExceedCharLimit(nextValue) {
-				return nextValue.length > maxLength;
+				return nextValue.length > currentMax();
 			}
 
 			function wouldExceedWordLimit(nextValue) {
-				return countWords(nextValue) > maxLength;
+				return countWords(nextValue) > currentMax();
 			}
 
 			function getNextValue(insertedValue = '') {
@@ -133,7 +156,7 @@
 				const after = currentValue.slice(end);
 
 				if (!byWords) {
-					const availableLength = maxLength - (before.length + after.length);
+					const availableLength = currentMax() - (before.length + after.length);
 					if (availableLength <= 0) return;
 
 					const allowedPaste = pastedText.slice(0, availableLength);
@@ -144,7 +167,7 @@
 				} else {
 					const beforeWords = countWords(before);
 					const afterWords = countWords(after);
-					const availableWords = maxLength - beforeWords - afterWords;
+					const availableWords = currentMax() - beforeWords - afterWords;
 
 					if (availableWords <= 0) return;
 

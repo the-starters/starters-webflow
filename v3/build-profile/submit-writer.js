@@ -99,10 +99,11 @@
           if (paidEnabled) {
             const title = String(formData['paid-call-description'] || '').trim() || 'Paid Consultation Call';
             const rawRate = String(formData['paid-call-rate'] || '').trim();
-            if (title.length < 3 || title.length > 80) {
+            // Jai 2026-11-27: paid title takes 140 characters, same as the free description.
+            if (title.length < 3 || title.length > 140) {
               fieldError(
                 qs('[name="paid-call-description"]', form),
-                'Use a paid-call title between 3 and 80 characters.',
+                'Use a paid-call title between 3 and 140 characters.',
                 'PAID_CALL_TITLE_INVALID',
               );
             }

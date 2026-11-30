@@ -189,9 +189,18 @@ test('added window reports an error when no room remains', () => {
   assert.match(error.textContent, /No room for another window/)
 })
 
-test('paid call description allows 80 characters on Edit only', () => {
-  assert.equal(build().title.maxLength, 80)
+test('paid call description allows 140 characters on Edit (Jai 2026-11-27)', () => {
+  assert.equal(build().title.maxLength, 140)
   assert.equal(build('/build-profile/consult-test').api, null)
+})
+
+test('Build Profile sets 140 on the free and paid call descriptions (Jai 2026-11-27)', () => {
+  for (const path of ['/build-profile/full-profile-test', '/build-profile/consult-test']) {
+    const page = buildProfileStep(path)
+    assert.ok(page.api)
+    assert.equal(page.free.row.querySelector('[data-call-settings-input="description"]').maxLength, 140)
+    assert.equal(page.paid.row.querySelector('[data-call-settings-input="title"]').maxLength, 140)
+  }
 })
 
 test('standalone staging markup mounts without a step wrapper and blocks submit', () => {
@@ -229,7 +238,8 @@ function buildProfileStep(pathname, { freeOn = true, paidOn = false, wrapped = t
   }
   const free = service('free')
   const paid = service('paid', paidSwitch)
-  paid.row.appendChild(el('input', { 'data-call-settings-input': 'title' }))
+  free.row.appendChild(el('input', { 'data-call-settings-input': 'description', maxlength: '60' }))
+  paid.row.appendChild(el('input', { 'data-call-settings-input': 'title', maxlength: '80' }))
   paid.row.appendChild(el('input', { 'data-call-settings-input': 'price' }))
   paid.row.appendChild(el('select', { name: 'paid-call-duration' }))
   paid.row.appendChild(el('textarea', { name: 'paid-call-notes' }))

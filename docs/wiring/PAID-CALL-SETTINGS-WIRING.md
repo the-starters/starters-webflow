@@ -71,7 +71,7 @@ Use these attributes on existing native Webflow elements:
 | Save button wrapper | `data-paid-call-action` | `save` |
 | Disable button wrapper | `data-paid-call-action` | `disable` |
 
-The title must contain 3 to 80 characters. A legacy duration select can remain in Designer, but its
+The title must contain 3 to 140 characters. A legacy duration select can remain in Designer, but its
 value is ignored while the product duration is fixed. The rate field accepts whole US dollars from 1
 to 1000.
 
