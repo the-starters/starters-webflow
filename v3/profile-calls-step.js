@@ -232,7 +232,10 @@
     for (const zone of zones) {
       if (zone && ![...timezone.options].some((option) => option.value === zone)) addOption(timezone, zone)
     }
-    timezone.value = authored && zones.has(authored) ? authored : detected
+    // JP 2026-12-01 (Kaeser): start from the visitor's own time zone. The
+    // authored select holds one placeholder option (Manila), which made every
+    // new Starter default to Manila. A saved time zone still wins in load().
+    timezone.value = detected && zones.has(detected) ? detected : authored
 
     if (!extraDays.querySelector('[data-day]')) {
       for (const day of days.querySelectorAll('[data-day]')) {

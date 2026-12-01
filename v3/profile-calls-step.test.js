@@ -112,7 +112,7 @@ class FakeElement {
   }
 }
 
-function build(pathname = '/starter-edit-profile-test', context = 'edit') {
+function build(pathname = '/starter-edit-profile-test', context = 'edit', authoredZone = '') {
   const el = (tag, attrs, children) => new FakeElement(tag, attrs, children)
   const select = (kind, value) => el('select', { 'data-calls-step-input': kind, value })
   const row = (start, end) => el('div', { 'data-calls-step-element': 'window' }, [
@@ -129,7 +129,9 @@ function build(pathname = '/starter-edit-profile-test', context = 'edit') {
     el('div', { 'data-calls-step-element': 'extra-days' }),
     windows, addButton, error,
     el('div', { 'data-calls-step-element': 'extra', hidden: '' }, [select('extra-start', ''), select('extra-end', '')]),
-    select('timezone', ''),
+    authoredZone
+      ? el('select', { 'data-calls-step-input': 'timezone', value: authoredZone }, [el('option', { value: authoredZone })])
+      : select('timezone', ''),
     el('span', { 'data-calls-step-output': 'timezone-now' }),
     el('div', { 'data-call-settings-service': 'paid' }, [title]),
   ])
@@ -785,4 +787,33 @@ test('removing a day from the main hours hides the note and lets Additional days
   assert.equal(page.addExtra.disabled, false)
   page.addExtra.click()
   assert.equal(page.extra().hidden, false)
+})
+
+// JP 2026-12-01 (Kaeser): new Starters start in their own time zone, not the authored Manila placeholder.
+function inBrowserZone(zone, run) {
+  const Original = Intl.DateTimeFormat
+  Intl.DateTimeFormat = function (...args) {
+    const real = new Original(...args)
+    return {
+      resolvedOptions: () => ({ ...real.resolvedOptions(), timeZone: zone }),
+      format: (date) => real.format(date),
+      formatToParts: (date) => real.formatToParts(date),
+    }
+  }
+  try { return run() } finally { Intl.DateTimeFormat = Original }
+}
+
+test('with no saved time zone the editor starts in the browser time zone, not the authored Manila option', () => {
+  inBrowserZone('Asia/Dubai', () => {
+    const page = build('/starter-edit-profile-test', 'edit', 'Asia/Manila')
+    assert.equal(page.api.read().timezone, 'Asia/Dubai')
+  })
+})
+
+test('a saved time zone still wins over the browser time zone', () => {
+  inBrowserZone('Asia/Dubai', () => {
+    const page = build('/starter-edit-profile-test', 'edit', 'Asia/Manila')
+    page.api.load({ timezone: 'Asia/Manila' })
+    assert.equal(page.api.read().timezone, 'Asia/Manila')
+  })
 })
