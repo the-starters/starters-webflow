@@ -102,8 +102,11 @@
     allDaysNote.setAttribute('data-calls-step-output', 'extra-note')
     allDaysNote.setAttribute('role', 'status')
     if (clock.getAttribute('class')) allDaysNote.setAttribute('class', clock.getAttribute('class'))
-    allDaysNote.textContent = 'All 7 days are in your hours above. To set different hours for a day, remove that day above first.'
+    const allDaysText = 'All 7 days are in your hours above. To set different hours for a day, remove that day above first.'
+    const allDaysOpenText = 'All 7 days are in your hours above, so Additional days has no day left. Remove a day above, or remove Additional days.'
+    allDaysNote.textContent = allDaysText
     allDaysNote.hidden = true
+    allDaysNote.style.display = 'none'
     const noteAnchor = get('action', 'add-extra') || extra
     if (typeof noteAnchor.after === 'function') noteAnchor.after(allDaysNote)
     else noteAnchor.parentElement?.appendChild(allDaysNote)
@@ -365,7 +368,10 @@
         addExtra.style.cursor = full ? 'not-allowed' : ''
         addExtra.style.opacity = full ? '0.5' : ''
       }
+      // hidden plus an inline display: the copied class may set display itself.
       allDaysNote.hidden = !full
+      allDaysNote.style.display = full ? '' : 'none'
+      allDaysNote.textContent = extra.hidden ? allDaysText : allDaysOpenText
       error.textContent = validateHours(read())
       refreshClock()
       renderStatus()

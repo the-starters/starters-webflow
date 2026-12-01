@@ -755,7 +755,26 @@ test('with all 7 days the note says why, and Additional days does not open', () 
   assert.match(page.note().textContent, /All 7 days are in your hours above/)
   assert.equal(page.addExtra.disabled, true)
   assert.equal(page.addExtra.getAttribute('aria-disabled'), 'true')
+  assert.equal(page.note().style.display, '')
+  // a non-button control ignores `disabled`; the click guard still keeps it closed
+  page.addExtra.disabled = false
+  page.addExtra.click()
   assert.equal(page.extra().hidden, true)
+})
+
+test('the all-days note is hidden by inline display too, so a copied class cannot show it', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2] })
+  assert.equal(page.note().style.display, 'none')
+})
+
+test('with Additional days already open, picking all 7 days says to remove a day or Additional days', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2], extra: { days: [3], start: '9:00 AM', end: '1:00 PM' } })
+  assert.equal(page.extra().hidden, false)
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  assert.equal(page.note().hidden, false)
+  assert.match(page.note().textContent, /Remove a day above, or remove Additional days/)
 })
 
 test('removing a day from the main hours hides the note and lets Additional days open', () => {
