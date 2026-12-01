@@ -725,3 +725,64 @@ test('the Stripe refusal is not shown on Edit Profile, where Stripe stays on the
   page.api.setStatus({ stripeReason: 'account_owner_conflict' })
   assert.equal(page.root.querySelectorAll('p').some((node) => node.getAttribute('role') === 'alert'), false)
 })
+
+// Kaeser 2026-12-01: all 7 days in the main hours leave nothing for Additional days.
+function allDaysPage() {
+  const page = build()
+  const days = page.root.querySelector('[data-calls-step-element="days"]')
+  for (const n of [0, 3, 4, 5, 6]) days.appendChild(new FakeElement('button', { 'data-day': String(n), 'aria-pressed': 'false' }))
+  const addExtra = new FakeElement('button', { 'data-calls-step-action': 'add-extra' })
+  page.root.appendChild(addExtra)
+  const note = () => page.root.querySelector('[data-calls-step-output="extra-note"]')
+  const extra = () => page.root.querySelector('[data-calls-step-element="extra"]')
+  return { ...page, addExtra, note, extra }
+}
+
+test('with fewer than 7 days the all-days note is hidden and Additional days opens', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2] })
+  assert.equal(page.note().hidden, true)
+  assert.equal(page.addExtra.disabled, false)
+  page.addExtra.click()
+  assert.equal(page.extra().hidden, false)
+})
+
+test('with all 7 days the note says why, and Additional days does not open', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  assert.equal(page.note().hidden, false)
+  assert.equal(page.note().getAttribute('role'), 'status')
+  assert.match(page.note().textContent, /All 7 days are in your hours above/)
+  assert.equal(page.addExtra.disabled, true)
+  assert.equal(page.addExtra.getAttribute('aria-disabled'), 'true')
+  assert.equal(page.note().style.display, '')
+  // a non-button control ignores `disabled`; the click guard still keeps it closed
+  page.addExtra.disabled = false
+  page.addExtra.click()
+  assert.equal(page.extra().hidden, true)
+})
+
+test('the all-days note is hidden by inline display too, so a copied class cannot show it', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2] })
+  assert.equal(page.note().style.display, 'none')
+})
+
+test('with Additional days already open, picking all 7 days says to remove a day or Additional days', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2], extra: { days: [3], start: '9:00 AM', end: '1:00 PM' } })
+  assert.equal(page.extra().hidden, false)
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  assert.equal(page.note().hidden, false)
+  assert.match(page.note().textContent, /Remove a day above, or remove Additional days/)
+})
+
+test('removing a day from the main hours hides the note and lets Additional days open', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  page.api.load({ days: [0, 1, 2, 3, 4, 5] })
+  assert.equal(page.note().hidden, true)
+  assert.equal(page.addExtra.disabled, false)
+  page.addExtra.click()
+  assert.equal(page.extra().hidden, false)
+})

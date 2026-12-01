@@ -10,7 +10,9 @@
  *                 2026-11-18); with no visible start control it closes and
  *                 scrolls to the card (Jai 2026-11-14: Stripe stays on the
  *                 dashboard)
- * "Skip for now" shows the next missing screen, or closes after the last one.
+ * There is no "Skip for now" (Kaeser 2026-12-01): authored Skip controls are
+ * hidden and do nothing. The dialog shows the first missing item; the next one
+ * shows on the next visit once the first is done.
  * Any authored [data-modal-close] closes it for this visit only.
  *
  * /starter-dashboard#stripe (the Edit Profile v2 paid-call Stripe link, JP
@@ -34,7 +36,7 @@
  *     [data-setup-step="stripe"]            screen shown when Stripe is not started
  *       [data-setup-action="go-stripe"]     clicks the card's visible [data-stripe-connect-action="start"] and closes;
  *                                           else closes and scrolls to [data-stripe-connect-element="root"]
- *     [data-setup-action="skip"]            next missing screen, or close
+ *     [data-setup-action="skip"]            hidden and inert (Kaeser 2026-12-01: no Skip on the forced modal)
  *     [data-modal-close]                    close for this visit
  *   Other [data-setup-step] screens (calendar, done) stay hidden.
  *   Legacy list markup still works: [data-setup-missing="..."] items and
@@ -140,6 +142,12 @@
       for (const go of dialog.querySelectorAll('[data-setup-action="go"], [data-setup-action="go-calendar"]')) {
         if (go.tagName === 'A') go.setAttribute('href', EDIT_PROFILE_CALLS)
       }
+      // Kaeser 2026-12-01: no "Skip for now" on the forced setup modal. The
+      // authored Skip controls are hidden; the close control stays.
+      for (const skip of dialog.querySelectorAll('[data-setup-action="skip"]')) {
+        skip.hidden = true
+        if (skip.style) skip.style.display = 'none'
+      }
       showStep(dialog, missing[0])
     }
 
@@ -193,8 +201,7 @@
       if (!done) timer = win.setTimeout(finish, CLOSE_FALLBACK_MS)
     }
 
-    function bind(dialog, system, missing) {
-      let index = 0
+    function bind(dialog, system) {
       if (dialog.__setupGateBound) return
       dialog.__setupGateBound = true
       dialog.addEventListener('click', function (event) {
@@ -218,10 +225,8 @@
             closeThenScroll(dialog, system)
           }
         } else if (name === 'skip') {
+          // Kaeser 2026-12-01: Skip is removed; a stale visible control does nothing.
           event.preventDefault()
-          index++
-          if (index < missing.length) showStep(dialog, missing[index])
-          else close(system)
         }
       })
     }
@@ -277,7 +282,7 @@
       const system = await waitForModal()
       if (!system) return 'skipped:no-modal-system'
       fill(dialog, missing)
-      bind(dialog, system, missing)
+      bind(dialog, system)
       system.open(MODAL_ID)
       return 'opened'
     }
