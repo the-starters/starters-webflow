@@ -725,3 +725,45 @@ test('the Stripe refusal is not shown on Edit Profile, where Stripe stays on the
   page.api.setStatus({ stripeReason: 'account_owner_conflict' })
   assert.equal(page.root.querySelectorAll('p').some((node) => node.getAttribute('role') === 'alert'), false)
 })
+
+// Kaeser 2026-12-01: all 7 days in the main hours leave nothing for Additional days.
+function allDaysPage() {
+  const page = build()
+  const days = page.root.querySelector('[data-calls-step-element="days"]')
+  for (const n of [0, 3, 4, 5, 6]) days.appendChild(new FakeElement('button', { 'data-day': String(n), 'aria-pressed': 'false' }))
+  const addExtra = new FakeElement('button', { 'data-calls-step-action': 'add-extra' })
+  page.root.appendChild(addExtra)
+  const note = () => page.root.querySelector('[data-calls-step-output="extra-note"]')
+  const extra = () => page.root.querySelector('[data-calls-step-element="extra"]')
+  return { ...page, addExtra, note, extra }
+}
+
+test('with fewer than 7 days the all-days note is hidden and Additional days opens', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2] })
+  assert.equal(page.note().hidden, true)
+  assert.equal(page.addExtra.disabled, false)
+  page.addExtra.click()
+  assert.equal(page.extra().hidden, false)
+})
+
+test('with all 7 days the note says why, and Additional days does not open', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  assert.equal(page.note().hidden, false)
+  assert.equal(page.note().getAttribute('role'), 'status')
+  assert.match(page.note().textContent, /All 7 days are in your hours above/)
+  assert.equal(page.addExtra.disabled, true)
+  assert.equal(page.addExtra.getAttribute('aria-disabled'), 'true')
+  assert.equal(page.extra().hidden, true)
+})
+
+test('removing a day from the main hours hides the note and lets Additional days open', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  page.api.load({ days: [0, 1, 2, 3, 4, 5] })
+  assert.equal(page.note().hidden, true)
+  assert.equal(page.addExtra.disabled, false)
+  page.addExtra.click()
+  assert.equal(page.extra().hidden, false)
+})

@@ -184,15 +184,16 @@ test('screens: staff missing both sees the availability screen first, and its bu
   assert.equal(page.goCalendar.attrs.href, EDIT_PROFILE_CALLS)
 })
 
-test('screens: Skip for now moves to the Stripe screen, then a second skip closes the dialog', async () => {
+test('screens: no Skip on the forced modal (Kaeser 2026-12-01): Skip controls are hidden and a click changes nothing', async () => {
   const page = withScreens(makePage({ ready: readiness({ availability_configured: false, stripe_connect_linked: false }) }))
-  await createGate(page.win).run()
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(page.skipA.hidden, true)
+  assert.equal(page.skipS.hidden, true)
   assert.equal(page.skipA.click().defaultPrevented, true)
-  assert.equal(page.screens.availability.hidden, true)
-  assert.equal(page.screens.stripe.hidden, false)
-  assert.deepEqual(page.closed, [])
+  assert.equal(page.screens.availability.hidden, false)
+  assert.equal(page.screens.stripe.hidden, true)
   page.skipS.click()
-  assert.deepEqual(page.closed, [MODAL_ID])
+  assert.deepEqual(page.closed, [])
 })
 
 test('screens: only Stripe missing opens on the Stripe screen; with no visible start control its button closes and scrolls to the Stripe card once the modal has closed', async () => {

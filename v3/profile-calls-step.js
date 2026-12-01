@@ -95,6 +95,19 @@
     if (!days || !extraDays || !source || !extra || !timezone || !clock || !error) return null
 
     const doc = root.ownerDocument
+    // Kaeser 2026-12-01: when the main hours already use all 7 days, Additional
+    // days has nothing to pick. Say why, next to the Additional days control,
+    // in the same muted style as the time zone line.
+    const allDaysNote = doc.createElement('p')
+    allDaysNote.setAttribute('data-calls-step-output', 'extra-note')
+    allDaysNote.setAttribute('role', 'status')
+    if (clock.getAttribute('class')) allDaysNote.setAttribute('class', clock.getAttribute('class'))
+    allDaysNote.textContent = 'All 7 days are in your hours above. To set different hours for a day, remove that day above first.'
+    allDaysNote.hidden = true
+    const noteAnchor = get('action', 'add-extra') || extra
+    if (typeof noteAnchor.after === 'function') noteAnchor.after(allDaysNote)
+    else noteAnchor.parentElement?.appendChild(allDaysNote)
+    const allDaysTaken = () => days.querySelectorAll('[data-day][aria-pressed="true"]').length >= 7
     if (standalone) {
       root.closest('form')?.addEventListener('submit', (event) => {
         event.preventDefault()
@@ -345,6 +358,14 @@
       })
       const addExtra = get('action', 'add-extra')
       if (addExtra) addExtra.hidden = !extra.hidden
+      const full = taken.size >= 7
+      if (addExtra) {
+        addExtra.disabled = full
+        addExtra.setAttribute('aria-disabled', String(full))
+        addExtra.style.cursor = full ? 'not-allowed' : ''
+        addExtra.style.opacity = full ? '0.5' : ''
+      }
+      allDaysNote.hidden = !full
       error.textContent = validateHours(read())
       refreshClock()
       renderStatus()
@@ -433,7 +454,12 @@
           case 'remove-window':
             if (rows().length > 1) action.closest(rowSelector)?.remove()
             break
-          case 'add-extra': extra.hidden = false; break
+          case 'add-extra':
+            // Kaeser 2026-12-01: with every day in the main hours there is no
+            // day left for Additional days; the note says why.
+            if (allDaysTaken()) { event.preventDefault(); return }
+            extra.hidden = false
+            break
           case 'remove-extra':
             extra.hidden = true
             for (const extraDay of extraDays.querySelectorAll('[data-day]')) extraDay.setAttribute('aria-pressed', 'false')
