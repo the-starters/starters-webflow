@@ -1,5 +1,7 @@
-# Use Claude for repository review and validation.
-agent: claude
+# Use Codex for repository review and validation (JP 2026-12-01). Claude runs are
+# blocked by an HQ prompt hook that treats the gate worktree as an HQ worktree;
+# switch back to `agent: claude` once that HQ bug is fixed.
+agent: codex
 
 ignore_patterns:
   - "*.min.js"
