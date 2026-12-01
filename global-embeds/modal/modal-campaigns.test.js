@@ -19,7 +19,7 @@ function campaign(key, values = {}) {
   return h('div', { class: 'w-dyn-item', ...Object.fromEntries(Object.entries(rules).map(([name, value]) => ['data-popup-' + name, value])) })
 }
 
-function environment({ hostname = 'the-starters-3-0.webflow.io', pathname = '/', rows = [campaign('one')], audience = 'signed-out', seen = {}, now = today, open = false, sourceFn, audienceFn, loadFn, shownFn, recordFn, openFn, readyState = 'complete', modalReady = true, dataLayer, signals = {}, signalsFn, storage = new Map(), realMember } = {}) {
+function environment({ hostname = 'the-starters-3-0.webflow.io', pathname = '/', rows = [campaign('one')], audience = 'signed-out', seen = {}, now = today, open = false, sourceFn, audienceFn, loadFn, shownFn, recordFn, openFn, readyState = 'complete', modalReady = true, dataLayer, signals = {}, signalsFn, storage = new Map(), realMember, memberstack, fetchFn, affBase } = {}) {
   const body = h('body')
   const sourceRoot = h('html', {}, rows)
   const signalCalls = []
@@ -35,11 +35,14 @@ function environment({ hostname = 'the-starters-3-0.webflow.io', pathname = '/',
   let opens = 0
   const location = new URL(`https://${hostname}${pathname}`)
   const window = { location,
-    localStorage: { removeItem(key) { storage.delete(key) } },
+    localStorage: { removeItem(key) { storage.delete(key) }, getItem(key) { return storage.has(key) ? storage.get(key) : null }, setItem(key, value) { storage.set(key, String(value)) } },
     addEventListener(type, fn) { const list = listeners.get(type) || []; list.push(fn); listeners.set(type, list) },
     dispatchEvent(event) { events.push(event); for (const fn of listeners.get(event.type) || []) fn(event); return true },
   }
   if (dataLayer !== undefined) window.dataLayer = dataLayer
+  if (memberstack) window.$memberstackDom = memberstack
+  if (fetchFn) window.fetch = fetchFn
+  if (affBase !== undefined) window.STARTERS_AFF_API_BASE = affBase
   const document = { body, readyState,
     querySelector: selector => body.querySelector(selector),
     addEventListener(type, fn) { domListeners.set(type, fn) },
@@ -626,4 +629,111 @@ test('pop-up links to other sites open in a new tab and site links stay in place
     anchor: [null, null],
     email: [null, null],
   })
+})
+
+// Friends of The Starters invite: rows with data-popup-skip-affiliates="true" skip members who
+// already joined, as aff-api /me (our own affiliate server) reports.
+const AFF_API = 'https://fquyhwkttuhxjzfrdhjt.supabase.co/functions/v1/aff-api'
+function affiliateEnv({ status = 'none', ok = true, fail = false, rows, seen, ...rest } = {}) {
+  const calls = []
+  const memberstack = {
+    async getCurrentMember() { return { data: { id: 'mem_sb_maya1' } } },
+    async getMemberCookie() { return 'ms-token' },
+  }
+  const fetchFn = async (url, init) => {
+    calls.push({ url, init, body: JSON.parse(init.body) })
+    if (fail) throw new Error('offline')
+    return { ok, json: async () => ({ ok: true, status }) }
+  }
+  const env = environment({
+    audience: 'talent',
+    rows: rows || [
+      campaign('friends-invite', { 'aud-starter': 'true', priority: '10', 'skip-affiliates': 'true' }),
+      campaign('other', { 'aud-starter': 'true', priority: '1' }),
+    ],
+    seen, memberstack, fetchFn, ...rest,
+  })
+  return { env, calls }
+}
+
+test('a Starter who has not joined sees the invite; the server is asked once with the member token', async () => {
+  const { env, calls } = affiliateEnv({ status: 'none' })
+  await env.run()
+  assert.equal(env.loads[0].key, 'friends-invite')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, AFF_API + '/me')
+  assert.deepEqual(calls[0].body, { member_token: 'ms-token' })
+  assert.equal(calls[0].init.method, 'POST')
+  assert.equal(calls[0].init.credentials, 'omit')
+  assert.equal(calls[0].init.headers['content-type'], 'text/plain;charset=UTF-8')
+  assert.equal(env.storage.size, 0)
+})
+
+test('a Starter who already joined gets the next row instead, and is remembered in this browser', async () => {
+  for (const status of ['ready', 'pending', 'suspended', 'needs_review']) {
+    const { env, calls } = affiliateEnv({ status })
+    await env.run()
+    assert.equal(env.loads[0].key, 'other', status)
+    assert.equal(env.storage.get('thestarters:aff-joined:mem_sb_maya1'), '1', status)
+    assert.equal(calls.length, 1)
+  }
+})
+
+test('a remembered member is not asked again', async () => {
+  const { env, calls } = affiliateEnv({ status: 'none', storage: new Map([['thestarters:aff-joined:mem_sb_maya1', '1']]) })
+  await env.run()
+  assert.equal(env.loads[0].key, 'other')
+  assert.equal(calls.length, 0)
+})
+
+test('a failed, refused or unexpected answer skips the invite for this page view only', async () => {
+  for (const options of [{ fail: true }, { ok: false }, { status: 'something-new' }, { status: 'not_eligible' }]) {
+    const { env } = affiliateEnv(options)
+    await env.run()
+    assert.equal(env.loads[0].key, 'other', JSON.stringify(options))
+    assert.equal(env.storage.size, 0, JSON.stringify(options))
+  }
+})
+
+test('rows without the flag, signed-out visitors and seen invites never ask the server', async () => {
+  const plain = affiliateEnv({ rows: [campaign('other', { 'aud-starter': 'true' })] })
+  await plain.env.run()
+  assert.equal(plain.env.loads[0].key, 'other')
+  assert.equal(plain.calls.length, 0)
+
+  const signedOut = affiliateEnv({ audience: 'signed-out', rows: [campaign('friends-invite', { 'skip-affiliates': 'true' })] })
+  await signedOut.env.run()
+  assert.equal(signedOut.env.loads[0].key, 'friends-invite')
+  assert.equal(signedOut.calls.length, 0)
+
+  const seen = affiliateEnv({ seen: { 'friends-invite': true } })
+  await seen.env.run()
+  assert.equal(seen.env.loads[0].key, 'other')
+  assert.equal(seen.calls.length, 0)
+})
+
+test('the server address can be pointed at staging with an https STARTERS_AFF_API_BASE only', async () => {
+  const staging = affiliateEnv({ affBase: 'https://branch.supabase.co/functions/v1/aff-api/' })
+  await staging.env.run()
+  assert.equal(staging.calls[0].url, 'https://branch.supabase.co/functions/v1/aff-api/me')
+  const bad = affiliateEnv({ affBase: 'http://evil.example/aff-api' })
+  await bad.env.run()
+  assert.equal(bad.calls[0].url, AFF_API + '/me')
+})
+
+test('?popup-as= decides the affiliate rule on staging without asking the server', async () => {
+  const joined = affiliateEnv({ pathname: '/?popup-as=affiliate' })
+  await joined.env.run()
+  assert.equal(joined.env.loads[0].key, 'other')
+  assert.equal(joined.calls.length, 0)
+
+  const notJoined = affiliateEnv({ pathname: '/?popup-as=new' })
+  await notJoined.env.run()
+  assert.equal(notJoined.env.loads[0].key, 'friends-invite')
+  assert.equal(notJoined.calls.length, 0)
+
+  const production = affiliateEnv({ hostname: 'www.thestarters.com', pathname: '/?popup-as=affiliate', status: 'none' })
+  await production.env.run()
+  assert.equal(production.env.loads[0].key, 'friends-invite')
+  assert.equal(production.calls.length, 1)
 })
