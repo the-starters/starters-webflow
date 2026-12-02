@@ -69,7 +69,12 @@ Do not pin `v3/calendar-google-connect.js` until the Xano allowlist for `grants/
 | --- | --- |
 | Window 1 | `general` {days, start, end, defaultDays} |
 | Window 2..n | `window-<n>` {days, start, end, defaultDays, kind: 'window'} |
-| Additional days | `override-onboarding` {days, start, end} |
+| Additional days block 1 | `override-onboarding` {days, start, end} |
+| Additional days block 2..n | `override-onboarding-<n>` {days, start, end} (Jai 2026-12-02: more than one block) |
+
+A day is in one place only: the main hours or one Additional days block. `fromItems` reads every
+`override-onboarding` / `override-onboarding-<n>` key in number order; any other override key (dashboard day
+overrides, for example `override-<timestamp>-<random>`) stays in `rest` and is sent back unchanged.
 
 #1463 accepts separated windows on one weekday. The dashboard (`scheduling-availability-section.js`) treats
 `kind: 'window'` items as added hours: they never take days from `general`, and an edit keeps the marker. A day

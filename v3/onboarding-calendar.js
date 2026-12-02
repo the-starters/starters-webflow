@@ -21,7 +21,8 @@
  * Hours format (Jai 2026-11-09: several windows in one day):
  *   window 1        -> items.general {days, start, end, defaultDays}
  *   window 2..n     -> items['window-<n>'] {days, start, end, defaultDays, kind: 'window'}
- *   additional days -> items['override-onboarding'] {days, start, end}
+ *   additional days -> items['override-onboarding'] {days, start, end}, then
+ *                      'override-onboarding-2'..n for more blocks (Jai 2026-12-02)
  * #1463 accepts separated windows on one weekday; the dashboard treats
  * kind 'window' items as added hours, not day overrides; a later dashboard day
  * override takes its days from them like from general.
@@ -90,9 +91,23 @@
     if (typeof hours.timezone !== 'string' || !dayList(hours.days)) return false
     if (!Array.isArray(hours.windows) || hours.windows.length > 24) return false
     if (!hours.windows.every(function (window) { return window && time(window.start) && time(window.end) })) return false
-    if (hours.extra === null) return true
-    return Boolean(hours.extra && dayList(hours.extra.days) && time(hours.extra.start) && time(hours.extra.end))
+    const block = function (item) { return Boolean(item && dayList(item.days) && time(item.start) && time(item.end)) }
+    if (Array.isArray(hours.extras)) return hours.extras.length <= 7 && hours.extras.every(block)
+    if (hours.extra === null || hours.extra === undefined) return true
+    return block(hours.extra)
   }
+
+  // Additional days blocks from editor hours: `extras`, or a legacy single `extra`.
+  function extrasOf(hours) {
+    if (Array.isArray(hours.extras)) return hours.extras
+    return hours.extra ? [hours.extra] : []
+  }
+
+  // Block 1 keeps the original key, so hours saved before 2026-12-02 still map.
+  function extraKey(index) {
+    return index === 0 ? 'override-onboarding' : 'override-onboarding-' + (index + 1)
+  }
+  const EXTRA_KEY = /^override-onboarding(?:-(\d+))?$/
 
   // "9:00 AM" -> "09:00". Returns '' for anything else.
   function to24h(value) {
@@ -137,20 +152,20 @@
         items['window-' + (index + 1)] = item
       }
     })
-    if (hours.extra && hours.extra.days.length) {
-      items['override-onboarding'] = {
-        days: hours.extra.days.slice().sort(function (a, b) { return a - b }),
-        start: to24h(hours.extra.start),
-        end: to24h(hours.extra.end),
+    extrasOf(hours).filter(function (block) { return block && block.days.length }).forEach(function (block, index) {
+      items[extraKey(index)] = {
+        days: block.days.slice().sort(function (a, b) { return a - b }),
+        start: to24h(block.start),
+        end: to24h(block.end),
       }
-    }
+    })
     return items
   }
 
   // Saved items -> editor hours (the reverse of toItems, Edit Profile v2).
   //   general                    -> weekly days (defaultDays, else days) + window 1
   //   kind 'window' items        -> windows 2..n (key order)
-  //   override-onboarding        -> extra
+  //   override-onboarding(-n)    -> extras, in n order
   // Every other item (a dashboard day override under a uuid or override-<ts>
   // key) goes to `rest`; save() sends it back unchanged via toItems.
   // With no usable general item, hours is null and every item is in rest.
@@ -176,16 +191,18 @@
       used.add(key)
       windows.push({ start: source[key].start, end: source[key].end })
     })
-    let extra = null
-    const onboarding = source['override-onboarding']
-    const extraDays = numbers(onboarding && onboarding.days)
-    if (onboarding && onboarding.start && onboarding.end && extraDays.length) {
-      used.add('override-onboarding')
-      extra = { days: extraDays, start: onboarding.start, end: onboarding.end }
-    }
+    const extras = []
+    const extraNumber = function (key) { const match = EXTRA_KEY.exec(key); return match[1] ? Number(match[1]) : 1 }
+    keys.filter(function (key) { return EXTRA_KEY.test(key) }).sort(function (a, b) { return extraNumber(a) - extraNumber(b) }).forEach(function (key) {
+      const item = source[key]
+      const extraDays = numbers(item && item.days)
+      if (!item || !item.start || !item.end || !extraDays.length) return
+      used.add(key)
+      extras.push({ days: extraDays, start: item.start, end: item.end })
+    })
     const rest = {}
     keys.forEach(function (key) { if (!used.has(key)) rest[key] = source[key] })
-    return { hours: { days, windows, extra }, rest }
+    return { hours: { days, windows, extras }, rest }
   }
 
   // options (all optional; Edit Profile v2 uses them, onboarding and Build

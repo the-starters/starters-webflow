@@ -505,7 +505,7 @@ test('load fills timezone, days, every window, extra days and both call rows, th
     timezone: 'Asia/Manila',
     days: [1, 3, 5],
     windows: [{ start: '09:00', end: '12:00' }, { start: '13:00', end: '17:30' }],
-    extra: { days: [6], start: '10:00', end: '14:00' },
+    extras: [{ days: [6], start: '10:00', end: '14:00' }],
     free: { enabled: true, description: 'Intro chat' },
     paid: { enabled: true, title: 'Strategy call', price: 150 },
   })
@@ -513,7 +513,7 @@ test('load fills timezone, days, every window, extra days and both call rows, th
     timezone: 'Asia/Manila',
     days: [1, 3, 5],
     windows: [{ start: '9:00 AM', end: '12:00 PM' }, { start: '1:00 PM', end: '5:30 PM' }],
-    extra: { days: [6], start: '10:00 AM', end: '2:00 PM' },
+    extras: [{ days: [6], start: '10:00 AM', end: '2:00 PM' }],
   })
   assert.equal(page.api.validate(), '')
   assert.equal(page.free.toggle.checked, true)
@@ -535,7 +535,7 @@ test('load keeps authored hours when the state has none and hides extra hours wh
   assert.deepEqual(page.api.read().windows, [{ start: '9:00 AM', end: '6:00 PM' }])
   assert.deepEqual(page.api.read().days, [1])
   assert.equal(page.extra.hidden, true)
-  assert.equal(page.api.read().extra, null)
+  assert.deepEqual(page.api.read().extras, [])
   assert.equal(page.free.panel.hidden, true)
   assert.equal(page.paid.panel.hidden, true)
   assert.equal(page.api.offerIntroCall(), false)
@@ -825,6 +825,135 @@ test('with no saved time zone the editor starts in the browser time zone, not th
     const page = build('/starter-edit-profile-test', 'edit', 'Asia/Manila')
     assert.equal(page.api.read().timezone, 'Asia/Dubai')
   })
+})
+
+// Jai 2026-12-02 ("to make it consistent, ideally, yes"): more than one
+// Additional days block. The fixture matches the published pages: the day group
+// and the remove button sit inside the block.
+function blocksPage() {
+  const el = (tag, attrs, children) => new FakeElement(tag, attrs, children)
+  const select = (kind, value) => el('select', { 'data-calls-step-input': kind, value })
+  const day = (n) => el('button', { 'data-day': String(n), 'aria-pressed': n === 1 ? 'true' : 'false' })
+  const extra = el('div', { 'data-calls-step-element': 'extra', id: 'calls-extra' }, [
+    el('div', { 'data-calls-step-action': 'remove-extra' }, [el('div', { 'data-button-style': 'link' })]),
+    el('div', { 'data-calls-step-element': 'extra-days' }),
+    select('extra-start', ''), select('extra-end', ''),
+  ])
+  const addExtra = el('button', { 'data-calls-step-action': 'add-extra' })
+  const root = el('div', { 'data-calls-step': 'root', 'data-calls-step-context': 'edit' }, [
+    el('div', { 'data-calls-step-element': 'days' }, [1, 2, 3, 4, 5, 6, 0].map(day)),
+    el('div', { 'data-calls-step-element': 'windows' }, [el('div', { 'data-calls-step-element': 'window' }, [
+      select('window-start', '9:00 AM'), select('window-end', '6:00 PM'), el('button', { 'data-calls-step-action': 'remove-window' }),
+    ])]),
+    el('div', {}, [addExtra]),
+    extra,
+    el('p', { 'data-calls-step-element': 'error' }),
+    select('timezone', ''),
+    el('span', { 'data-calls-step-output': 'timezone-now' }),
+  ])
+  root.ownerDocument = { defaultView: { location: { pathname: '/starter-edit-profile-test' } }, createElement: (tag) => el(tag) }
+  extra.hidden = true
+  const api = mount(root)
+  const blocks = () => root.querySelectorAll('[data-calls-step-element="extra"]').filter((block) => !block.hidden)
+  const dayIn = (block, n) => block.querySelector('[data-calls-step-element="extra-days"]').querySelector('[data-day="' + n + '"]')
+  const note = () => root.querySelector('[data-calls-step-output="extra-note"]')
+  return { root, api, extra, addExtra, blocks, dayIn, note }
+}
+
+test('Add additional days adds a second block and stays visible, like Add window', () => {
+  const page = blocksPage()
+  page.addExtra.click()
+  assert.equal(page.blocks().length, 1)
+  assert.equal(page.addExtra.hidden, false)
+  page.dayIn(page.blocks()[0], 6).click()
+  page.addExtra.click()
+  assert.equal(page.blocks().length, 2)
+  page.dayIn(page.blocks()[1], 0).click()
+  assert.deepEqual(page.api.read().extras, [
+    { days: [6], start: '9:00 AM', end: '1:00 PM' },
+    { days: [0], start: '9:00 AM', end: '1:00 PM' },
+  ])
+  assert.equal(page.api.validate(), '')
+  assert.equal(page.blocks()[1].getAttribute('id'), null, 'a copy has no duplicate id')
+})
+
+test('a day is in one place only: main hours or one block', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1, 2], extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }] })
+  const [first, second] = page.blocks()
+  assert.equal(page.dayIn(first, 1).disabled, true, 'main day')
+  assert.equal(page.dayIn(first, 0).disabled, true, 'taken by block 2')
+  assert.equal(page.dayIn(second, 6).disabled, true, 'taken by block 1')
+  assert.equal(page.dayIn(second, 3).disabled, false)
+  page.dayIn(second, 6).click()
+  assert.deepEqual(page.api.read().extras[1].days, [0], 'a disabled day does not toggle')
+})
+
+test('load shows every saved block and reads them back; an empty list removes them', () => {
+  const page = blocksPage()
+  const extras = [
+    { days: [3], start: '10:00', end: '14:00' },
+    { days: [4, 5], start: '08:00', end: '09:30' },
+    { days: [0], start: '13:00', end: '15:00' },
+  ]
+  page.api.load({ days: [1, 2], extras })
+  assert.equal(page.blocks().length, 3)
+  assert.deepEqual(page.api.read().extras, [
+    { days: [3], start: '10:00 AM', end: '2:00 PM' },
+    { days: [4, 5], start: '8:00 AM', end: '9:30 AM' },
+    { days: [0], start: '1:00 PM', end: '3:00 PM' },
+  ])
+  page.api.load({ extras: [] })
+  assert.equal(page.blocks().length, 0)
+  assert.equal(page.extra.hidden, true)
+  assert.deepEqual(page.api.read().extras, [])
+})
+
+test('removing block 1 keeps block 2 as the only block; removing that one closes Additional days', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1], extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }] })
+  page.blocks()[0].querySelector('[data-button-style]').click()
+  assert.deepEqual(page.api.read().extras, [{ days: [0], start: '8:00 AM', end: '9:00 AM' }])
+  assert.equal(page.blocks().length, 1)
+  page.blocks()[0].querySelector('[data-calls-step-action="remove-extra"]').click()
+  assert.deepEqual(page.api.read().extras, [])
+  assert.equal(page.extra.hidden, true)
+})
+
+test('removing a copied block removes only that block', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1], extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }, { days: [3], start: '08:00', end: '09:00' }] })
+  page.blocks()[1].querySelector('[data-calls-step-action="remove-extra"]').click()
+  assert.deepEqual(page.api.read().extras.map((block) => block.days), [[6], [3]])
+})
+
+test('when the main hours and the blocks use every day, Add additional days is off and the note says why', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1, 2, 3, 4, 5], extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }] })
+  assert.equal(page.addExtra.disabled, true)
+  assert.equal(page.note().hidden, false)
+  assert.match(page.note().textContent, /Every day already has hours/)
+  page.addExtra.disabled = false
+  page.addExtra.click()
+  assert.equal(page.blocks().length, 2, 'the click guard adds no block')
+  page.blocks()[1].querySelector('[data-calls-step-action="remove-extra"]').click()
+  assert.equal(page.addExtra.disabled, false)
+  assert.equal(page.note().hidden, true)
+})
+
+test('a second block with no day picked blocks the save message like the first', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1], extras: [{ days: [6], start: '10:00', end: '14:00' }] })
+  page.addExtra.click()
+  assert.equal(page.api.validate(), 'Pick at least one day.')
+  assert.equal(validateHours({ days: [1], windows: [{ start: '9:00 AM', end: '5:00 PM' }], extras: [{ days: [6], start: '2:00 PM', end: '1:00 PM' }] }),
+    'A window has to end after it starts.')
+})
+
+test('a legacy single extra still loads into block 1', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1], extra: { days: [6], start: '10:00', end: '14:00' } })
+  assert.deepEqual(page.api.read().extras, [{ days: [6], start: '10:00 AM', end: '2:00 PM' }])
 })
 
 test('a saved time zone still wins over the browser time zone', () => {
