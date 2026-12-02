@@ -268,17 +268,32 @@
       return typeof editor.offerIntroCall === 'function' ? editor.offerIntroCall() !== false : true
     }
 
-    async function save(editor) {
+    // Build Profile keeps the Free call description in the same multistep form.
+    // #12047 turns the Free call on during this save (JP 2026-12-03, 1a), so it
+    // needs the description now; the dashboard will not replace an active
+    // service with the later Build receipt.
+    function freeDescription(root) {
+      if (!root || typeof root.closest !== 'function') return ''
+      const form = root.closest('[data-form="multistep"]') || root.closest('form')
+      const field = form && form.querySelector('[name="free-call-description"]')
+      return field && typeof field.value === 'string' ? field.value.trim() : ''
+    }
+
+    async function save(editor, root) {
       if (typeof settings.beforeSave === 'function') settings.beforeSave()
       const hours = editor.read()
       const base = (typeof settings.baseItems === 'function' && settings.baseItems()) || {}
       const items = toItems(hours, base.items, base.days)
-      const result = await post(ENSURE_PATH, {
+      const offer = offerIntroCall(editor)
+      const body = {
         member_id: await memberId(),
         availability: { items },
         in_timezone: hours.timezone || '',
-        offer_intro_call: offerIntroCall(editor),
-      })
+        offer_intro_call: offer,
+      }
+      const description = offer ? freeDescription(root) : ''
+      if (description) body.free_description = description
+      const result = await post(ENSURE_PATH, body)
       if (typeof settings.onSaved === 'function') settings.onSaved(items)
       return result
     }
@@ -457,7 +472,7 @@
         if (problem) return showError(root, problem)
         state.busy = true
         try {
-          await save(editor)
+          await save(editor, root)
           editor.setStatus({ hoursSaved: true })
           clearHoursDraft(root)
           passThrough = true
@@ -504,7 +519,7 @@
           state.busy = true
           editor.setStatus({ calendar: 'connecting' })
           try {
-            await save(editor)
+            await save(editor, root)
             editor.setStatus({ hoursSaved: true })
             clearHoursDraft(root)
             const id = await memberId()
