@@ -740,6 +740,23 @@ function allDaysPage() {
   return { ...page, addExtra, note, extra }
 }
 
+test('with all 7 days the visible Additional days button looks disabled, not only its display:contents wrapper (2026-12-02)', () => {
+  const page = build()
+  const days = page.root.querySelector('[data-calls-step-element="days"]')
+  for (const n of [0, 3, 4, 5, 6]) days.appendChild(new FakeElement('button', { 'data-day': String(n), 'aria-pressed': 'false' }))
+  const native = new FakeElement('button', {})
+  const look = new FakeElement('div', { 'data-button-style': 'secondary' }, [new FakeElement('div', {}, [native])])
+  const control = new FakeElement('div', { 'data-calls-step-action': 'add-extra' }, [look])
+  page.root.appendChild(control)
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  assert.equal(look.style.opacity, '0.5')
+  assert.equal(look.style.cursor, 'not-allowed')
+  assert.equal(native.disabled, true)
+  page.api.load({ days: [0, 1, 2, 3, 4, 5] })
+  assert.equal(look.style.opacity, '')
+  assert.equal(native.disabled, false)
+})
+
 test('with fewer than 7 days the all-days note is hidden and Additional days opens', () => {
   const page = allDaysPage()
   page.api.load({ days: [1, 2] })

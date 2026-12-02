@@ -33,6 +33,7 @@ class El {
   querySelectorAll(sel) { return this.all().filter((c) => c.matches(sel)) }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
   closest(sel) { for (let el = this; el; el = el.parent) if (el.matches(sel)) return el; return null }
+  contains(other) { for (let el = other; el; el = el.parent) if (el === this) return true; return false }
   addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn) }
   click() {
     const event = { target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true } }
@@ -194,6 +195,25 @@ test('screens: no Skip on the forced modal (Kaeser 2026-12-01): Skip controls ar
   assert.equal(page.screens.stripe.hidden, true)
   page.skipS.click()
   assert.deepEqual(page.closed, [])
+})
+
+test('screens: on the dashboard button component the whole Skip button is hidden, including its visible label (2026-12-02)', async () => {
+  const page = makePage({ ready: readiness({ stripe_connect_linked: false }) })
+  // Live dashboard markup: [data-button-style] wrapper > clickable layer [data-setup-action=skip] + visible label.
+  const clickLayer = new El({ 'data-setup-action': 'skip' }, 'BUTTON')
+  const label = new El({}, 'DIV')
+  const skipWrap = new El({ 'data-button-style': 'secondary' }, 'DIV', [new El({}, 'DIV', [clickLayer]), label])
+  const goLayer = new El({ 'data-setup-action': 'go-stripe' }, 'BUTTON')
+  const goWrap = new El({ 'data-button-style': 'primary' }, 'DIV', [goLayer])
+  const group = new El({}, 'DIV', [skipWrap, goWrap])
+  const stripe = new El({ 'data-setup-step': 'stripe' }, 'DIV', [group])
+  page.dlg.children = [stripe]
+  stripe.parent = page.dlg
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(skipWrap.hidden, true, 'the visible Skip button wrapper is hidden')
+  assert.equal(label.getClientRects().length > 0 && !skipWrap.hidden, false)
+  assert.equal(goWrap.hidden, false, 'the Connect Stripe button stays')
+  assert.equal(clickLayer.hidden, true)
 })
 
 test('screens: only Stripe missing opens on the Stripe screen; with no visible start control its button closes and scrolls to the Stripe card once the modal has closed', async () => {
