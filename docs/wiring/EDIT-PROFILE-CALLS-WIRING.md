@@ -73,6 +73,8 @@ Already authored:
    present: the editor needs it on every row and fails without it.
 3. `[data-calls-step-action="add-extra"]` — "Add hours on other days" button.
 4. `[data-calls-step-action="remove-extra"]` — remove button inside `[data-calls-step-element="extra"]`.
+   Keep `[data-calls-step-element="extra-days"]` inside the extra block too: the editor copies the whole block for
+   Additional days blocks 2..n (2026-12-02) and marks each copy with `data-calls-step-extra-copy`.
 5. `[data-calls-step-action="connect-google"]` — "Connect Google Calendar" button inside
    `[data-calls-step-element="calendar"]`, outside `calendar-connected`.
 6. `[data-calls-step-action="switch-calendar"]` — inside `[data-calls-step-element="calendar-connected"]`.

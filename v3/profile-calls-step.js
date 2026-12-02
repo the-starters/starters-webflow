@@ -47,11 +47,20 @@
     return (hour % 12 || 12) + ':' + match[2] + (hour < 12 ? ' AM' : ' PM')
   }
 
+  // Additional days blocks. Jai 2026-12-02 ("to make it consistent, ideally,
+  // yes"): more than one block, like hour windows. `extras` is the list; a
+  // single legacy `extra` (null or one block) is still read, for stored drafts.
+  function extrasOf(hours) {
+    if (Array.isArray(hours.extras)) return hours.extras
+    return hours.extra ? [hours.extra] : []
+  }
+
   function validateHours(hours) {
-    if (!hours.days.length || (hours.extra && !hours.extra.days.length)) return 'Pick at least one day.'
+    const extras = extrasOf(hours)
+    if (!hours.days.length || extras.some((block) => !block.days.length)) return 'Pick at least one day.'
     const windows = hours.windows.map(({ start, end }) => [minutes(start), minutes(end)])
-    const extra = hours.extra && [minutes(hours.extra.start), minutes(hours.extra.end)]
-    if ([...windows, ...(extra ? [extra] : [])].some(([start, end]) => !(end > start))) {
+    const extraTimes = extras.map((block) => [minutes(block.start), minutes(block.end)])
+    if ([...windows, ...extraTimes].some(([start, end]) => !(end > start))) {
       return 'A window has to end after it starts.'
     }
     windows.sort((a, b) => a[0] - b[0])
@@ -104,13 +113,14 @@
     if (clock.getAttribute('class')) allDaysNote.setAttribute('class', clock.getAttribute('class'))
     const allDaysText = 'All 7 days are in your hours above. To set different hours for a day, remove that day above first.'
     const allDaysOpenText = 'All 7 days are in your hours above, so Additional days has no day left. Remove a day above, or remove Additional days.'
+    const noDayLeftText = 'Every day already has hours. To add more Additional days, remove a day above or from an Additional days block first.'
     allDaysNote.textContent = allDaysText
     allDaysNote.hidden = true
     allDaysNote.style.display = 'none'
     const noteAnchor = get('action', 'add-extra') || extra
     if (typeof noteAnchor.after === 'function') noteAnchor.after(allDaysNote)
     else noteAnchor.parentElement?.appendChild(allDaysNote)
-    const allDaysTaken = () => days.querySelectorAll('[data-day][aria-pressed="true"]').length >= 7
+    const allDaysTaken = () => new Set([...selected(days), ...blocks().flatMap((block) => selected(blockDays(block)))]).size >= 7
     if (standalone) {
       root.closest('form')?.addEventListener('submit', (event) => {
         event.preventDefault()
@@ -164,15 +174,23 @@
     const rows = () => [...windows.querySelectorAll(rowSelector)]
     const selected = (group) => [...group.querySelectorAll('[data-day][aria-pressed="true"]')].map((day) => Number(day.dataset.day))
     const value = (scope, key) => scope.querySelector(selector('input', key)).value
+    // Block 1 is the authored [data-calls-step-element="extra"] (hidden when
+    // there is no block). Blocks 2..n are copies of it, marked with
+    // data-calls-step-extra-copy and placed after the last block.
+    const copySelector = '[data-calls-step-extra-copy]'
+    const copies = () => [...root.querySelectorAll(copySelector)]
+    const blocks = () => [...(extra.hidden ? [] : [extra]), ...copies()]
+    const blockDays = (block) => block === extra ? extraDays : block.querySelector(selector('element', 'extra-days'))
+    const readBlock = (block) => ({
+      days: selected(blockDays(block)),
+      start: value(block, 'extra-start'),
+      end: value(block, 'extra-end'),
+    })
     const read = () => ({
       timezone: timezone.value,
       days: selected(days),
       windows: rows().map((row) => ({ start: value(row, 'window-start'), end: value(row, 'window-end') })),
-      extra: extra.hidden ? null : {
-        days: selected(extraDays),
-        start: value(extra, 'extra-start'),
-        end: value(extra, 'extra-end'),
-      },
+      extras: blocks().map(readBlock),
     })
 
     function addOption(select, value) {
@@ -243,6 +261,39 @@
         clone.setAttribute('aria-pressed', 'false')
         extraDays.appendChild(clone)
       }
+    }
+    // Copies need their own day buttons, so they work only when the day group
+    // is inside the block (true on every published page, 2026-12-02).
+    const canCopy = extra.contains(extraDays)
+    const blockTemplate = extra.cloneNode(true)
+    for (const field of blockTemplate.querySelectorAll('[id]')) field.removeAttribute('id')
+    blockTemplate.removeAttribute('id')
+    blockTemplate.setAttribute('data-calls-step-extra-copy', '')
+
+    function fillBlock(block, state) {
+      pressDays(blockDays(block), state.days)
+      setTime(block.querySelector(selector('input', 'extra-start')), state.start || defaults['extra-start'])
+      setTime(block.querySelector(selector('input', 'extra-end')), state.end || defaults['extra-end'])
+    }
+
+    function addCopy(state) {
+      const copy = blockTemplate.cloneNode(true)
+      copy.hidden = false
+      copy.style.display = ''
+      const last = blocks().pop() || extra
+      if (typeof last.after === 'function') last.after(copy)
+      else last.parentElement.appendChild(copy)
+      fillBlock(copy, state)
+      return copy
+    }
+
+    // Show exactly these blocks: block 1 in the authored element, the rest in copies.
+    function renderBlocks(list) {
+      for (const copy of copies()) copy.remove()
+      extra.hidden = !list.length
+      if (list.length) fillBlock(extra, list[0])
+      else pressDays(extraDays, [])
+      if (canCopy) for (const state of list.slice(1)) addCopy(state)
     }
 
     function refreshClock() {
@@ -348,11 +399,27 @@
       if (calendar) calendar.hidden = !(anyEnabled || hoursRequired)
       // Build Profile always shows Stripe (required); onboarding never does.
       if (stripe) stripe.hidden = buildProfile ? false : onboarding || !paidEnabled
+      // A day belongs to one place only: the main hours or one Additional
+      // days block. A block's day is off when the main hours or another block
+      // has it.
       const taken = new Set(selected(days))
-      for (const day of extraDays.querySelectorAll('[data-day]')) {
-        day.disabled = taken.has(Number(day.dataset.day))
-        if (day.disabled) day.setAttribute('aria-pressed', 'false')
+      const list = blocks()
+      const used = new Set(taken)
+      for (const block of list) {
+        const others = new Set(taken)
+        for (const other of list) if (other !== block) for (const n of selected(blockDays(other))) others.add(n)
+        for (const day of blockDays(block).querySelectorAll('[data-day]')) {
+          day.disabled = others.has(Number(day.dataset.day))
+          if (day.disabled) day.setAttribute('aria-pressed', 'false')
+        }
+        for (const n of selected(blockDays(block))) used.add(n)
       }
+      list.forEach((block, index) => {
+        const group = blockDays(block)
+        group.setAttribute('aria-label', 'Additional days ' + (index + 1))
+        const remove = block.querySelector(selector('action', 'remove-extra'))
+        if (remove) remove.setAttribute('aria-label', 'Remove additional days ' + (index + 1))
+      })
       rows().forEach((row, index, list) => {
         row.querySelector(selector('input', 'window-start')).setAttribute('aria-label', 'Window ' + (index + 1) + ' starts')
         row.querySelector(selector('input', 'window-end')).setAttribute('aria-label', 'Window ' + (index + 1) + ' ends')
@@ -363,8 +430,11 @@
         remove.setAttribute('aria-label', 'Remove window ' + (index + 1))
       })
       const addExtra = get('action', 'add-extra')
-      if (addExtra) addExtra.hidden = !extra.hidden
-      const full = taken.size >= 7
+      // The add control stays visible while blocks are open (like Add window),
+      // except where a page cannot hold more than one block.
+      if (addExtra) addExtra.hidden = canCopy ? false : !extra.hidden
+      const mainFull = taken.size >= 7
+      const full = used.size >= 7
       if (addExtra) {
         addExtra.disabled = full
         addExtra.setAttribute('aria-disabled', String(full))
@@ -383,7 +453,7 @@
       // hidden plus an inline display: the copied class may set display itself.
       allDaysNote.hidden = !full
       allDaysNote.style.display = full ? '' : 'none'
-      allDaysNote.textContent = extra.hidden ? allDaysText : allDaysOpenText
+      allDaysNote.textContent = !mainFull ? noDayLeftText : list.length ? allDaysOpenText : allDaysText
       error.textContent = validateHours(read())
       refreshClock()
       renderStatus()
@@ -460,7 +530,8 @@
 
     root.addEventListener('click', (event) => {
       const day = event.target.closest('[data-day]')
-      if (day && (days.contains(day) || extraDays.contains(day)) && !day.disabled) {
+      const inBlock = day && blocks().some((block) => blockDays(block).contains(day))
+      if (day && (days.contains(day) || inBlock) && !day.disabled) {
         day.setAttribute('aria-pressed', String(day.getAttribute('aria-pressed') !== 'true'))
       } else {
         const action = event.target.closest('[data-calls-step-action]')
@@ -476,12 +547,17 @@
             // Kaeser 2026-12-01: with every day in the main hours there is no
             // day left for Additional days; the note says why.
             if (allDaysTaken()) { event.preventDefault(); return }
-            extra.hidden = false
+            if (extra.hidden) renderBlocks([{ days: [] }])
+            else if (canCopy) addCopy({ days: [] })
             break
-          case 'remove-extra':
-            extra.hidden = true
-            for (const extraDay of extraDays.querySelectorAll('[data-day]')) extraDay.setAttribute('aria-pressed', 'false')
+          case 'remove-extra': {
+            const block = action.closest(selector('element', 'extra'))
+            const list = blocks()
+            const index = list.indexOf(block)
+            if (index === -1) return
+            renderBlocks(list.map(readBlock).filter((_, i) => i !== index))
             break
+          }
           default: return
         }
       }
@@ -544,14 +620,8 @@
           setTime(row.querySelector(selector('input', 'window-end')), window.end)
         }
       }
-      if (next.extra !== undefined) {
-        const on = Boolean(next.extra && Array.isArray(next.extra.days) && next.extra.days.length)
-        extra.hidden = !on
-        pressDays(extraDays, on ? next.extra.days : [])
-        if (on) {
-          setTime(get('input', 'extra-start'), next.extra.start)
-          setTime(get('input', 'extra-end'), next.extra.end)
-        }
+      if (next.extras !== undefined || next.extra !== undefined) {
+        renderBlocks(extrasOf(next).filter((block) => block && Array.isArray(block.days) && block.days.length))
       }
       if (next.free) {
         setSwitch(freeToggle, next.free.enabled)

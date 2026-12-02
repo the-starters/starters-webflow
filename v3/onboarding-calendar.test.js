@@ -461,14 +461,14 @@ test('fromItems is the reverse of toItems for every shape the editor writes', ()
   const hours = {
     days: [1, 3, 5],
     windows: [{ start: '9:00 AM', end: '12:00 PM' }, { start: '1:00 PM', end: '5:30 PM' }, { start: '6:00 PM', end: '7:00 PM' }],
-    extra: { days: [6], start: '10:00 AM', end: '2:00 PM' },
+    extras: [{ days: [6], start: '10:00 AM', end: '2:00 PM' }, { days: [0], start: '8:00 AM', end: '9:00 AM' }],
   }
   const back = fromItems(toItems(hours))
   assert.deepEqual(back.rest, {})
   assert.deepEqual(back.hours, {
     days: [1, 3, 5],
     windows: [{ start: '09:00', end: '12:00' }, { start: '13:00', end: '17:30' }, { start: '18:00', end: '19:00' }],
-    extra: { days: [6], start: '10:00', end: '14:00' },
+    extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }],
   })
 })
 
@@ -484,7 +484,7 @@ test('fromItems orders window-10 after window-2 and keeps dashboard overrides in
   const { hours, rest } = fromItems(items)
   assert.deepEqual(hours.days, [1, 5])
   assert.deepEqual(hours.windows.map((w) => w.start), ['09:00', '11:00', '15:00'])
-  assert.deepEqual(hours.extra, { days: [6], start: '10:00', end: '11:00' })
+  assert.deepEqual(hours.extras, [{ days: [6], start: '10:00', end: '11:00' }])
   assert.deepEqual(Object.keys(rest).sort(), ['override-1700', 'override-a'])
 })
 
@@ -495,7 +495,7 @@ const to12h = (value) => {
 const asEditor = (hours) => ({
   ...hours,
   windows: hours.windows.map((w) => ({ start: to12h(w.start), end: to12h(w.end) })),
-  extra: hours.extra && { ...hours.extra, start: to12h(hours.extra.start), end: to12h(hours.extra.end) },
+  extras: hours.extras.map((block) => ({ ...block, start: to12h(block.start), end: to12h(block.end) })),
 })
 const DASHBOARD = {
   general: { days: [1, 2, 4, 5], start: '09:00', end: '17:00', defaultDays: [1, 2, 3, 4, 5] },
@@ -504,7 +504,7 @@ const DASHBOARD = {
 
 test('a dashboard day override loads as the full weekly hours and round-trips unchanged', () => {
   const { hours, rest } = fromItems(structuredClone(DASHBOARD))
-  assert.deepEqual(hours, { days: [1, 2, 3, 4, 5], windows: [{ start: '09:00', end: '17:00' }], extra: null })
+  assert.deepEqual(hours, { days: [1, 2, 3, 4, 5], windows: [{ start: '09:00', end: '17:00' }], extras: [] })
   assert.deepEqual(rest, { '3f2a9c1e-uuid': DASHBOARD['3f2a9c1e-uuid'] })
   assert.deepEqual(toItems(asEditor(hours), rest, hours.days), DASHBOARD)
 })
@@ -556,7 +556,7 @@ test('a dashboard same-day window round-trips with its defaultDays', () => {
     'override-1731': { days: [3], start: '10:00', end: '11:00' },
   }
   const { hours, rest } = fromItems(structuredClone(saved))
-  assert.equal(hours.extra, null)
+  assert.deepEqual(hours.extras, [])
   assert.deepEqual(toItems(asEditor(hours), rest, hours.days), {
     'override-1731': saved['override-1731'],
     general: saved.general,
@@ -848,4 +848,60 @@ test('onboarding v2 does not load hours or keep a Build Profile draft', async ()
   await settle()
   assert.deepEqual(loads, [])
   assert.equal([...page.storage.keys()].some((k) => k.startsWith('starters-build-profile-hours:')), false)
+})
+
+// Jai 2026-12-02: more than one Additional days block.
+test('several Additional days blocks save as override-onboarding, override-onboarding-2, ... and load back in order', () => {
+  const hours = {
+    days: [1, 2],
+    windows: [{ start: '9:00 AM', end: '5:00 PM' }],
+    extras: [
+      { days: [6], start: '10:00 AM', end: '2:00 PM' },
+      { days: [0, 3], start: '8:00 AM', end: '9:00 AM' },
+      { days: [], start: '9:00 AM', end: '1:00 PM' },
+    ],
+  }
+  const items = toItems(hours)
+  assert.deepEqual(Object.keys(items).filter((k) => k.startsWith('override')), ['override-onboarding', 'override-onboarding-2'])
+  assert.deepEqual(items['override-onboarding-2'], { days: [0, 3], start: '08:00', end: '09:00' })
+  const reordered = { general: items.general, 'override-onboarding-10': { days: [4], start: '07:00', end: '08:00' }, ...items }
+  assert.deepEqual(fromItems(reordered).hours.extras.map((block) => block.days), [[6], [0, 3], [4]])
+  assert.deepEqual(fromItems(reordered).rest, {})
+})
+
+test('a legacy single extra still saves to override-onboarding', () => {
+  const items = toItems({ days: [1], windows: [{ start: '9:00 AM', end: '5:00 PM' }], extra: { days: [6], start: '10:00 AM', end: '2:00 PM' } })
+  assert.deepEqual(items['override-onboarding'], { days: [6], start: '10:00', end: '14:00' })
+})
+
+test('a dashboard override key that only starts with override- stays in rest', () => {
+  const { hours, rest } = fromItems({
+    general: { days: [1], start: '09:00', end: '17:00', defaultDays: [1] },
+    'override-onboarding-x': { days: [2], start: '09:00', end: '10:00' },
+    'override-1733000000000-ab12': { days: [3], start: '09:00', end: '10:00' },
+  })
+  assert.deepEqual(hours.extras, [])
+  assert.deepEqual(Object.keys(rest).sort(), ['override-1733000000000-ab12', 'override-onboarding-x'])
+})
+
+test('an hours draft with several Additional days blocks reloads as it was', async () => {
+  const twoBlocks = { ...EDITED, extras: [{ days: [6], start: '10:00 AM', end: '2:00 PM' }, { days: [0], start: '8:00 AM', end: '9:00 AM' }] }
+  const first = makeHoursPage({ starter: savedStarter() })
+  createController(first.win).mount()
+  await settle()
+  first.edit(twoBlocks)
+  await settle()
+  const reload = makeHoursPage({ starter: savedStarter(), storage: first.win.localStorage })
+  createController(reload.win).mount()
+  await settle()
+  assert.deepEqual(reload.loads, [twoBlocks])
+})
+
+test('an older hours draft with a single extra still reloads', async () => {
+  const legacy = { ...EDITED, extra: { days: [6], start: '10:00 AM', end: '2:00 PM' } }
+  const page = makeHoursPage({ starter: savedStarter() })
+  page.storage.set(DRAFT_KEY, JSON.stringify({ v: 1, at: Date.now(), hours: legacy }))
+  createController(page.win).mount()
+  await settle()
+  assert.deepEqual(page.loads, [legacy])
 })

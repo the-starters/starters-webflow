@@ -340,7 +340,7 @@ test('load fills the editor from the Starter row and both settings readers, with
     timezone: 'Asia/Manila',
     days: [1, 2, 3],
     windows: [{ start: '9:00 AM', end: '12:00 PM' }, { start: '1:00 PM', end: '5:00 PM' }],
-    extra: null,
+    extras: [],
   })
   assert.equal(page.freeToggle.checked, true)
   assert.equal(page.description.value, 'Say hi')
