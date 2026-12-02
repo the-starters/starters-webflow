@@ -368,8 +368,17 @@
       if (addExtra) {
         addExtra.disabled = full
         addExtra.setAttribute('aria-disabled', String(full))
-        addExtra.style.cursor = full ? 'not-allowed' : ''
-        addExtra.style.opacity = full ? '0.5' : ''
+        // 2026-12-02: on Edit Profile the control is a display:contents wrapper,
+        // so styles on it do not show. Dim the visible button component
+        // ([data-button-style]) and its inner native button instead.
+        const look = addExtra.matches?.('[data-button-style]') ? addExtra : addExtra.querySelector('[data-button-style]') || addExtra
+        look.style.cursor = full ? 'not-allowed' : ''
+        look.style.opacity = full ? '0.5' : ''
+        const native = addExtra.querySelector('button')
+        if (native) {
+          native.disabled = full
+          native.setAttribute('aria-disabled', String(full))
+        }
       }
       // hidden plus an inline display: the copied class may set display itself.
       allDaysNote.hidden = !full

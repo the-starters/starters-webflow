@@ -144,9 +144,17 @@
       }
       // Kaeser 2026-12-01: no "Skip for now" on the forced setup modal. The
       // authored Skip controls are hidden; the close control stays.
+      // 2026-12-02: on the dashboard the attribute sits on the invisible click
+      // layer of the shared Webflow button component; the visible label is a
+      // sibling inside the component wrapper ([data-button-style]). Hide that
+      // whole wrapper when it holds this one control, else the control itself.
       for (const skip of dialog.querySelectorAll('[data-setup-action="skip"]')) {
-        skip.hidden = true
-        if (skip.style) skip.style.display = 'none'
+        const wrapper = typeof skip.closest === 'function' ? skip.closest('[data-button-style]') : null
+        const target = wrapper && dialog.contains(wrapper) && wrapper.querySelectorAll('[data-setup-action]').length === 1 ? wrapper : skip
+        for (const node of target === skip ? [skip] : [target, skip]) {
+          node.hidden = true
+          if (node.style) node.style.display = 'none'
+        }
       }
       showStep(dialog, missing[0])
     }
