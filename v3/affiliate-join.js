@@ -8,10 +8,19 @@
  * who enter the code at checkout get the discount, and the Starter is credited.
  * Opening the page again shows the same code. No Rewardful anywhere.
  *
- * Webflow needs one empty element and this script:
+ * Webflow needs one element and this script:
  *
  *   <div data-aff-join data-aff-terms-url="/friends-terms"></div>
  *   <script defer src="https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@<ref>/v3/affiliate-join.js"></script>
+ *
+ * In the site pop-up (a CMS dialog on /modals, global-embeds/modal/), the
+ * element is `<div data-aff-join="popup"></div>` inside the dialog, and the
+ * script is loaded on the pages where the pop-up can open. The script finds
+ * elements added after the page loaded, waits until their dialog opens, then
+ * asks for the member's code with no form (POST /join {auto: true}): someone
+ * already in the program sees their code and link, and a new Starter is
+ * enrolled when the program rules have "Enroll new Starters automatically" on.
+ * With that switch off, the pop-up shows the terms box and Get my code instead.
  *
  * Optional attributes on the element:
  *   data-aff-api        aff-api base URL (https only, or http://localhost for a
@@ -106,6 +115,19 @@
         if (typeof value !== 'string') return null
         value = value.trim()
         return /^\/[A-Za-z0-9/_-]*$/.test(value) || /^https:\/\/[^\s]+$/.test(value) ? value : null
+    }
+
+    /** "popup" for an element inside the site pop-up (data-aff-join="popup"), else "page". */
+    var modeOf = function (mount) {
+        var value = mount && mount.getAttribute ? mount.getAttribute('data-aff-join') : null
+        return value === 'popup' ? 'popup' : 'page'
+    }
+
+    /** Where a sign-up came from: the element's data-aff-from, "popup" in the pop-up, else the page's ?from=. */
+    var fromFor = function (mount) {
+        var own = mount && mount.getAttribute ? mount.getAttribute('data-aff-from') : null
+        if (typeof own === 'string' && FROM_RE.test(own)) return own
+        return modeOf(mount) === 'popup' ? 'popup' : fromParam()
     }
 
     /** The page's ?from= value when it is a short lowercase name, else null. */
@@ -261,8 +283,12 @@
         return { id: String(current.id || current._id), token: token }
     }
 
-    /** First view: where the signed-in member stands. */
+    /**
+     * First view: where the signed-in member stands. In the pop-up there is no form, so it asks
+     * for the code straight away (join with auto); on the page it only looks (POST /me).
+     */
     var load = async function (ctx) {
+        if (ctx.mode === 'popup') return join(ctx, { auto: true })
         try {
             var member = await signedInMember(ctx.memberstack)
             if (!member) return { name: 'signedOut' }
@@ -275,13 +301,16 @@
         }
     }
 
-    /** Signs the member up (or fetches their code again), with the page's ?from= value. */
-    var join = async function (ctx) {
+    /**
+     * Signs the member up (or fetches their code again), with where they came from. With
+     * { auto: true } there was no form (the pop-up): the server enrols only when the rules allow.
+     */
+    var join = async function (ctx, opts) {
         try {
             var member = await signedInMember(ctx.memberstack)
             if (!member) return { name: 'signedOut' }
-            var body = { member_token: member.token, accept_terms: true }
-            var from = fromParam()
+            var body = opts && opts.auto ? { member_token: member.token, auto: true } : { member_token: member.token, accept_terms: true }
+            var from = ctx.from === undefined ? fromParam() : ctx.from
             if (from) body.from = from
             var view = viewFromReply(await post(ctx.base, 'join', body))
             rememberJoined(member.id, view)
@@ -324,7 +353,10 @@
         '.aff-join .aj-share{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}',
         '.aff-join .aj-note{padding-top:16px;border-top:1px solid #e3ebe8;font-size:14px;color:var(--aj-soft)}',
         '.aff-join .aj-status{font-size:14px;color:var(--aj-soft);min-height:1.5em}',
+        '.aff-join.aff-join--popup{max-width:none;margin:0;padding:0;border:0;border-radius:0;background:transparent;gap:16px}',
+        '.aff-join.aff-join--popup h2{font-size:30px}',
         '@media (max-width:479px){.aff-join{padding:22px 18px;border-radius:16px}.aff-join h2{font-size:28px}.aff-join .aj-code{font-size:28px}',
+        '.aff-join.aff-join--popup{padding:0}',
         '.aff-join .aj-row{flex-direction:column;align-items:stretch}}',
     ].join('')
 
@@ -396,6 +428,25 @@
         return reward ? 'Earn ' + reward + ' for every Brand you bring' : 'Refer Brands to The Starters'
     }
 
+    /**
+     * The heading and first line above the code. On the page the Starter has just joined; in the
+     * pop-up nobody signed up, so it says what the code is for.
+     */
+    var readyCopy = function (view, mode) {
+        var reward = rewardText(view.rules)
+        if (mode === 'popup') {
+            return {
+                heading: inviteHeading(view.rules),
+                text: 'Share your code with Brands that hire freelancers. When a Brand enters it at checkout and pays, you get ' +
+                    (reward || 'a reward') + '.',
+            }
+        }
+        return {
+            heading: view.firstName ? 'You’re in, ' + view.firstName : 'You’re in',
+            text: 'Ask the Brand to enter your code at checkout. That is how the ' + (reward || 'reward') + ' is credited to you.',
+        }
+    }
+
     var views = {
         loading: function () {
             return [el('p', { className: 'aj-status' }, ['Loading…'])]
@@ -440,17 +491,18 @@
                 status,
             ]
         },
-        ready: function (view) {
+        ready: function (view, ctx) {
+            var copy = readyCopy(view, ctx.mode)
+            var bonus = bonusText(view.rules)
             var status = el('p', { className: 'aj-status', role: 'status', 'aria-live': 'polite' })
             var discount = discountText(view.discount)
-            var reward = rewardText(view.rules)
             var shareText = 'Hiring freelance talent? Use my code ' + view.code + ' on The Starters' +
                 (discount ? ' for ' + discount.replace("a Brand's", 'your') : '') + '.' + (view.link ? ' ' + view.link : '')
             var mailto = 'mailto:?subject=' + encodeURIComponent('A code for The Starters') + '&body=' + encodeURIComponent(shareText)
             var linkedIn = view.link ? 'https://www.linkedin.com/sharing/share-offsite/?url=' + encodeURIComponent(view.link) : null
             return [
-                heading(view.firstName ? 'You’re in, ' + view.firstName : 'You’re in'),
-                el('p', null, ['Ask the Brand to enter your code at checkout. That is how the ' + (reward || 'reward') + ' is credited to you.']),
+                heading(copy.heading),
+                el('p', null, [copy.text]),
                 el('div', { className: 'aj-card' }, [
                     el('span', { className: 'aj-label' }, ['Your code']),
                     el('span', { className: 'aj-code' }, [view.code]),
@@ -468,7 +520,7 @@
                     linkedIn ? el('a', { className: 'aj-btn aj-secondary', href: linkedIn, target: '_blank', rel: 'noopener' }, ['LinkedIn']) : null,
                 ]),
                 status,
-                el('p', { className: 'aj-note' }, [payoutText(view.rules)]),
+                el('p', { className: 'aj-note' }, [(ctx.mode === 'popup' && bonus ? 'Bonus: ' + bonus + '. ' : '') + payoutText(view.rules)]),
             ]
         },
         noCode: function (view, ctx) {
@@ -503,7 +555,8 @@
     var render = function (mount, view, ctx) {
         var build = views[view.name] || views.error
         mount.textContent = ''
-        mount.className = (mount.className.replace(/\baff-join\b/g, '').trim() + ' aff-join').trim()
+        var rest = mount.className.replace(/\baff-join(--popup)?\b/g, '').replace(/\s+/g, ' ').trim()
+        mount.className = (rest + ' aff-join' + (ctx.mode === 'popup' ? ' aff-join--popup' : '')).trim()
         mount.setAttribute('data-aff-join-state', view.name)
         mount.setAttribute('aria-labelledby', 'aff-join-title')
         build(view, ctx).forEach(function (node) {
@@ -517,7 +570,7 @@
     var start = async function (mount) {
         addStyle()
         var base = apiBase(mount)
-        var ctx = { base: base, memberstack: null, termsUrl: termsUrl(mount) }
+        var ctx = { base: base, memberstack: null, termsUrl: termsUrl(mount), mode: modeOf(mount), from: fromFor(mount) }
         var show = function (view, focus) {
             render(mount, view, ctx)
             if (focus) {
@@ -537,14 +590,48 @@
         show(await load(ctx))
     }
 
+    /**
+     * Starts an element once. One inside a closed dialog (the site pop-up loads its dialog closed,
+     * then opens it) waits until the dialog opens, so nobody is enrolled by a pop-up they never saw.
+     */
+    var mountWhenOpen = function (node) {
+        if (!node || node.__affJoinStarted) return
+        var dialog = node.closest ? node.closest('dialog') : null
+        if (dialog && !dialog.open) {
+            if (node.__affJoinWaiting || typeof MutationObserver === 'undefined') return
+            node.__affJoinWaiting = true
+            var watcher = new MutationObserver(function () {
+                if (!dialog.open) return
+                watcher.disconnect()
+                node.__affJoinWaiting = false
+                mountWhenOpen(node)
+            })
+            watcher.observe(dialog, { attributes: true, attributeFilter: ['open'] })
+            return
+        }
+        node.__affJoinStarted = true
+        log('release ' + RELEASE + ', ' + modeOf(node))
+        start(node).catch(function (error) {
+            log('start failed: ' + (error && error.message ? error.message : String(error)))
+        })
+    }
+
+    var scan = function (root) {
+        if (!root || root.nodeType !== 1) return
+        if (root.matches && root.matches('[data-aff-join]')) mountWhenOpen(root)
+        if (root.querySelectorAll) Array.prototype.forEach.call(root.querySelectorAll('[data-aff-join]'), mountWhenOpen)
+    }
+
     var boot = function () {
         try {
-            var mount = document.querySelector('[data-aff-join]')
-            if (!mount) return
-            log('release ' + RELEASE)
-            start(mount).catch(function (error) {
-                log('start failed: ' + (error && error.message ? error.message : String(error)))
-            })
+            scan(document.body || document.documentElement)
+            // the pop-up adds its dialog later, so keep watching for new elements
+            if (typeof MutationObserver === 'undefined' || !document.body) return
+            new MutationObserver(function (records) {
+                records.forEach(function (record) {
+                    Array.prototype.forEach.call(record.addedNodes, scan)
+                })
+            }).observe(document.body, { childList: true, subtree: true })
         } catch (error) {
             log('boot failed: ' + (error && error.message ? error.message : String(error)))
         }
@@ -556,6 +643,9 @@
         termsUrl: termsUrl,
         loginHref: loginHref,
         fromParam: fromParam,
+        modeOf: modeOf,
+        fromFor: fromFor,
+        readyCopy: readyCopy,
         rewardText: rewardText,
         bonusText: bonusText,
         discountText: discountText,

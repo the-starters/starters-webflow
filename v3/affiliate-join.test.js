@@ -153,3 +153,53 @@ test('uses window.STARTERS_AFF_API_BASE when the element has no data-aff-api', (
     const bad = load({}, { globalBase: 'http://evil.example/aff-api' })
     assert.equal(bad.api.apiBase(mount({})), API)
 })
+
+test('in the pop-up it asks for the code with no form, as coming from the pop-up', async () => {
+    const ready = { ok: true, status: 'ready', code: 'MAYA', link: 'https://www.thestarters.com/?via=maya', rules: RULES }
+    const { api, calls, storage } = load({ join: { status: 200, body: ready } }, { search: '' })
+    const view = await api.load({ base: API, memberstack: signedIn(), mode: 'popup', from: 'popup' })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].url, API + '/join')
+    assert.deepEqual(calls[0].body, { member_token: 'ms-token', auto: true, from: 'popup' })
+    assert.equal(view.name, 'ready')
+    assert.equal(storage.get('thestarters:aff-joined:mem_sb_maya1'), '1')
+})
+
+test('in the pop-up, with automatic enrolment off, a new Starter gets the terms box', async () => {
+    const { api } = load({ join: { status: 200, body: { ok: true, status: 'none', rules: RULES } } }, { search: '' })
+    const view = await api.load({ base: API, memberstack: signedIn(), mode: 'popup', from: 'popup' })
+    assert.equal(view.name, 'invite')
+})
+
+test('the page still only looks first, and its form still sends the terms', async () => {
+    const { api, calls } = load({
+        me: { status: 200, body: { ok: true, status: 'none', rules: RULES } },
+        join: { status: 200, body: { ok: true, status: 'ready', code: 'MAYA' } },
+    }, { search: '' })
+    await api.load({ base: API, memberstack: signedIn(), mode: 'page' })
+    await api.join({ base: API, memberstack: signedIn(), mode: 'page' })
+    assert.equal(calls[0].url, API + '/me')
+    assert.deepEqual(calls[1].body, { member_token: 'ms-token', accept_terms: true })
+})
+
+test('tells the pop-up from the page, and where a sign-up came from', () => {
+    const { api } = load({}, { search: '?from=email' })
+    assert.equal(api.modeOf(mount({ 'data-aff-join': 'popup' })), 'popup')
+    assert.equal(api.modeOf(mount({ 'data-aff-join': '' })), 'page')
+    assert.equal(api.fromFor(mount({ 'data-aff-join': 'popup' })), 'popup')
+    assert.equal(api.fromFor(mount({ 'data-aff-join': 'popup', 'data-aff-from': 'dashboard-cta' })), 'dashboard-cta')
+    assert.equal(api.fromFor(mount({ 'data-aff-join': '' })), 'email')
+    assert.equal(api.fromFor(mount({ 'data-aff-join': '', 'data-aff-from': 'Bad Value' })), 'email')
+})
+
+test('the pop-up says what the code is for; the page says the Starter is in', () => {
+    const { api } = load()
+    assert.deepEqual({ ...api.readyCopy({ rules: RULES, firstName: 'Maya' }, 'popup') }, {
+        heading: 'Earn $300 for every Brand you bring',
+        text: 'Share your code with Brands that hire freelancers. When a Brand enters it at checkout and pays, you get $300.',
+    })
+    assert.deepEqual({ ...api.readyCopy({ rules: RULES, firstName: 'Maya' }, 'page') }, {
+        heading: 'You’re in, Maya',
+        text: 'Ask the Brand to enter your code at checkout. That is how the $300 is credited to you.',
+    })
+})

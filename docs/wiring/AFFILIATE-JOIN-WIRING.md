@@ -1,18 +1,66 @@
 # Affiliate sign-up page (Friends of The Starters) — wiring
 
-`v3/affiliate-join.js` is the sign-up page for the in-house affiliate program
-that replaces Rewardful. A signed-in Starter opens the page, accepts the terms
-and gets a promo code and a link straight away. Opening the page again shows
-the same code. Nothing on the page or its backend uses Rewardful.
+`v3/affiliate-join.js` shows a Starter their promo code and link for the
+in-house affiliate program that replaces Rewardful. Nothing in it or its
+backend uses Rewardful.
 
 Status: **unreleased**. Nothing here is on the Webflow site yet.
 
-## How people get there
+## In the site pop-up, with no sign-up (the plan from 2 Dec 2026)
 
-The site's existing pop-up campaigns
+When a Starter logs in, the site pop-up shows their code and link straight
+away. There is no form.
+
+| Pop-up row setting | Value |
+| --- | --- |
+| Audience | Starter only (`aud-starter`) |
+| Destinations | pages Starters land on after logging in, for example `/starter-dashboard` |
+| Campaign key | `friends-invite` |
+| Skip affiliates | off (everyone, affiliates included, should see their code) |
+| Dialog content | the pop-up's own title, close button and instructions as designed, plus one element: `<div data-aff-join="popup"></div>` |
+
+The script must be on the pages where the pop-up can open (site-wide code, or
+the page code of those pages). It is inert where there is no `data-aff-join`
+element:
+
+```html
+<script defer src="https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@<ref>/v3/affiliate-join.js"></script>
+```
+
+What happens: the pop-up loads its dialog after the page and opens it; the
+script waits until the dialog is open, then calls `aff-api` `POST /join
+{auto: true, from: "popup"}` with the member's Memberstack token.
+
+- Someone already in the program (tied to their Memberstack account, or
+  matched by a verified email, which covers the affiliates imported from
+  Rewardful) sees their own code and link.
+- A new Starter is added to the program, gets a code made in Stripe and sees it,
+  but only while Program rules has **Enroll new Starters automatically** on.
+  They are stored with source `auto`, `joined_via` = `popup` and no terms
+  acceptance. With the switch off, the pop-up shows the terms box and Get my
+  code instead.
+- Brands never get a code (the rules say Starters only; the row's audience is
+  Starters too).
+
+Seen once per member, like every pop-up campaign. A dashboard button that opens
+it again is planned and needs a design first.
+
+On staging, point the script at the staging function with one host-gated line
+in the site head code (it does nothing on thestarters.com):
+
+```html
+<script>if (location.hostname === 'the-starters-3-0.webflow.io') window.STARTERS_AFF_API_BASE = 'https://<staging project>.supabase.co/functions/v1/aff-api'</script>
+```
+
+## The sign-up page (the first plan)
+
+Before the plan above, the pop-up only invited Starters and linked to a
+separate sign-up page with a terms box. That page still works (the element
+without `="popup"`), and the pop-up rule below still exists, in case a page is
+wanted later. The site's pop-up campaigns
 ([`global-embeds/modal/modal-campaigns.js`](../../global-embeds/modal/modal-campaigns.js))
-invite Starters. The pop-up needs no new code: a CMS row on `/modals` with the
-invite copy and one button that links to the sign-up page.
+would carry a CMS row on `/modals` with the invite copy and one button that
+links to the sign-up page.
 
 | Pop-up row setting | Value |
 | --- | --- |
