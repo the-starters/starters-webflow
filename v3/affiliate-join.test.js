@@ -5,6 +5,7 @@ const vm = require('node:vm')
 
 const source = fs.readFileSync(require.resolve('./affiliate-join.js'), 'utf8')
 const API = 'https://fquyhwkttuhxjzfrdhjt.supabase.co/functions/v1/aff-api'
+const PIN = '?forceFunctionRegion=ap-southeast-1'
 
 /**
  * Runs the script with no [data-aff-join] element, so it only exposes its
@@ -21,7 +22,7 @@ function load(answers = {}, opts = {}) {
         },
         fetch: async (url, init) => {
             calls.push({ url, init, body: JSON.parse(init.body) })
-            const route = url.slice(url.lastIndexOf('/') + 1)
+            const route = url.split('?')[0].slice(url.split('?')[0].lastIndexOf('/') + 1)
             const answer = answers[route] || { status: 404, body: { ok: false, error: 'not_found' } }
             return { status: answer.status, json: async () => answer.body }
         },
@@ -55,7 +56,7 @@ test('asks /me with the member token only, and shows the invite with the rules',
     const view = await api.load({ base: API, memberstack: signedIn() })
     assert.equal(view.name, 'invite')
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].url, API + '/me')
+    assert.equal(calls[0].url, API + '/me' + PIN)
     assert.deepEqual(calls[0].body, { member_token: 'ms-token' })
     assert.equal(calls[0].init.credentials, 'omit')
     assert.equal(calls[0].init.headers['content-type'], 'text/plain;charset=UTF-8')
@@ -146,6 +147,13 @@ test('remembers a joined member for the pop-up, and nobody who has not joined', 
     assert.equal(pending.storage.get('thestarters:aff-joined:mem_sb_maya1'), '1')
 })
 
+test('runs the Supabase function next to the database, but leaves a local preview alone', () => {
+    const { api } = load()
+    assert.equal(api.endpoint(API, 'join'), API + '/join?forceFunctionRegion=ap-southeast-1')
+    assert.equal(api.endpoint('https://branch.supabase.co/functions/v1/aff-api', 'me'), 'https://branch.supabase.co/functions/v1/aff-api/me?forceFunctionRegion=ap-southeast-1')
+    assert.equal(api.endpoint('http://localhost:8787/aff-api', 'me'), 'http://localhost:8787/aff-api/me')
+})
+
 test('uses window.STARTERS_AFF_API_BASE when the element has no data-aff-api', () => {
     const { api } = load({}, { globalBase: 'https://branch.supabase.co/functions/v1/aff-api' })
     assert.equal(api.apiBase(mount({})), 'https://branch.supabase.co/functions/v1/aff-api')
@@ -159,7 +167,7 @@ test('in the pop-up it asks for the code with no form, as coming from the pop-up
     const { api, calls, storage } = load({ join: { status: 200, body: ready } }, { search: '' })
     const view = await api.load({ base: API, memberstack: signedIn(), mode: 'popup', from: 'popup' })
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].url, API + '/join')
+    assert.equal(calls[0].url, API + '/join' + PIN)
     assert.deepEqual(calls[0].body, { member_token: 'ms-token', auto: true, from: 'popup' })
     assert.equal(view.name, 'ready')
     assert.equal(storage.get('thestarters:aff-joined:mem_sb_maya1'), '1')
@@ -178,7 +186,7 @@ test('the page still only looks first, and its form still sends the terms', asyn
     }, { search: '' })
     await api.load({ base: API, memberstack: signedIn(), mode: 'page' })
     await api.join({ base: API, memberstack: signedIn(), mode: 'page' })
-    assert.equal(calls[0].url, API + '/me')
+    assert.equal(calls[0].url, API + '/me' + PIN)
     assert.deepEqual(calls[1].body, { member_token: 'ms-token', accept_terms: true })
 })
 

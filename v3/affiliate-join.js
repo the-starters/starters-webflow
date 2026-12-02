@@ -56,6 +56,11 @@
     var RELEASE = 'unreleased'
     var LOG_PREFIX = '[starters affiliate join]'
     var DEFAULT_API_BASE = 'https://fquyhwkttuhxjzfrdhjt.supabase.co/functions/v1/aff-api'
+    /**
+     * The database's region (Singapore). Supabase runs a function near the visitor unless told
+     * otherwise; aff-api makes several database calls per request, so it runs next to the database.
+     */
+    var FUNCTION_REGION = 'ap-southeast-1'
     var LOGIN_PATH = '/login'
     var MEMBERSTACK_POLL_MS = 100
     var MEMBERSTACK_MAX_WAIT_MS = 10000
@@ -218,8 +223,14 @@
         return member && (member.id || member._id) ? member : null
     }
 
+    /** The URL for a route. A Supabase function URL is pinned to FUNCTION_REGION; a local preview is not. */
+    var endpoint = function (base, route) {
+        var url = base + '/' + route
+        return /^https:\/\/[^/]+\.supabase\.co\/functions\//.test(base) ? url + '?forceFunctionRegion=' + FUNCTION_REGION : url
+    }
+
     var post = async function (base, route, body) {
-        var response = await window.fetch(base + '/' + route, {
+        var response = await window.fetch(endpoint(base, route), {
             method: 'POST',
             mode: 'cors',
             credentials: 'omit',
@@ -640,6 +651,7 @@
     window.StartersAffiliateJoin = {
         release: RELEASE,
         apiBase: apiBase,
+        endpoint: endpoint,
         termsUrl: termsUrl,
         loginHref: loginHref,
         fromParam: fromParam,

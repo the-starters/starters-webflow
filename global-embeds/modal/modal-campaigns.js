@@ -125,6 +125,9 @@
   const AFF_JOINED_PREFIX = 'thestarters:aff-joined:';
   const AFF_JOINED_STATUSES = ['ready', 'pending', 'suspended', 'needs_review'];
   const AFF_TIMEOUT_MS = 4000;
+  // aff-api runs next to its database (Singapore), not near the visitor: it makes several
+  // database calls per request (same pin as v3/affiliate-join.js).
+  const AFF_REGION_PIN = '?forceFunctionRegion=ap-southeast-1';
   const skipsAffiliates = (entry) => entry.value('skip-affiliates') === 'true';
 
   function affApiBase() {
@@ -141,7 +144,7 @@
     try { if (window.localStorage.getItem(AFF_JOINED_PREFIX + id) === '1') return 'affiliate'; } catch (_) {}
     const token = await memberstack.getMemberCookie();
     if (typeof token !== 'string' || !token) return 'affiliate-unknown';
-    const response = await window.fetch(affApiBase() + '/me', {
+    const response = await window.fetch(affApiBase() + '/me' + AFF_REGION_PIN, {
       method: 'POST', mode: 'cors', credentials: 'omit',
       headers: { 'content-type': 'text/plain;charset=UTF-8' }, body: JSON.stringify({ member_token: token }),
     });

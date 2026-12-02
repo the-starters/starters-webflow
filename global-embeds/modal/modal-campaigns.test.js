@@ -661,7 +661,7 @@ test('a Starter who has not joined sees the invite; the server is asked once wit
   await env.run()
   assert.equal(env.loads[0].key, 'friends-invite')
   assert.equal(calls.length, 1)
-  assert.equal(calls[0].url, AFF_API + '/me')
+  assert.equal(calls[0].url, AFF_API + '/me?forceFunctionRegion=ap-southeast-1')
   assert.deepEqual(calls[0].body, { member_token: 'ms-token' })
   assert.equal(calls[0].init.method, 'POST')
   assert.equal(calls[0].init.credentials, 'omit')
@@ -715,10 +715,10 @@ test('rows without the flag, signed-out visitors and seen invites never ask the 
 test('the server address can be pointed at staging with an https STARTERS_AFF_API_BASE only', async () => {
   const staging = affiliateEnv({ affBase: 'https://branch.supabase.co/functions/v1/aff-api/' })
   await staging.env.run()
-  assert.equal(staging.calls[0].url, 'https://branch.supabase.co/functions/v1/aff-api/me')
+  assert.equal(staging.calls[0].url, 'https://branch.supabase.co/functions/v1/aff-api/me?forceFunctionRegion=ap-southeast-1')
   const bad = affiliateEnv({ affBase: 'http://evil.example/aff-api' })
   await bad.env.run()
-  assert.equal(bad.calls[0].url, AFF_API + '/me')
+  assert.equal(bad.calls[0].url, AFF_API + '/me?forceFunctionRegion=ap-southeast-1')
 })
 
 test('?popup-as= decides the affiliate rule on staging without asking the server', async () => {
