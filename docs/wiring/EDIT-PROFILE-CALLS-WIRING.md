@@ -89,6 +89,14 @@ Already authored:
    dashboard setup gate scrolls staff to the Stripe card on that hash (JP 2026-11-17).
 9. Optional: `[data-calls-step-output="stripe-tag"]` inside the calls root mirrors the Stripe state
    ("Not connected", "Waiting for Stripe", "Verifying", "Connected").
+10. `[data-calls-step-action="save-calls"]` — the "Save" button (Kaeser 2026-12-03: same as the other Edit
+    Profile sections; JP: keep save-as-you-go). Put it inside the calls root or below it in the same Webflow
+    tab pane (`[data-w-tab]`). It can be a native `<button>` or a button component that wraps one; the
+    script disables the native button and sets `aria-disabled` / `aria-busy`. A click never submits a form
+    or follows a link.
+11. `[data-calls-step-output="save-status"]` — one short text element next to the Save button (same area
+    rule as item 10). It shows "Saving…", "All changes saved.", "Some changes were not saved. Check the
+    messages above." or "We couldn’t save your changes. Please try again.".
 
 No Stripe block on this page (Jai 2026-11-14 "A"). Starters set up Stripe on the dashboard Stripe card; the
 Paid row's Stripe reason links there through `/starter-dashboard#stripe` (item 8).
@@ -100,6 +108,7 @@ Paid row's Stripe reason links there through `/starter-dashboard#stripe` (item 8
 | `data-edit-calls-state` | calls root | `loading`, `ready`, `error` (load failed; nothing saves) |
 | `data-edit-calls-hours` | calls root | `saving`, `saved`, `error` |
 | `data-edit-calls-state` | each `[data-call-settings-service]` row | `saving`, `saved`, `blocked`, `invalid`, `error` |
+| `data-edit-calls-save` | calls root | `saving`, `saved`, `error` (a Save result), `changed` (a change after the last Save) |
 
 ## Data flow
 
@@ -111,12 +120,15 @@ Paid row's Stripe reason links there through `/starter-dashboard#stripe` (item 8
 | Free off | `free-call-settings/disable/v3` `{config_id, expected_revision, idempotency_key}`, then a readback (no active service). |
 | Paid on | With no active service, the readiness check first: calendar and hours, Stripe linked, charges enabled, status fresh (the Stripe reason points to the dashboard, Jai 2026-11-14 "A"). Then the title and price check. Then `paid-call-settings/upsert/v3` `{config_id, title, price_cents, duration_minutes: 60, expected_revision, idempotency_key}` and a readback. A blocked switch stays on and saves when the calendar or Stripe changes. |
 | Paid off | `paid-call-settings/disable/v3`, then a readback. |
+| Save button | Cancels the queued autosaves. Hours: when they changed since the last good save or the last save failed, the same #12047 save; invalid hours are not sent and the reason shows. Then the same Free and Paid saves (each reads back; an unchanged service is not written). "All changes saved." only when the hours and both rows end `saved`; a blocked, invalid or failed row gives "Some changes were not saved." One Save at a time; disabled until the load succeeds. |
+| Leave page | While an autosave is queued or a save runs, `beforeunload` asks the browser to confirm. |
 | Google | `grants/oauth/v3` (#1456) with `redirect_uri` = this page; the pop-up returns here and `calendar-google-connect.js` finishes it: `grants/add/v3` (#1457) first; only its "replace" refusal removes the current grant (`grants/delete/v3`) and adds again; then #12047. A Google account used by another Starter (403) changes nothing and shows that reason. |
 | Stripe | `api:KZf7nFnk` `stripe_connect/status/v3` and `start/v3` through `onboarding-v2-stripe.js`; it fires `starters:stripe-connect-state` on `document`, which this module reads. |
 
 One writer per action: hours, Free and Paid each run one request at a time. A change made during a save runs
 once after it. An unchanged Free or Paid service is not written again. Connect Google saves the hours itself
-and cancels a queued hours autosave. Nothing saves before the load succeeds.
+and cancels a queued hours autosave. Nothing saves before the load succeeds. The Save button uses the same
+writers; it adds no endpoint and no second writer.
 
 ## Return URIs to add (before pinning `calendar-google-connect.js` here)
 
@@ -144,3 +156,6 @@ the redirect allowlist of `grants/oauth/v3` (#1456) and `grants/add/v3` (#1457):
    call saves.
 4. Connect Google: the pop-up returns to this page and closes; the calendar shows connected.
 5. Open `/starter-edit-profile` and `/starter-dashboard`: no request from this module.
+6. Save button: change a day and click Save at once: one #12047 request, then "All changes saved."; reload
+   shows the change. Turn Paid on with no Stripe and click Save: "Some changes were not saved.". Click Save
+   twice fast: one request. Change a day and close the tab before the pause: the browser asks to confirm.

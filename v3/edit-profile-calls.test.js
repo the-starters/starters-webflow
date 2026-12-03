@@ -130,6 +130,7 @@ function makePage(options = {}) {
     paid = { services: [], readiness: { ...READY } },
     fail = {},
     callback = null,
+    save = false,
   } = options
   const server = { starter, free: structuredClone(free), paid: structuredClone(paid), fail }
   const calls = []
@@ -170,14 +171,19 @@ function makePage(options = {}) {
     el('span', { 'data-calls-step-output': 'calendar-tag' }), connect,
     el('div', { 'data-calls-step-element': 'calendar-connected' }, [switchCalendar, disconnect]),
   ])
-  const root = el('div', { 'data-calls-step': 'root', 'data-calls-step-context': 'edit' }, [freeRow, paidRow, availability, calendarEl, error])
+  // Save button (Kaeser 2026-12-03): in the calls root, or below it in the same Webflow tab pane.
+  const saveButton = el('button', { 'data-calls-step-action': 'save-calls' })
+  const saveStatus = el('p', { 'data-calls-step-output': 'save-status' })
+  const root = el('div', { 'data-calls-step': 'root', 'data-calls-step-context': 'edit' },
+    [freeRow, paidRow, availability, calendarEl, error, ...(save === 'root' ? [saveButton, saveStatus] : [])])
   // Webflow Tabs: links and panes share data-w-tab; the Calls block sits in its pane.
   const tabLinks = tabs ? ['Personal Details', 'Calls'].map((name) => el('a', { 'data-w-tab': name, 'aria-selected': name === 'Personal Details' ? 'true' : 'false' })) : []
   const tabClicks = []
   const winListeners = {}
   tabLinks.forEach((link) => link.addEventListener('click', () => tabClicks.push(link.getAttribute('data-w-tab'))))
   const body = tabs
-    ? el('body', {}, [el('div', {}, tabLinks), el('div', { 'data-w-tab': 'Personal Details' }), el('div', { 'data-w-tab': 'Calls' }, [root])])
+    ? el('body', {}, [el('div', {}, tabLinks), el('div', { 'data-w-tab': 'Personal Details' }),
+      el('div', { 'data-w-tab': 'Calls' }, [root, ...(save === 'pane' ? [el('form', {}, [saveButton]), saveStatus] : [])])])
     : el('body', {}, [root])
   extra.hidden = true
   const storage = new Map()
@@ -267,6 +273,12 @@ function makePage(options = {}) {
     win, server, calls, warnings, root, error, freeToggle, description, paidToggle, title, price, freeRow, paidRow, freeStatus, paidStatus,
     days, windows, addWindow, addExtra, connect, switchCalendar, disconnect, tab, assigned, timers, storage, tabClicks,
     fireLoad: () => (winListeners.load || []).forEach((fn) => fn()),
+    fireUnload: () => {
+      const event = { returnValue: undefined, defaultPrevented: false, preventDefault() { this.defaultPrevented = true } }
+      ;(winListeners.beforeunload || []).forEach((fn) => fn(event))
+      return event
+    },
+    saveButton, saveStatus,
     controller, editor: () => editorFor(root), tick, writes, writesTo, stripe,
   }
 }
@@ -805,4 +817,142 @@ test('#calls while the page is still loading: the tab is selected only after win
   assert.deepEqual(page.tabClicks, [])
   page.fireLoad()
   assert.deepEqual(page.tabClicks, ['Calls'])
+})
+
+// ---- Save button (Kaeser 2026-12-03: keep save-as-you-go, add a Save button) ----
+
+const HOURS_READY = { calendar_connected: true, availability_configured: true }
+
+test('Save: disabled until the load succeeds; a failed load keeps it disabled and writes nothing', async () => {
+  const page = makePage({ save: 'root' })
+  const mounting = page.controller.mount()
+  assert.equal(page.saveButton.disabled, true, 'disabled while loading')
+  assert.equal(page.saveButton.getAttribute('aria-disabled'), 'true')
+  assert.equal(await mounting, 'ready')
+  assert.equal(page.saveButton.disabled, false)
+  assert.equal(page.saveButton.getAttribute('aria-disabled'), 'false')
+
+  const failed = makePage({ save: 'root', fail: { [FREE_GET]: 500 } })
+  assert.equal(await failed.controller.mount(), 'load-failed')
+  assert.equal(failed.saveButton.disabled, true)
+  failed.saveButton.disabled = false
+  failed.saveButton.click()
+  await failed.tick()
+  assert.equal(failed.writes().length, 0)
+  assert.equal(failed.saveStatus.textContent, '')
+})
+
+test('Save: runs the queued hours and description autosaves at once, reads back, and shows the result', async () => {
+  const page = await ready({ save: 'root', free: { services: [freeService()], readiness: HOURS_READY, public_description: 'Old' } })
+  page.days.querySelector('[data-day="4"]').click()
+  page.description.value = 'New intro'
+  page.description.dispatch('input')
+  assert.equal(page.writes().length, 0, 'autosaves are still queued')
+  page.saveButton.click()
+  assert.equal(page.saveButton.disabled, true, 'disabled while saving')
+  assert.equal(page.saveButton.getAttribute('aria-busy'), 'true')
+  assert.equal(page.saveStatus.textContent, 'Saving…')
+  await settle()
+  assert.equal(page.writesTo(ENSURE).length, 1)
+  assert.deepEqual(page.writesTo(ENSURE)[0].body.availability.items.general.defaultDays, [1, 2, 3, 4])
+  assert.equal(page.writesTo(FREE_UPSERT).length, 1)
+  assert.equal(page.writesTo(FREE_UPSERT)[0].body.description, 'New intro')
+  assert.equal(page.saveStatus.textContent, 'All changes saved.')
+  assert.equal(page.root.getAttribute('data-edit-calls-save'), 'saved')
+  assert.equal(page.saveButton.disabled, false)
+  assert.equal(page.saveButton.getAttribute('aria-busy'), null)
+  await page.tick()
+  assert.equal(page.writesTo(ENSURE).length, 1, 'the cancelled autosave timers do not write again')
+  assert.equal(page.writesTo(FREE_UPSERT).length, 1)
+})
+
+test('Save with nothing changed only reads back: no write', async () => {
+  const page = await ready({
+    save: 'root',
+    free: { services: [freeService()], readiness: HOURS_READY, public_description: 'Hi' },
+    paid: { services: [paidService()], readiness: { ...READY } },
+  })
+  const reads = page.calls.length
+  assert.equal(await page.controller.saveAll(), 'saved')
+  assert.equal(page.writes().length, 0)
+  assert.deepEqual(page.calls.slice(reads).map((c) => c.url).sort(), [FREE_GET, PAID_GET])
+  assert.equal(page.saveStatus.textContent, 'All changes saved.')
+})
+
+test('Save: a second click while a Save runs starts nothing new', async () => {
+  const page = await ready({ save: 'root' })
+  page.days.querySelector('[data-day="5"]').click()
+  const fetch = page.win.fetch
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  page.win.fetch = (url, init) => (url === ENSURE ? held.then(() => fetch(url, init)) : fetch(url, init))
+  const first = page.controller.saveAll()
+  assert.equal(page.controller.saveAll(), first, 'the same run is returned')
+  page.saveButton.disabled = false
+  page.saveButton.click()
+  release()
+  assert.equal(await first, 'saved')
+  await settle()
+  assert.equal(page.writesTo(ENSURE).length, 1)
+})
+
+test('Save: a blocked Paid call is reported as not saved', async () => {
+  const page = await ready({ save: 'root', paid: { services: [], readiness: { ...READY, stripe_connect_linked: false } } })
+  page.paidToggle.checked = true
+  page.title.value = 'Strategy call'
+  page.price.value = '150'
+  assert.equal(await page.controller.saveAll(), 'error')
+  assert.equal(page.writesTo(PAID_UPSERT).length, 0)
+  assert.equal(page.paidRow.getAttribute('data-edit-calls-state'), 'blocked')
+  assert.equal(page.saveStatus.textContent, 'Some changes were not saved. Check the messages above.')
+  assert.equal(page.root.getAttribute('data-edit-calls-save'), 'error')
+})
+
+test('Save: invalid hours are not sent and the reason shows', async () => {
+  const page = await ready({ save: 'root' })
+  for (const d of [1, 2, 3]) page.days.querySelector('[data-day="' + d + '"]').click()
+  assert.equal(await page.controller.saveAll(), 'error')
+  assert.equal(page.writesTo(ENSURE).length, 0)
+  assert.notEqual(page.error.textContent, '')
+  assert.equal(page.saveStatus.textContent, 'Some changes were not saved. Check the messages above.')
+})
+
+test('Save: a failed hours autosave is sent again by Save', async () => {
+  const page = await ready({ save: 'root', fail: { [ENSURE]: 500 } })
+  page.days.querySelector('[data-day="4"]').click()
+  await page.tick()
+  assert.equal(page.root.getAttribute('data-edit-calls-hours'), 'error')
+  delete page.server.fail[ENSURE]
+  assert.equal(await page.controller.saveAll(), 'saved')
+  assert.equal(page.root.getAttribute('data-edit-calls-hours'), 'saved')
+  assert.equal(page.calls.filter((c) => c.url === ENSURE).length, 2)
+})
+
+test('Save: a button below the Calls block in the tab pane works and never submits its form', async () => {
+  const page = await ready({ save: 'pane', tabs: true })
+  page.days.querySelector('[data-day="4"]').click()
+  const event = page.saveButton.click()
+  assert.equal(event.defaultPrevented, true)
+  await settle()
+  assert.equal(page.writesTo(ENSURE).length, 1)
+  assert.equal(page.saveStatus.textContent, 'All changes saved.')
+})
+
+test('Save: a new change clears the earlier Save result', async () => {
+  const page = await ready({ save: 'root' })
+  assert.equal(await page.controller.saveAll(), 'saved')
+  page.days.querySelector('[data-day="6"]').click()
+  assert.equal(page.root.getAttribute('data-edit-calls-save'), 'changed')
+  assert.equal(page.saveStatus.textContent, '')
+})
+
+test('Leaving the page with a change not saved yet asks the browser to confirm', async () => {
+  const page = await ready({ save: 'root' })
+  assert.equal(page.fireUnload().defaultPrevented, false, 'nothing pending')
+  page.days.querySelector('[data-day="4"]').click()
+  const pending = page.fireUnload()
+  assert.equal(pending.defaultPrevented, true)
+  assert.equal(pending.returnValue, '')
+  await page.tick()
+  assert.equal(page.fireUnload().defaultPrevented, false, 'the autosave finished')
 })

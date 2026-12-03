@@ -36,6 +36,14 @@
  *   Google     [data-calls-step-action="connect-google"|"switch-calendar"]:
  *              onboarding-calendar.js wireConnect() + calendar-google-connect.js
  *              (pop-up; this page is the OAuth return page).
+ *   Save       [data-calls-step-action="save-calls"] (Kaeser 2026-12-03, JP: keep
+ *              save-as-you-go and add a Save button). It cancels the queued
+ *              autosaves, saves the hours when they changed or the last save
+ *              failed, then runs the Free and Paid saves (each reads back and
+ *              checks). One Save at a time; the button is disabled while it
+ *              runs and until the load succeeds. The result shows in
+ *              [data-calls-step-output="save-status"]. Leaving the page while a
+ *              change is not saved yet asks the browser to confirm.
  *   Disconnect [data-calls-step-action="disconnect-calendar"] goes to the
  *              dashboard calendar section (/starter-dashboard) for now.
  *   Stripe     onboarding-v2-stripe.js + onboarding-stripe-view.js own the card
@@ -63,6 +71,8 @@
   const PAID = '/starter/paid-call-settings/'
   const CONNECT = '[data-calls-step-action="connect-google"], [data-calls-step-action="switch-calendar"]'
   const DISCONNECT = '[data-calls-step-action="disconnect-calendar"]'
+  const SAVE = '[data-calls-step-action="save-calls"]'
+  const SAVE_STATUS = '[data-calls-step-output="save-status"]'
   const HOURS_ACTIONS = ['add-window', 'remove-window', 'add-extra', 'remove-extra']
   const STRIPE_EVENT = 'starters:stripe-connect-state'
   const DASHBOARD_CALENDAR_URL = '/starter-dashboard'
@@ -94,6 +104,10 @@
     saved: 'Saved.',
     freeOff: 'Free calls are off.',
     paidOff: 'Paid calls are off.',
+    saving: 'Saving…',
+    saveDone: 'All changes saved.',
+    saveSome: 'Some changes were not saved. Check the messages above.',
+    saveFailed: 'We couldn’t save your changes. Please try again.',
   }
   const STRIPE_STATUS = { none: 'disconnected', opened: 'opened', pending: 'pending', ready: 'ready' }
 
@@ -161,6 +175,8 @@
     let free = null
     let paid = null
     let hoursTimer = null
+    let saveRun = null
+    let saveButtons = []
 
     function remember(items) {
       const parsed = deps.calendar.fromItems(items)
@@ -168,6 +184,7 @@
       return parsed
     }
     let hoursVersion = 0
+    let hoursSavedVersion = 0
     const textTimers = {}
     const lanes = {}
 
@@ -287,6 +304,7 @@
     function scheduleHours() {
       if (!loaded) return
       hoursVersion++
+      markChanged()
       if (hoursTimer !== null) win.clearTimeout(hoursTimer)
       hoursTimer = win.setTimeout(function () {
         hoursTimer = null
@@ -309,6 +327,7 @@
         try {
           await controller.save(editor)
           root.setAttribute('data-edit-calls-hours', 'saved')
+          hoursSavedVersion = version
           if (version === hoursVersion) editor.setStatus({ hoursSaved: true })
           return true
         } catch (error) {
@@ -456,6 +475,7 @@
 
     function scheduleText(name, sync) {
       if (!loaded) return
+      markChanged()
       if (textTimers[name] !== undefined) win.clearTimeout(textTimers[name])
       textTimers[name] = win.setTimeout(function () {
         delete textTimers[name]
@@ -468,7 +488,114 @@
         win.clearTimeout(textTimers[name])
         delete textTimers[name]
       }
-      if (loaded) sync()
+      if (!loaded) return
+      markChanged()
+      sync()
+    }
+
+    // ---- Save button (Kaeser 2026-12-03) ----
+
+    function inCallsArea(selector) {
+      const found = Array.prototype.slice.call(root.querySelectorAll(selector))
+      // The button can sit below the Calls block in the same Webflow tab pane.
+      const pane = typeof root.closest === 'function' ? root.closest('[data-w-tab]') : null
+      if (pane) pane.querySelectorAll(selector).forEach(function (el) { if (found.indexOf(el) === -1) found.push(el) })
+      return found
+    }
+
+    function setSaveButtons(enabled, busy) {
+      saveButtons.forEach(function (button) {
+        button.setAttribute('aria-disabled', String(!enabled))
+        if (busy) button.setAttribute('aria-busy', 'true')
+        else button.removeAttribute('aria-busy')
+        // A Webflow button component can wrap the native button.
+        const natives = button.tagName === 'BUTTON' ? [button] : Array.prototype.slice.call(button.querySelectorAll('button'))
+        natives.forEach(function (native) { native.disabled = !enabled })
+      })
+    }
+
+    function setSave(state, message) {
+      root.setAttribute('data-edit-calls-save', state)
+      inCallsArea(SAVE_STATUS).forEach(function (output) { output.textContent = message || '' })
+    }
+
+    // A new change makes an earlier Save result out of date.
+    function markChanged() {
+      if (saveRun || !root.getAttribute('data-edit-calls-save')) return
+      setSave('changed', '')
+    }
+
+    function pendingChanges() {
+      if (!loaded) return false
+      if (saveRun || hoursTimer !== null || Object.keys(textTimers).length) return true
+      return Object.keys(lanes).some(function (name) { return Boolean(lanes[name].running) })
+    }
+
+    function rowSaved(name) {
+      const row = service(name)
+      if (!row || !field(name, 'enabled')) return true
+      return row.getAttribute('data-edit-calls-state') === 'saved'
+    }
+
+    // The explicit Save: the same writers as the autosave, run now and checked.
+    function saveAll() {
+      if (!loaded) return Promise.resolve('not-loaded')
+      if (saveRun) return saveRun
+      saveRun = (async function () {
+        setSave('saving', COPY.saving)
+        setSaveButtons(false, true)
+        try {
+          Object.keys(textTimers).forEach(function (name) {
+            win.clearTimeout(textTimers[name])
+            delete textTimers[name]
+          })
+          const hoursPending = hoursTimer !== null || hoursVersion !== hoursSavedVersion ||
+            root.getAttribute('data-edit-calls-hours') === 'error'
+          cancelHoursTimer()
+          let hoursOk = true
+          const hoursError = editor.validate()
+          if (hoursError) {
+            showError(hoursError)
+            hoursOk = false
+          } else if (hoursPending) {
+            hoursOk = await saveHours()
+          } else if (lanes.hours && lanes.hours.running) {
+            hoursOk = await lanes.hours.running
+          }
+          await Promise.all([syncFree(), syncPaid()])
+          const ok = hoursOk && root.getAttribute('data-edit-calls-hours') !== 'error' && rowSaved('free') && rowSaved('paid')
+          setSave(ok ? 'saved' : 'error', ok ? COPY.saveDone : COPY.saveSome)
+          return ok ? 'saved' : 'error'
+        } catch (error) {
+          warn('save failed', error && error.message)
+          setSave('error', COPY.saveFailed)
+          return 'error'
+        } finally {
+          saveRun = null
+          setSaveButtons(true)
+        }
+      })()
+      return saveRun
+    }
+
+    function onSaveClick(event) {
+      // The button may sit in a form or be a link: never submit or navigate.
+      if (event && typeof event.preventDefault === 'function') event.preventDefault()
+      if (!loaded || saveRun) return
+      saveAll()
+    }
+
+    function onBeforeUnload(event) {
+      if (!pendingChanges()) return undefined
+      event.preventDefault()
+      event.returnValue = ''
+      return ''
+    }
+
+    function wireSave() {
+      saveButtons = inCallsArea(SAVE)
+      saveButtons.forEach(function (button) { button.addEventListener('click', onSaveClick) })
+      setSaveButtons(false)
     }
 
     function rowName(target) {
@@ -567,9 +694,12 @@
       root.addEventListener('click', onClick)
       root.addEventListener('change', onChange)
       root.addEventListener('input', onInput)
+      wireSave()
+      if (typeof win.addEventListener === 'function') win.addEventListener('beforeunload', onBeforeUnload)
       if (typeof win.document.addEventListener === 'function') win.document.addEventListener(STRIPE_EVENT, onStripe)
       if (!(await load())) return 'load-failed'
       controller.wireConnect(root, editor)
+      setSaveButtons(true)
       return 'ready'
     }
 
@@ -577,7 +707,7 @@
       if (win.console) win.console.warn.apply(win.console, ['[edit-profile-calls]'].concat(Array.prototype.slice.call(arguments)))
     }
 
-    return { mount, load, saveHours, syncFree, syncPaid }
+    return { mount, load, saveHours, syncFree, syncPaid, saveAll }
   }
 
   const exported = { bootAllowed, paidBlocker, paidIntent, createEditCalls, ROUTE }
