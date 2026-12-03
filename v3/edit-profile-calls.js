@@ -139,6 +139,19 @@
     return minutesOf(service) === FREE_DURATION_MINUTES && (cents === undefined || cents === null || cents === '' || Number(cents) === 0)
   }
 
+  // ep 5674 (2026-12-04) keeps the stored description when a create or the
+  // revision-1 placeholder activation sends none. Returns the text to accept
+  // from the readback in that case, else null (the readback must match).
+  function keptFreeDescription(sent, current, canonical) {
+    const stored = String((canonical && canonical.public_description) || '')
+    if (sent !== '' || stored === '') return null
+    if (!current) return stored
+    const status = current.sync_status
+    const placeholder = Object.prototype.hasOwnProperty.call(current, 'sync_status') &&
+      (status === null || status === '') && Number(current.revision) === 1
+    return placeholder ? stored : null
+  }
+
   function freeReady(value) {
     const readiness = (value && value.readiness) || {}
     return readiness.calendar_connected === true && readiness.availability_configured === true
@@ -411,7 +424,13 @@
           const canonical = await readFree()
           const saved = activeService(canonical, 'free-call')
           if (!saved || !freeValid(saved)) throw new Error('free-call settings did not match the 30-minute/$0 readback')
-          if (String(canonical.public_description || '') !== description) throw new Error('free-call description did not match the readback')
+          const kept = keptFreeDescription(description, current, canonical)
+          if (kept !== null) {
+            // Show the kept text so the next save sends it, not "" again.
+            if (input) input.value = kept
+          } else if (String(canonical.public_description || '') !== description) {
+            throw new Error('free-call description did not match the readback')
+          }
           free = canonical
           setRow('free', 'saved', COPY.saved)
         } catch (error) {
