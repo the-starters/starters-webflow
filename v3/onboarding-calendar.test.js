@@ -945,3 +945,153 @@ test('Build Profile Connect Google also sends the Free call description with its
   await settle()
   assert.equal(page.calls.find((c) => c.url === ENSURE).body.free_description, 'Quick intro')
 })
+
+// Build Profile Switch calendar + Disconnect (Kaeser 2026-12-03: both buttons
+// did nothing; their switch-google / disconnect-google attributes had no script).
+const DELETE = XANO + '/api:tCpV3oqd/grants/delete/v3'
+const GOOGLE_STARTER = { availability: { manager: 'calendar', items: {} }, nylas_grant_id: 'g-google', nylas_grant_email: 'kaeservs@gmail.com' }
+
+function makeCalendarCardPage({ confirm = true, deleteStatus = 200, deleteBody = { connected: false }, ensureFails = 0, starter = GOOGLE_STARTER, hours, freeDescription } = {}) {
+  const page = makeBuildPage({ hours, freeDescription })
+  const switchNative = new Node({ tag: 'button' })
+  const disconnectNative = new Node({ tag: 'button' })
+  const switchBtn = new Node({ 'data-calls-step-action': 'switch-google', 'data-opp-loading': 'false' }, [switchNative])
+  const disconnectBtn = new Node({ 'data-calls-step-action': 'disconnect-google', 'data-opp-loading': 'false' }, [disconnectNative])
+  const card = new Node({ 'data-calls-step-element': 'calendar' }, [new Node({ 'data-calls-step-element': 'calendar-connected' }, [switchBtn, disconnectBtn])])
+  page.connect.parent.appendChild(card)
+  let current = starter
+  let ensureLeft = ensureFails
+  const confirms = []
+  const loading = []
+  page.win.confirm = (text) => { confirms.push(text); return confirm }
+  const base = page.win.fetch
+  page.win.fetch = (url, options) => {
+    if (url === STARTER) {
+      page.calls.push({ url, body: JSON.parse(options.body) })
+      return Promise.resolve(response(200, current))
+    }
+    if (url === DELETE) {
+      page.calls.push({ url, body: JSON.parse(options.body) })
+      loading.push(disconnectBtn.getAttribute('data-opp-loading'), String(disconnectNative.disabled))
+      if (deleteStatus === 200) current = { availability: { manager: 'platform', items: {} }, nylas_grant_id: 'v-2' }
+      return Promise.resolve(response(deleteStatus, deleteBody))
+    }
+    if (url === ENSURE && ensureLeft > 0) {
+      ensureLeft--
+      page.calls.push({ url, body: JSON.parse(options.body) })
+      return Promise.resolve(response(500, { message: 'boom' }))
+    }
+    return base(url, options)
+  }
+  return { ...page, switchBtn, disconnectBtn, disconnectNative, confirms, loading }
+}
+
+function calendarError(page) {
+  const line = page.connect.parent.querySelector('[data-calls-step-output="calendar-error"]')
+  return line ? line.textContent : ''
+}
+
+test('Build Profile Switch calendar opens the same Google connect as Connect Google', async () => {
+  const page = makeCalendarCardPage()
+  createController(page.win).mount()
+  await settle()
+  page.switchBtn.click()
+  await settle()
+  const oauth = page.calls.find((c) => c.url === OAUTH)
+  assert.equal(oauth.body.in_redirect_uri, 'https://www.thestarters.com/build-profile/consult-test')
+  assert.equal(page.tab.url, GOOGLE_URL)
+  assert.equal(page.calls.some((c) => c.url === DELETE), false)
+})
+
+test('Build Profile Disconnect removes the Google grant, saves the platform calendar with the Free call, then shows Not connected', async () => {
+  const page = makeCalendarCardPage({ freeDescription: 'Quick intro' })
+  createController(page.win).mount()
+  await settle()
+  const before = page.calls.length
+  page.disconnectBtn.click()
+  await settle()
+  const after = page.calls.slice(before).filter((c) => !c.url.includes('trade-token'))
+  assert.deepEqual(after.map((c) => c.url), [STARTER, DELETE, ENSURE, STARTER])
+  assert.deepEqual(after[1].body, { in_grant_id: 'g-google' })
+  assert.equal(after[2].body.offer_intro_call, true)
+  assert.equal(after[2].body.free_description, 'Quick intro')
+  assert.equal(page.confirms.length, 1)
+  assert.deepEqual(page.loading, ['true', 'true'])
+  assert.equal(page.disconnectBtn.getAttribute('data-opp-loading'), 'false')
+  assert.equal(page.disconnectNative.disabled, false)
+  assert.deepEqual(page.statuses.at(-1), { calendar: 'disconnected', email: '' })
+  assert.equal(calendarError(page), '')
+})
+
+test('Build Profile Disconnect does nothing when the Starter cancels the confirm', async () => {
+  const page = makeCalendarCardPage({ confirm: false })
+  createController(page.win).mount()
+  await settle()
+  const before = page.calls.length
+  page.disconnectBtn.click()
+  await settle()
+  assert.equal(page.calls.slice(before).some((c) => c.url === DELETE || c.url === ENSURE), false)
+})
+
+test('Build Profile Disconnect with invalid hours asks to fix them and removes nothing', async () => {
+  const page = makeCalendarCardPage({ hours: null })
+  createController(page.win).mount()
+  await settle()
+  page.disconnectBtn.click()
+  await settle()
+  assert.equal(page.confirms.length, 0)
+  assert.equal(page.calls.some((c) => c.url === DELETE), false)
+  assert.equal(calendarError(page), 'Fix your hours above first. Pick at least one day.')
+})
+
+test('Build Profile Disconnect refused for active calls names the calls and keeps Google', async () => {
+  const page = makeCalendarCardPage({ deleteStatus: 400, deleteBody: { message: 'Please resolve pending and upcoming calls first' } })
+  createController(page.win).mount()
+  await settle()
+  page.disconnectBtn.click()
+  await settle()
+  assert.equal(page.calls.some((c) => c.url === ENSURE), false)
+  assert.match(calendarError(page), /Requested or Confirmed calls on this calendar/)
+  assert.deepEqual(page.statuses.at(-1), { calendar: 'connected', email: 'kaeservs@gmail.com' })
+  assert.equal(page.disconnectBtn.getAttribute('data-opp-loading'), 'false')
+})
+
+test('Build Profile Disconnect retries the platform calendar save once after a failure', async () => {
+  const page = makeCalendarCardPage({ ensureFails: 1 })
+  createController(page.win).mount()
+  await settle()
+  page.disconnectBtn.click()
+  await settle()
+  assert.equal(page.calls.filter((c) => c.url === ENSURE).length, 2)
+  assert.equal(calendarError(page), '')
+  assert.deepEqual(page.statuses.at(-1), { calendar: 'disconnected', email: '' })
+})
+
+test('Build Profile Disconnect after the grant is gone but both saves fail says the hours did not save', async () => {
+  const page = makeCalendarCardPage({ ensureFails: 2 })
+  createController(page.win).mount()
+  await settle()
+  page.disconnectBtn.click()
+  await settle()
+  assert.equal(calendarError(page), 'We couldn’t save your availability. Please try again.')
+})
+
+test('Build Profile Disconnect on a platform calendar removes nothing and only saves the hours', async () => {
+  const page = makeCalendarCardPage({ starter: { availability: { manager: 'platform', items: {} }, nylas_grant_id: 'v-1' } })
+  createController(page.win).mount()
+  await settle()
+  page.disconnectBtn.click()
+  await settle()
+  assert.equal(page.calls.some((c) => c.url === DELETE), false)
+  assert.equal(page.calls.filter((c) => c.url === ENSURE).length, 1)
+})
+
+test('a disconnectSelector of null leaves disconnect buttons to the page (Edit Profile)', async () => {
+  const page = makeCalendarCardPage()
+  createController(page.win, { disconnectSelector: null }).mount()
+  await settle()
+  const event = page.disconnectBtn.click()
+  await settle()
+  assert.equal(event.defaultPrevented, false)
+  assert.equal(page.confirms.length, 0)
+})
