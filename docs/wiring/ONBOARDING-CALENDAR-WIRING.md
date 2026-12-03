@@ -33,6 +33,19 @@
   `code`, like the dashboard. A `grant_id` return without `success=true` writes nothing. A hosted return whose
   `grant_id` equals the Starter's current `nylas_grant_id` (same Google account reconnected) skips
   `grants/delete/v3` and `grants/add/v3` and only re-runs #12047.
+- Connected card. The card `[data-calls-step-element="calendar-connected"]` has two site Button instances whose wrapper
+  carries the action attribute:
+  - `[data-calls-step-action="switch-google"]` "Switch calendar" runs the same Connect Google flow
+    (new Google account replaces the current one).
+  - `[data-calls-step-action="disconnect-google"]` "Disconnect" checks the hours, asks to confirm, then
+    `starter/get_by_memberstack/v3`, `grants/delete/v3` (#1660) for the current Google grant, then #12047
+    with the hours, the Free switch and the Free description, so the platform calendar and the Free
+    call come back. #12047 runs once more if it fails. A 400 "resolve pending and upcoming calls"
+    refusal shows "You have Requested or Confirmed calls on this calendar…" and keeps Google. The
+    button shows its spinner (`data-opp-loading`) and its native button is disabled while it runs.
+    The status is read again at the end.
+  - Edit Profile v2 keeps its own `switch-calendar` / `disconnect-calendar` buttons
+    (`edit-profile-calls.js`); the `disconnectSelector` option changes or turns off the default.
 - Scripts (page head, pinned, after the staff guard): `v3/profile-calls-step.js`,
   `v3/calendar-google-connect.js`, `v3/onboarding-calendar.js`, `v3/onboarding-v2-stripe.js` (after
   `profile-calls-step.js`).

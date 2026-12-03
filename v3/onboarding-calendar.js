@@ -16,7 +16,10 @@
  *             there and posts on the BroadcastChannel below. This tab re-reads
  *             the calendar (also on focus and when the pop-up closes, one
  *             watcher per step). Load calendar-google-connect.js before this
- *             file.
+ *             file. "Switch calendar" (switch-google) does the same.
+ *   Disconnect (Build Profile, disconnect-google) asks to confirm, removes the
+ *             Google grant (grants/delete/v3 #1660), then saves the hours with
+ *             #12047 so the platform calendar and Free call come back.
  *
  * Hours format (Jai 2026-11-09: several windows in one day):
  *   window 1        -> items.general {days, start, end, defaultDays}
@@ -60,7 +63,11 @@
       ? '[data-calls-step="root"]:not([data-calls-step-context]), [data-calls-step="root"][data-calls-step-context="build-profile"]'
       : '[data-calls-step="root"][data-calls-step-context="onboarding"]'
   }
-  const CONNECT = '[data-calls-step-action="connect-google"]'
+  // Build Profile also has "Switch calendar" and "Disconnect" in the connected
+  // card (Kaeser 2026-12-03: both did nothing; no script read these attributes).
+  // Switch is the same Google connect. Edit Profile passes its own selectors.
+  const CONNECT = '[data-calls-step-action="connect-google"], [data-calls-step-action="switch-google"]'
+  const DISCONNECT = '[data-calls-step-action="disconnect-google"]'
   const AVAILABILITY = '[data-calls-step-element="availability"]'
   const HOURS_DRAFT_KEY = 'starters-build-profile-hours:'
   const HOURS_DRAFT_DELAY_MS = 300
@@ -72,6 +79,13 @@
   const GOOGLE_TAKEN = 'This Google account is already connected to another Starter. Use a different Google account.'
   const GOOGLE_ACTIVE_CALLS =
     'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again.'
+  const DISCONNECT_CONFIRM = 'Disconnect your Google Calendar? Brands will book from the hours above instead.'
+  const DISCONNECT_ERROR = 'We couldn’t disconnect your Google Calendar. Please try again.'
+  const DISCONNECT_ACTIVE_CALLS =
+    'You have Requested or Confirmed calls on this calendar. Decline or cancel them, or wait until they end, then disconnect again.'
+  // grants/delete/v3 (#1660, fn 4066) refuses while the calendar has pending,
+  // rescheduled or upcoming confirmed calls (400). Same rule as calendar-google-connect.js.
+  const ACTIVE_CALLS_REFUSAL = /resolve (?:active bookings|pending and upcoming calls)/i
 
   function bootAllowed(win) {
     const location = win.location
@@ -213,7 +227,10 @@
   //   beforeSave()         runs at the start of every save (cancel a queued autosave).
   //   onSaved(items)       runs after a successful save with the items it sent.
   //   onCalendarStatus(g)  runs after each calendar status read (true/false).
-  //   connectSelector      the connect buttons (default connect-google).
+  //   connectSelector      the connect buttons (default connect-google and
+  //                        Build Profile's switch-google).
+  //   disconnectSelector   the disconnect buttons (default Build Profile's
+  //                        disconnect-google; Edit Profile has its own).
   function createController(win, options) {
     const settings = options || {}
     let tokenPromise = null
@@ -486,11 +503,12 @@
       }, true)
 
       wireConnect(root, editor)
+      wireDisconnect(root, editor)
       return true
     }
 
     function rootState(root) {
-      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '' })
+      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, disconnectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '' })
       return stepState.get(root)
     }
 
@@ -536,6 +554,74 @@
           }
         })
       })
+    }
+
+    // Disconnect Google (Build Profile, Kaeser 2026-12-03). The Starter may not
+    // reach the dashboard yet, so this step does it with the same endpoints:
+    //   1. starter/get_by_memberstack/v3 reads the current grant;
+    //   2. grants/delete/v3 (#1660) removes it (refused while the calendar has
+    //      Requested or Confirmed calls);
+    //   3. ensure-default/v3 (#12047, save()) makes the platform calendar from
+    //      the hours above and keeps the Free call when its switch is on.
+    // If step 3 fails it runs once more; the status is read again at the end.
+    function wireDisconnect(root, editor) {
+      const state = rootState(root)
+      if (state.disconnectWired) return
+      state.disconnectWired = true
+      const selector = settings.disconnectSelector === undefined ? DISCONNECT : settings.disconnectSelector
+      if (!selector) return
+      root.querySelectorAll(selector).forEach(function (button) {
+        button.addEventListener('click', async function (event) {
+          event.preventDefault()
+          if (state.busy) return
+          const problem = editor.validate()
+          if (problem) {
+            // The platform calendar is made from the hours, so they must be valid.
+            showError(root, problem)
+            return showCalendarError(root, HOURS_FIRST + ' ' + problem)
+          }
+          if (typeof win.confirm === 'function' && !win.confirm(DISCONNECT_CONFIRM)) return
+          showCalendarError(root, '')
+          if (state.stopWatching) { state.stopWatching(); state.stopWatching = null }
+          state.busy = true
+          setLoading(button, true)
+          let removed = false
+          try {
+            const starter = await post(STARTER_PATH, { member_id: await memberId() })
+            const grant = starter && starter.availability && starter.availability.manager === 'calendar' ? starter.nylas_grant_id : ''
+            if (grant) {
+              const result = await post('/grants/delete/v3', { in_grant_id: grant })
+              if (!result || result.connected !== false) throw new Error('grants/delete returned no disconnected state')
+              removed = true
+            }
+            try {
+              await save(editor, root)
+            } catch (error) {
+              warn('platform calendar save failed, trying again', error && error.message)
+              await save(editor, root)
+            }
+            editor.setStatus({ hoursSaved: true })
+            clearHoursDraft(root)
+          } catch (error) {
+            warn('disconnect google failed', error && error.message)
+            const message = error && error.data && (error.data.message || error.data.error)
+            const activeCalls = Boolean(error && error.status === 400 && typeof message === 'string' && ACTIVE_CALLS_REFUSAL.test(message))
+            showCalendarError(root, activeCalls ? DISCONNECT_ACTIVE_CALLS : removed ? SAVE_ERROR : DISCONNECT_ERROR)
+          } finally {
+            await refreshStatus(editor)
+            setLoading(button, false)
+            state.busy = false
+          }
+        })
+      })
+    }
+
+    // The site button component shows its spinner with data-opp-loading.
+    function setLoading(button, on) {
+      button.setAttribute('aria-busy', String(on))
+      if (button.getAttribute('data-opp-loading') !== null) button.setAttribute('data-opp-loading', String(on))
+      const natives = button.tagName === 'BUTTON' ? [button] : Array.prototype.slice.call(button.querySelectorAll('button'))
+      natives.forEach(function (native) { native.disabled = on })
     }
 
     function watchReturn(tab, id, editor, root) {
