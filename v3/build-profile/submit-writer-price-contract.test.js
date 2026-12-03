@@ -125,8 +125,8 @@ function load(overrides = {}, pathname = '/build-profile/full', {
       },
     },
   }
-  // v3/onboarding-calendar.js exposes this on every Build Profile page; the
-  // fake records the scheduling calls the Paid activation makes.
+  // v3/onboarding-calendar.js exposes this; today only the -test Build Profile
+  // pages load it. The fake records the scheduling calls the Paid activation makes.
   if (calendarApi) {
     window.StartersOnboardingCalendar = {
       createController: () => ({
@@ -423,7 +423,7 @@ test('final submit creates the chosen Paid service when every prerequisite is re
 test('a second submit after a create sees the active service and creates nothing more', async () => {
   const calendarApi = paidApi()
   let created = false
-  calendarApi.get = async () => ({ readiness: READY, services: created ? [{ config_id: 'cfg-new' }] : [] })
+  calendarApi.get = async () => ({ readiness: READY, services: created ? [{ config_id: 'cfg-new', active: true }] : [] })
   calendarApi.post = async () => { created = true; return { ok: true } }
   const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi })
   await result.submit.click()
@@ -449,10 +449,19 @@ test('a Paid activation that never answers stops at the deadline and the profile
 })
 
 test('final submit leaves an active Paid service untouched and never creates a second one', async () => {
-  const calendarApi = paidApi({ services: [{ config_id: 'cfg-1', price_cents: 9900 }] })
+  const calendarApi = paidApi({ services: [{ config_id: 'cfg-1', price_cents: 9900, active: true }] })
   const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi })
   await result.submit.click()
   assert.deepEqual(calendarApi.calls.map((c) => c.method), ['GET'])
+  assert.equal(result.success.style.display, 'block')
+})
+
+test('final submit creates the Paid service when the only service returned is inactive', async () => {
+  const calendarApi = paidApi({ services: [{ config_id: 'cfg-off', price_cents: 9900, active: false }] })
+  const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi })
+  await result.submit.click()
+  assert.deepEqual(calendarApi.calls.map((c) => c.method), ['GET', 'POST'])
+  assert.equal(calendarApi.calls[1].body.config_id, null)
   assert.equal(result.success.style.display, 'block')
 })
 

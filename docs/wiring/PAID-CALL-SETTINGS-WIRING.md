@@ -25,7 +25,10 @@ posts the dashboard's own create to `starter/paid-call-settings/upsert/v3` (#292
 `config_id: null`, the receipt title, `price_cents` = receipt dollars x 100,
 `duration_minutes: 60`, `expected_revision: 0`, and a fresh
 `build-profile-paid:<uuid>` idempotency key. It uses the scheduling auth of
-`v3/onboarding-calendar.js` (`StartersOnboardingCalendar.createController`). It
+`v3/onboarding-calendar.js` (`StartersOnboardingCalendar.createController`); today
+only the -test Build Profile pages load that module, so on the live
+`/build-profile/consult` and `/full-profile` pages this step returns `unavailable`
+and the receipt stays pending as before. It
 runs at the final submit, not at step 6, so the member's last choice is the one
 created. Best effort: a missing prerequisite, an active service, or any failure
 leaves the receipt pending for this controller and never blocks the profile

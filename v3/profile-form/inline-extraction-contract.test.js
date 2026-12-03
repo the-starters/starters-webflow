@@ -104,7 +104,7 @@ const EXPECTED_CANDIDATE_ASSETS = Object.freeze({
     restoreTrailingWhitespace: Object.freeze({}), terminalNewlinesRemoved: 1,
   }),
   'v3/build-profile/submit-writer.js': Object.freeze({
-    characters: 29410, sha256: '3c56b29ec3cee5dd579d08fda56d54b35b3df650c54001174ee433b00c7b4576',
+    characters: 29492, sha256: '1dcab50931ae4afbea3809eff535f458cc97751472f93e1578ce81390bc54811',
     guardKey: 'buildProfileSubmitWriter',
     liveCaptureAsset: 'v3/profile-form/build-submit-writer-published.capture.txt',
     restoreTrailingWhitespace: Object.freeze({ 616: '          ' }), terminalNewlinesRemoved: 0,

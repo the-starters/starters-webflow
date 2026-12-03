@@ -164,8 +164,8 @@
       // effort: any other outcome keeps the receipt pending for the dashboard, and
       // a failure never blocks the profile save. An active service is never
       // touched; the dashboard retires the receipt once it sees that service.
-      // Scheduling auth comes from v3/onboarding-calendar.js, which every Build
-      // Profile page loads for step 6.
+      // Scheduling auth comes from v3/onboarding-calendar.js. Today only the
+      // -test Build Profile pages load it; elsewhere this returns 'unavailable'.
       const PAID_SETTINGS_PATH = '/starter/paid-call-settings/get/v3';
       const PAID_UPSERT_PATH = '/starter/paid-call-settings/upsert/v3';
       const PAID_DURATION_MINUTES = 60;
@@ -208,7 +208,7 @@
           const api = calendar.createController(window);
           const settings = await api.get(PAID_SETTINGS_PATH);
           const services = settings && Array.isArray(settings.services) ? settings.services : [];
-          if (services.length > 0) return 'already_active';
+          if (services.some((service) => service && service.active === true)) return 'already_active';
           const readiness = (settings && settings.readiness) || {};
           const ready = readiness.calendar_connected === true
             && readiness.availability_configured === true

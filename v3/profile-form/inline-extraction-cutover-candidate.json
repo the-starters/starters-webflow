@@ -170,8 +170,8 @@
       }
     },
     "v3/build-profile/submit-writer.js": {
-      "candidateCharacters": 29410,
-      "candidateSha256": "3c56b29ec3cee5dd579d08fda56d54b35b3df650c54001174ee433b00c7b4576",
+      "candidateCharacters": 29492,
+      "candidateSha256": "1dcab50931ae4afbea3809eff535f458cc97751472f93e1578ce81390bc54811",
       "transformation": {
         "kind": "whitespace_plus_idempotency_guard_plus_behavior_change",
         "guardKey": "buildProfileSubmitWriter",
