@@ -154,6 +154,63 @@
         return intent;
       }
 
+      // Paid call at final submit (Kaeser onb06, JP 2026-12-04 "1a Final submit").
+      // The receipt above stayed pending until the member selected Update on the
+      // dashboard, so a Starter who chose Paid saw it off. After the receipt is
+      // saved, create the Paid service with the same canonical calls the
+      // dashboard makes (#2924 read, #2925 create), but only when no Paid service
+      // is active and every prerequisite the dashboard checks is ready. It runs at
+      // the final submit, so the member's last choice is the one created. Best
+      // effort: any other outcome keeps the receipt pending for the dashboard, and
+      // a failure never blocks the profile save. An active service is never
+      // touched; the dashboard retires the receipt once it sees that service.
+      // Scheduling auth comes from v3/onboarding-calendar.js, which every Build
+      // Profile page loads for step 6.
+      const PAID_SETTINGS_PATH = '/starter/paid-call-settings/get/v3';
+      const PAID_UPSERT_PATH = '/starter/paid-call-settings/upsert/v3';
+      const PAID_DURATION_MINUTES = 60;
+
+      function paidIdempotencyKey() {
+        const crypto = window.crypto;
+        const uuid = crypto && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : String(Date.now()) + '-' + Math.random().toString(16).slice(2);
+        return 'build-profile-paid:' + uuid;
+      }
+
+      async function activateBuildPaidCall(intent) {
+        const paid = intent && intent.paid;
+        if (!paid || paid.enabled !== true) return 'not_chosen';
+        if (!Number.isSafeInteger(paid.price_dollars) || paid.price_dollars < 1 || paid.price_dollars > 1000) return 'not_chosen';
+        const calendar = window.StartersOnboardingCalendar;
+        if (!calendar || typeof calendar.createController !== 'function') return 'unavailable';
+        try {
+          const api = calendar.createController(window);
+          const settings = await api.get(PAID_SETTINGS_PATH);
+          const services = settings && Array.isArray(settings.services) ? settings.services : [];
+          if (services.length > 0) return 'already_active';
+          const readiness = (settings && settings.readiness) || {};
+          const ready = readiness.calendar_connected === true
+            && readiness.availability_configured === true
+            && readiness.stripe_connect_linked === true
+            && readiness.stripe_charges_enabled === true
+            && readiness.stripe_readiness_fresh === true;
+          if (!ready) return 'pending';
+          await api.post(PAID_UPSERT_PATH, {
+            config_id: null,
+            title: paid.title,
+            price_cents: paid.price_dollars * 100,
+            duration_minutes: PAID_DURATION_MINUTES,
+            expected_revision: 0,
+            idempotency_key: paidIdempotencyKey(),
+          });
+          return 'activated';
+        } catch (activationError) {
+          console.warn('[build-profile] Paid call stays pending for the dashboard', activationError?.status || activationError?.message || 'PAID_ACTIVATE_FAILED');
+          return 'deferred';
+        }
+      }
+
       function clearPriceFeedback(field) {
         const feedback = priceFeedback.get(field);
         if (!feedback) return;
@@ -496,6 +553,8 @@
           }
 
           await saveBuildCallSettingsIntent(callSettingsIntent);
+          const paidActivation = await activateBuildPaidCall(callSettingsIntent);
+          if (paidActivation !== 'not_chosen') console.log('[build-profile] paid call:', paidActivation);
 
           const committedPayload = savedBuildResult.payload;
           const photoUpload = window.StartersBuildProfilePhotoUpload;
