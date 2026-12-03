@@ -209,8 +209,13 @@ function makePage(options = {}) {
     if (url === PAID_GET) return response(200, structuredClone(server.paid))
     if (url === FREE_UPSERT) {
       const current = server.free.services.find((s) => s.active)
+      // Same rule as ep 5674 (2026-12-04): an empty description on a create or
+      // on the revision-1 placeholder activation keeps the stored text.
+      const placeholder = current && (current.sync_status === null || current.sync_status === '') && current.revision === 1
+      const keep = payload.description === '' && (!payload.config_id || placeholder)
       server.free.services = [freeService({ config_id: payload.config_id || 11, revision: (current ? current.revision : 0) + 1 })]
-      server.free.public_description = server.fail.freeDescriptionDrift ? 'other' : payload.description
+      if (server.fail.freeDescriptionDrift) server.free.public_description = 'other'
+      else if (!keep) server.free.public_description = payload.description
       return response(200, { ok: true })
     }
     if (url === FREE_DISABLE) { server.free.services = server.free.services.map((s) => ({ ...s, active: false })); return response(200, { ok: true }) }
@@ -675,6 +680,49 @@ test('Free failures: a server error or a description that does not read back sho
   drift.freeToggle.dispatch('change')
   await drift.tick()
   assert.equal(drift.freeRow.getAttribute('data-edit-calls-state'), 'error')
+})
+
+test('Free off and on with an empty field keeps the stored description and shows it (kaeser+onb02, 2026-12-03)', async () => {
+  const page = await ready({ free: { services: [freeService()], readiness: { calendar_connected: true, availability_configured: true }, public_description: 'test build consult' } })
+  page.freeToggle.checked = false
+  page.freeToggle.dispatch('change')
+  await page.tick()
+  page.description.value = ''
+  page.freeToggle.checked = true
+  page.freeToggle.dispatch('change')
+  await page.tick()
+  const upserts = page.writesTo(FREE_UPSERT)
+  assert.equal(upserts.length, 1)
+  assert.equal(upserts[0].body.config_id, null)
+  assert.equal(upserts[0].body.description, '')
+  assert.equal(page.freeRow.getAttribute('data-edit-calls-state'), 'saved', 'no false error')
+  assert.equal(page.description.value, 'test build consult', 'the field shows the kept text')
+  page.description.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(FREE_UPSERT).length, 1, 'the next save does not send "" and clear it')
+})
+
+test('Free placeholder activation with an empty field keeps the stored description', async () => {
+  const placeholder = freeService({ revision: 1, sync_status: null })
+  const page = await ready({ free: { services: [placeholder], readiness: { calendar_connected: true, availability_configured: true }, public_description: 'Hello' } })
+  page.description.value = ''
+  page.description.dispatch('change')
+  await page.tick()
+  const upserts = page.writesTo(FREE_UPSERT)
+  assert.equal(upserts.length, 1)
+  assert.equal(upserts[0].body.expected_revision, 1)
+  assert.equal(page.freeRow.getAttribute('data-edit-calls-state'), 'saved')
+  assert.equal(page.description.value, 'Hello')
+})
+
+test('Free edit of a ready service with an empty field still clears the description', async () => {
+  const page = await ready({ free: { services: [freeService({ sync_status: 'ready' })], readiness: { calendar_connected: true, availability_configured: true }, public_description: 'Old' } })
+  page.description.value = ''
+  page.description.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(FREE_UPSERT).length, 1)
+  assert.equal(page.freeRow.getAttribute('data-edit-calls-state'), 'saved')
+  assert.equal(page.description.value, '')
 })
 
 test('Free description over 140 characters is refused before any write', async () => {
