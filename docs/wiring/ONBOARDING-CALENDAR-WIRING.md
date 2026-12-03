@@ -33,8 +33,7 @@
   `code`, like the dashboard. A `grant_id` return without `success=true` writes nothing. A hosted return whose
   `grant_id` equals the Starter's current `nylas_grant_id` (same Google account reconnected) skips
   `grants/delete/v3` and `grants/add/v3` and only re-runs #12047.
-- Connected card (Kaeser 2026-12-03: both buttons did nothing). The card
-  `[data-calls-step-element="calendar-connected"]` has two site Button instances whose wrapper
+- Connected card. The card `[data-calls-step-element="calendar-connected"]` has two site Button instances whose wrapper
   carries the action attribute:
   - `[data-calls-step-action="switch-google"]` "Switch calendar" runs the same Connect Google flow
     (new Google account replaces the current one).
