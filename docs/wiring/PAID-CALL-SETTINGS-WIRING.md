@@ -16,7 +16,7 @@ rate without becoming canonical state — until Calendar, Availability, Stripe
 linkage, charge readiness, and the freshness gate are all ready, then the member
 must select Update.
 
-Activation at final submit (Kaeser onb06, JP 2026-12-04 "1a Final submit"): when
+Activation at final submit: when
 those same prerequisites are already ready when Build Profile is submitted, the
 submit writer (`v3/build-profile/submit-writer.js`) creates the Paid service
 itself right after it saves the receipt. It reads `starter/paid-call-settings/get/v3`

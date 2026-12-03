@@ -289,7 +289,7 @@ whole-dollar rate report validation on their exact authored controls. The Paid
 rate keeps its `$1` through `$1,000` whole-dollar cap; the other direct Build Profile
 price controls have no upper cap. The Free description has no length limit.
 
-Exception for Paid (Kaeser onb06, JP 2026-12-04): right after it saves the receipt, the
+Exception for Paid: right after it saves the receipt, the
 submit writer creates the Paid service itself when no Paid service is active and every
 Paid prerequisite is ready, through the same canonical endpoints the dashboard uses. See the
 [Paid Call settings contract](../../docs/wiring/PAID-CALL-SETTINGS-WIRING.md#build-profile-handoff).
