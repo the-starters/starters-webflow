@@ -201,6 +201,7 @@ function makePage(options = {}) {
     if (url === SET_TZ) { server.starter = { ...server.starter, timezone: payload.timezone }; return response(200, { timezone: payload.timezone, configs_updated: 1 }) }
     if (url === ENSURE) {
       server.starter = { ...server.starter, availability: { ...server.starter.availability, items: payload.availability.items } }
+      if (!server.starter.timezone && payload.in_timezone) server.starter.timezone = payload.in_timezone
       server.free.readiness = { calendar_connected: true, availability_configured: true }
       return response(200, { steps_done: ['update_availability'] })
     }
@@ -532,6 +533,30 @@ test('time zone: a Starter with no saved zone never calls set_timezone/v3 (#1204
   await page.tick()
   assert.equal(page.writesTo(SET_TZ).length, 0)
   assert.equal(page.writesTo(ENSURE).length, 1)
+})
+
+test('time zone: after #12047 sets the first zone, a second change in the same session goes to set_timezone/v3', async () => {
+  const page = await ready({
+    starter: {
+      timezone: '',
+      availability: { manager: 'platform', items: { general: { days: [1, 3], start: '09:00', end: '12:00', defaultDays: [1, 2, 3] } } },
+      nylas_grant_id: '',
+    },
+  })
+  const tz = page.root.querySelector('[data-calls-step-input="timezone"]')
+  tz.value = 'UTC'
+  tz.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(SET_TZ).length, 0)
+  assert.equal(page.writesTo(ENSURE).length, 1)
+  assert.equal(page.server.starter.timezone, 'UTC')
+  tz.value = 'Asia/Manila'
+  tz.dispatch('change')
+  await page.tick()
+  const order = page.writes().map((c) => c.url)
+  assert.deepEqual(order.slice(-2), [SET_TZ, ENSURE])
+  assert.deepEqual(page.writesTo(SET_TZ)[0].body, { member_id: 'mem_edit1', timezone: 'Asia/Manila' })
+  assert.equal(page.server.starter.timezone, 'Asia/Manila')
 })
 
 test('hours autosave: a change made during a save runs exactly one more save afterwards', async () => {

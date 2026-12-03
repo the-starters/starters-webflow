@@ -332,6 +332,7 @@
         if (typeof settings.onTimezoneSaved === 'function') settings.onTimezoneSaved(hours.timezone)
       }
       const result = await post(ENSURE_PATH, body)
+      if (!savedZone && hours.timezone && typeof settings.onTimezoneSaved === 'function') settings.onTimezoneSaved(hours.timezone)
       if (typeof settings.onSaved === 'function') settings.onSaved(items)
       return result
     }
