@@ -347,7 +347,7 @@ test('on the pop-up return the page finishes the connection and does not wire th
 })
 
 // Build Profile step 6 (Jai 2026-11-12): same save, multistep Next button.
-function makeBuildPage({ offerIntroCall = true, path = '/build-profile/consult-test', hours, context = 'build-profile' } = {}) {
+function makeBuildPage({ offerIntroCall = true, path = '/build-profile/consult-test', hours, context = 'build-profile', freeDescription } = {}) {
   const page = makePage({ path, hours })
   const error = new Node({ 'data-calls-step-element': 'error' })
   const connect = new Node({ 'data-calls-step-action': 'connect-google', tag: 'button' })
@@ -357,7 +357,13 @@ function makeBuildPage({ offerIntroCall = true, path = '/build-profile/consult-t
   const backBtn = new Node({ 'data-form': 'back-btn', tag: 'a' })
   const nextBtn = new Node({ 'data-form': 'next-btn', tag: 'a' })
   const step = new Node({ 'data-form': 'step', 'data-index': '6' }, [root, backBtn, nextBtn])
-  const form = new Node({ 'data-form': 'multistep' }, [step])
+  const formChildren = [step]
+  if (freeDescription !== undefined) {
+    const field = new Node({ name: 'free-call-description', tag: 'input' })
+    field.value = freeDescription
+    formChildren.push(field)
+  }
+  const form = new Node({ 'data-form': 'multistep' }, formChildren)
   const formClicks = []
   // the multistep form's own bubbling listener
   form.addEventListener('click', (e) => formClicks.push(e.target === nextBtn ? 'next' : 'back'))
@@ -904,4 +910,38 @@ test('an older hours draft with a single extra still reloads', async () => {
   createController(page.win).mount()
   await settle()
   assert.deepEqual(page.loads, [legacy])
+})
+
+test('Build Profile Next sends the Free call description so #12047 can turn the Free call on', async () => {
+  const page = makeBuildPage({ offerIntroCall: true, freeDescription: '  Intro to paid social audits  ' })
+  createController(page.win).mount()
+  await settle()
+  page.nextBtn.click()
+  await settle()
+  const ensure = page.calls.find((c) => c.url === ENSURE)
+  assert.equal(ensure.body.offer_intro_call, true)
+  assert.equal(ensure.body.free_description, 'Intro to paid social audits')
+  assert.deepEqual(page.formClicks, ['next'])
+})
+
+test('Build Profile Next omits the description when the Free call is off or the field is empty', async () => {
+  for (const [offerIntroCall, freeDescription] of [[false, 'Not offered'], [true, '   '], [true, undefined]]) {
+    const page = makeBuildPage({ offerIntroCall, freeDescription })
+    createController(page.win).mount()
+    await settle()
+    page.nextBtn.click()
+    await settle()
+    const ensure = page.calls.find((c) => c.url === ENSURE)
+    assert.equal('free_description' in ensure.body, false, String(offerIntroCall) + ':' + freeDescription)
+    assert.equal(ensure.body.offer_intro_call, offerIntroCall)
+  }
+})
+
+test('Build Profile Connect Google also sends the Free call description with its first save', async () => {
+  const page = makeBuildPage({ offerIntroCall: true, freeDescription: 'Quick intro' })
+  createController(page.win).mount()
+  await settle()
+  page.connect.click()
+  await settle()
+  assert.equal(page.calls.find((c) => c.url === ENSURE).body.free_description, 'Quick intro')
 })

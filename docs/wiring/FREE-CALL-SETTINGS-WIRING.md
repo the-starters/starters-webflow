@@ -36,6 +36,11 @@ there is no Build Profile receipt, the same placeholder stays pending: the card
 shows Off, `data-free-call-enabled="false"`, and the member must select Update
 to make free calls live.
 
+When the Free switch is on, Build Profile step 6 normally activates the Free
+service server-side first, through `onboarding/calendar/ensure-default/v3`
+(#12047; see the Next row in
+[ONBOARDING-CALENDAR-WIRING.md](ONBOARDING-CALENDAR-WIRING.md)).
+
 If an active canonical Free service already exists, the controller consumes any
 leftover Build Profile receipt without overlaying or writing it. Later changes
 must come from Edit Profile or Dashboard.
