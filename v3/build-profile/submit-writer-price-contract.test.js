@@ -32,6 +32,8 @@ function load(overrides = {}, pathname = '/build-profile/full', {
   respond = null,
   errorPanelHoldsMarkup = false,
   memberJSON: initialMemberJSON = null,
+  calendarApi = null,
+  timers = { setTimeout, clearTimeout },
 } = {}) {
   const values = {
     email: 'starter@example.test',
@@ -123,6 +125,22 @@ function load(overrides = {}, pathname = '/build-profile/full', {
       },
     },
   }
+  // v3/onboarding-calendar.js exposes this; today only the -test Build Profile
+  // pages load it. The fake records the scheduling calls the Paid activation makes.
+  if (calendarApi) {
+    window.StartersOnboardingCalendar = {
+      createController: () => ({
+        get: async (path) => {
+          calendarApi.calls.push({ method: 'GET', path, memberJSON: JSON.parse(JSON.stringify(memberJSON)) })
+          return calendarApi.get(path)
+        },
+        post: async (path, body) => {
+          calendarApi.calls.push({ method: 'POST', path, body })
+          return calendarApi.post(path, body)
+        },
+      }),
+    }
+  }
   const domReady = []
   const context = {
     window,
@@ -133,7 +151,8 @@ function load(overrides = {}, pathname = '/build-profile/full', {
     qs,
     FormData,
     setLoader(state, wrapper) { loaderStates.push({ state, wrapper }) },
-    setTimeout,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
     xanoAuthFetch: async (url, init) => {
       requests.push({ url, body: JSON.parse(init.body) })
       if (respond) return respond(url, init)
@@ -350,6 +369,132 @@ test('Build Profile keeps provider call fields out of the profile payload and sa
     )
     assert.equal(result.memberJsonWrites[0].json.keep, 'member-json')
   }
+})
+
+const READY = {
+  calendar_connected: true,
+  availability_configured: true,
+  stripe_connect_linked: true,
+  stripe_charges_enabled: true,
+  stripe_readiness_fresh: true,
+}
+
+function paidApi({ services = [], readiness = READY, getError = null, postError = null } = {}) {
+  return {
+    calls: [],
+    async get() {
+      if (getError) throw getError
+      return { readiness, services }
+    },
+    async post() {
+      if (postError) throw postError
+      return { ok: true }
+    },
+  }
+}
+
+const PAID_YES = {
+  'paid-consulting-calls': 'yes',
+  'paid-call-description': 'Strategy call',
+  'paid-call-rate': '150',
+}
+
+test('final submit creates the chosen Paid service when every prerequisite is ready (Kaeser onb06)', async () => {
+  for (const pathname of ['/build-profile/consult', '/build-profile/full-profile']) {
+    const calendarApi = paidApi()
+    const result = load(PAID_YES, pathname, { calendarApi })
+    await result.submit.click()
+    assert.deepEqual(calendarApi.calls.map((c) => c.method + ' ' + c.path), [
+      'GET /starter/paid-call-settings/get/v3',
+      'POST /starter/paid-call-settings/upsert/v3',
+    ], pathname)
+    const body = calendarApi.calls[1].body
+    assert.deepEqual(
+      { ...body, idempotency_key: undefined },
+      { config_id: null, title: 'Strategy call', price_cents: 15000, duration_minutes: 60, expected_revision: 0, idempotency_key: undefined },
+    )
+    assert.match(body.idempotency_key, /^build-profile-paid:.+/)
+    // The receipt is saved before the create, so a failed create leaves it pending.
+    assert.equal(calendarApi.calls[0].memberJSON.starter_call_settings_intent_v3.paid.price_dollars, 150)
+    assert.equal(result.success.style.display, 'block', pathname)
+  }
+})
+
+test('a second submit after a create sees the active service and creates nothing more', async () => {
+  const calendarApi = paidApi()
+  let created = false
+  calendarApi.get = async () => ({ readiness: READY, services: created ? [{ config_id: 'cfg-new', active: true }] : [] })
+  calendarApi.post = async () => { created = true; return { ok: true } }
+  const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi })
+  await result.submit.click()
+  await result.submit.click()
+  assert.deepEqual(calendarApi.calls.map((c) => c.method), ['GET', 'POST', 'GET'])
+  assert.equal(result.success.style.display, 'block')
+})
+
+test('a Paid activation that never answers stops at the deadline and the profile success still shows', async () => {
+  const calendarApi = paidApi()
+  calendarApi.get = () => new Promise(() => {})
+  const fired = []
+  const timers = {
+    setTimeout: (callback, ms) => { fired.push(ms); callback(); return fired.length },
+    clearTimeout: () => {},
+  }
+  const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi, timers })
+  await result.submit.click()
+  assert.ok(fired.includes(15000))
+  assert.equal(result.success.style.display, 'block')
+  assert.equal(result.error.style.display, 'none')
+  assert.equal(result.memberJSON().starter_call_settings_intent_v3.paid.price_dollars, 150)
+})
+
+test('final submit leaves an active Paid service untouched and never creates a second one', async () => {
+  const calendarApi = paidApi({ services: [{ config_id: 'cfg-1', price_cents: 9900, active: true }] })
+  const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi })
+  await result.submit.click()
+  assert.deepEqual(calendarApi.calls.map((c) => c.method), ['GET'])
+  assert.equal(result.success.style.display, 'block')
+})
+
+test('final submit creates the Paid service when the only service returned is inactive', async () => {
+  const calendarApi = paidApi({ services: [{ config_id: 'cfg-off', price_cents: 9900, active: false }] })
+  const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi })
+  await result.submit.click()
+  assert.deepEqual(calendarApi.calls.map((c) => c.method), ['GET', 'POST'])
+  assert.equal(calendarApi.calls[1].body.config_id, null)
+  assert.equal(result.success.style.display, 'block')
+})
+
+test('final submit keeps the Paid receipt pending when any prerequisite is not ready', async () => {
+  for (const missing of Object.keys(READY)) {
+    const calendarApi = paidApi({ readiness: { ...READY, [missing]: false } })
+    const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi })
+    await result.submit.click()
+    assert.deepEqual(calendarApi.calls.map((c) => c.method), ['GET'], missing)
+    assert.equal(result.memberJSON().starter_call_settings_intent_v3.paid.enabled, true, missing)
+    assert.equal(result.success.style.display, 'block', missing)
+  }
+})
+
+test('a failed Paid read or create never blocks the profile success and keeps the receipt', async () => {
+  for (const options of [{ getError: new Error('403') }, { postError: Object.assign(new Error('400'), { status: 400 }) }]) {
+    const calendarApi = paidApi(options)
+    const result = load(PAID_YES, '/build-profile/full-profile', { calendarApi })
+    await result.submit.click()
+    assert.equal(result.success.style.display, 'block')
+    assert.equal(result.error.style.display, 'none')
+    assert.equal(result.memberJSON().starter_call_settings_intent_v3.paid.price_dollars, 150)
+  }
+})
+
+test('final submit makes no Paid call when Paid is No, and still saves when the scheduling module is absent', async () => {
+  const calendarApi = paidApi()
+  const declined = load({ 'paid-consulting-calls': 'no' }, '/build-profile/full-profile', { calendarApi })
+  await declined.submit.click()
+  assert.equal(calendarApi.calls.length, 0)
+  const noModule = load(PAID_YES, '/build-profile/full-profile')
+  await noModule.submit.click()
+  assert.equal(noModule.success.style.display, 'block')
 })
 
 test('a submit that declines both branches stores no receipt at all', async () => {

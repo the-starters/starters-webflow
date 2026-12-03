@@ -16,6 +16,25 @@ rate without becoming canonical state — until Calendar, Availability, Stripe
 linkage, charge readiness, and the freshness gate are all ready, then the member
 must select Update.
 
+Activation at final submit: when
+those same prerequisites are already ready when Build Profile is submitted, the
+submit writer (`v3/build-profile/submit-writer.js`) creates the Paid service
+itself right after it saves the receipt. It reads `starter/paid-call-settings/get/v3`
+(#2924) and, only when no Paid service is active and every readiness flag is true,
+posts the dashboard's own create to `starter/paid-call-settings/upsert/v3` (#2925):
+`config_id: null`, the receipt title, `price_cents` = receipt dollars x 100,
+`duration_minutes: 60`, `expected_revision: 0`, and a fresh
+`build-profile-paid:<uuid>` idempotency key. It uses the scheduling auth of
+`v3/onboarding-calendar.js` (`StartersOnboardingCalendar.createController`); today
+only the -test Build Profile pages load that module, so on the live
+`/build-profile/consult` and `/full-profile` pages this step returns `unavailable`
+and the receipt stays pending as before. It
+runs at the final submit, not at step 6, so the member's last choice is the one
+created. Best effort: a missing prerequisite, an active service, or any failure
+leaves the receipt pending for this controller and never blocks the profile
+success. After a create, this controller sees an active canonical service and
+consumes the receipt passively, as below.
+
 The legacy `data-paid-call-element="settings"` surface authors no Off control, so
 unchecking the Enabled checkbox is that surface's Off choice when a new pending
 receipt has no active service. With neither, an uncheck is only an incomplete
