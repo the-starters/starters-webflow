@@ -79,9 +79,13 @@ Already authored:
    `[data-calls-step-element="calendar"]`, outside `calendar-connected`.
 6. `[data-calls-step-action="switch-calendar"]` — inside `[data-calls-step-element="calendar-connected"]`.
    Runs the same Google flow; the shared module replaces the old grant.
-7. `[data-calls-step-action="disconnect-calendar"]` — inside `calendar-connected`. For now it goes to
-   `/starter-dashboard` (the dashboard calendar section owns disconnect). If it is an `<a>` with an `href`, the
-   authored link is kept.
+7. `[data-calls-step-action="disconnect-calendar"]` — inside `calendar-connected`. Runs the shared
+   Disconnect in `onboarding-calendar.js` (`wireDisconnect`, same as Build Profile): hours check, confirm,
+   `starter/get_by_memberstack/v3`, `grants/delete/v3` (#1660) for the Google grant, then #12047 with the
+   hours and the Free switch so the platform calendar comes back (#12047 runs once more if it fails). A 400
+   "resolve pending and upcoming calls" keeps Google and shows "You have Requested or Confirmed calls…".
+   The page never leaves; an authored `href` is not followed. After the grant is removed, the hours, Free and
+   Paid settings are read again, so a paid call that ended with the Google calendar shows as off.
 8. `[data-call-settings-output="status"]` — one short text element in each of the Free and Paid rows. It
    shows "Saved.", the blocker reason (for example "connect Stripe on your dashboard first") or the error.
    A Stripe reason (not linked, or charges off) also gets a script-made link

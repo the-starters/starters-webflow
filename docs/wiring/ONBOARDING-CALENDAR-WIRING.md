@@ -44,8 +44,9 @@
     refusal shows "You have Requested or Confirmed calls on this calendar…" and keeps Google. The
     button shows its spinner (`data-opp-loading`) and its native button is disabled while it runs.
     The status is read again at the end.
-  - Edit Profile v2 keeps its own `switch-calendar` / `disconnect-calendar` buttons
-    (`edit-profile-calls.js`); the `disconnectSelector` option changes or turns off the default.
+  - Edit Profile v2 has its own `switch-calendar` / `disconnect-calendar` buttons
+    (`edit-profile-calls.js`); it passes `disconnect-calendar` as `disconnectSelector` and runs this same
+    Disconnect ([wiring](EDIT-PROFILE-CALLS-WIRING.md)).
 - Scripts (page head, pinned, after the staff guard): `v3/profile-calls-step.js`,
   `v3/calendar-google-connect.js`, `v3/onboarding-calendar.js`, `v3/onboarding-v2-stripe.js` (after
   `profile-calls-step.js`).

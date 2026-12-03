@@ -230,7 +230,11 @@
   //   connectSelector      the connect buttons (default connect-google and
   //                        Build Profile's switch-google).
   //   disconnectSelector   the disconnect buttons (default Build Profile's
-  //                        disconnect-google; Edit Profile has its own).
+  //                        disconnect-google; Edit Profile passes its
+  //                        disconnect-calendar and calls wireDisconnect).
+  //   afterDisconnect(r)   runs after each Disconnect attempt; r.removed is
+  //                        true when the Google grant was removed (Edit
+  //                        Profile then reads its call settings again).
   function createController(win, options) {
     const settings = options || {}
     let tokenPromise = null
@@ -556,8 +560,9 @@
       })
     }
 
-    // Disconnect Google (Build Profile, Kaeser 2026-12-03). The Starter may not
-    // reach the dashboard yet, so this step does it with the same endpoints:
+    // Disconnect Google (Build Profile and Edit Profile, Kaeser 2026-12-03). The
+    // Starter may not reach the dashboard yet, so the page does it with the
+    // dashboard's endpoints:
     //   1. starter/get_by_memberstack/v3 reads the current grant;
     //   2. grants/delete/v3 (#1660) removes it (refused while the calendar has
     //      Requested or Confirmed calls);
@@ -611,6 +616,7 @@
             await refreshStatus(editor)
             setLoading(button, false)
             state.busy = false
+            if (typeof settings.afterDisconnect === 'function') settings.afterDisconnect({ removed })
           }
         })
       })
@@ -697,7 +703,7 @@
       return count
     }
 
-    return { mount, save, refreshStatus, wireStep, wireConnect, setupGoogle, request, post, get, memberId }
+    return { mount, save, refreshStatus, wireStep, wireConnect, wireDisconnect, setupGoogle, request, post, get, memberId }
   }
 
   const exported = { bootAllowed, to24h, toItems, fromItems, createController }
