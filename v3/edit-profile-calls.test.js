@@ -956,3 +956,63 @@ test('Leaving the page with a change not saved yet asks the browser to confirm',
   await page.tick()
   assert.equal(page.fireUnload().defaultPrevented, false, 'the autosave finished')
 })
+
+function holdEnsure(page) {
+  const fetch = page.win.fetch
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  page.win.fetch = (url, init) => (url === ENSURE ? held.then(() => fetch(url, init)) : fetch(url, init))
+  return () => release()
+}
+
+function fireTimers(page) {
+  const due = [...page.timers.values()]
+  page.timers.clear()
+  due.forEach((t) => t.fn())
+}
+
+test('Save clicked while the hours autosave is in flight sends #12047 once', async () => {
+  const page = await ready({ save: 'root' })
+  page.days.querySelector('[data-day="4"]').click()
+  const release = holdEnsure(page)
+  fireTimers(page)
+  await settle()
+  assert.equal(page.root.getAttribute('data-edit-calls-hours'), 'saving')
+  const saving = page.controller.saveAll()
+  release()
+  assert.equal(await saving, 'saved')
+  await page.tick()
+  assert.equal(page.calls.filter((c) => c.url === ENSURE).length, 1)
+  assert.equal(page.saveStatus.textContent, 'All changes saved.')
+})
+
+test('Save: a change made while Save runs leaves the result as changed, not saved', async () => {
+  const page = await ready({ save: 'root' })
+  page.days.querySelector('[data-day="4"]').click()
+  const release = holdEnsure(page)
+  const saving = page.controller.saveAll()
+  await settle()
+  page.days.querySelector('[data-day="5"]').click()
+  release()
+  assert.equal(await saving, 'changed')
+  assert.equal(page.root.getAttribute('data-edit-calls-save'), 'changed')
+  assert.equal(page.saveStatus.textContent, '')
+  await page.tick()
+  assert.equal(page.calls.filter((c) => c.url === ENSURE).length, 2, 'the queued autosave still sends the later change')
+})
+
+test('Save: a Stripe retry after a not-saved result clears the old result', async () => {
+  const page = await ready({ save: 'root', paid: { services: [], readiness: { ...READY, stripe_connect_linked: false, stripe_charges_enabled: false } } })
+  page.paidToggle.checked = true
+  page.title.value = 'Strategy call'
+  page.price.value = '150'
+  assert.equal(await page.controller.saveAll(), 'error')
+  assert.equal(page.saveStatus.textContent, 'Some changes were not saved. Check the messages above.')
+  page.server.paid.readiness = { ...READY }
+  page.stripe('ready')
+  assert.equal(page.root.getAttribute('data-edit-calls-save'), 'changed')
+  assert.equal(page.saveStatus.textContent, '')
+  await page.tick()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 1)
+  assert.equal(page.paidRow.getAttribute('data-edit-calls-state'), 'saved')
+})

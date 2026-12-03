@@ -185,6 +185,8 @@
     }
     let hoursVersion = 0
     let hoursSavedVersion = 0
+    let hoursSendingVersion = 0
+    let changedDuringSave = false
     const textTimers = {}
     const lanes = {}
 
@@ -323,6 +325,7 @@
       return serial('hours', async function () {
         if (editor.validate()) return false
         const version = hoursVersion
+        hoursSendingVersion = version
         root.setAttribute('data-edit-calls-hours', 'saving')
         try {
           await controller.save(editor)
@@ -469,8 +472,11 @@
       const paidToggle = field('paid', 'enabled')
       const freeActive = (function () { try { return Boolean(activeService(free, 'free-call')) } catch (_e) { return true } })()
       const paidActive = (function () { try { return Boolean(activeService(paid, 'paid-call')) } catch (_e) { return true } })()
-      if (freeToggle && freeToggle.checked && !freeActive) syncFree()
-      if (paidToggle && paidToggle.checked && !paidActive) syncPaid()
+      const retryFree = Boolean(freeToggle && freeToggle.checked && !freeActive)
+      const retryPaid = Boolean(paidToggle && paidToggle.checked && !paidActive)
+      if ((retryFree || retryPaid) && !saveRun) markChanged()
+      if (retryFree) syncFree()
+      if (retryPaid) syncPaid()
     }
 
     function scheduleText(name, sync) {
@@ -521,7 +527,11 @@
 
     // A new change makes an earlier Save result out of date.
     function markChanged() {
-      if (saveRun || !root.getAttribute('data-edit-calls-save')) return
+      if (saveRun) {
+        changedDuringSave = true
+        return
+      }
+      if (!root.getAttribute('data-edit-calls-save')) return
       setSave('changed', '')
     }
 
@@ -544,13 +554,17 @@
       saveRun = (async function () {
         setSave('saving', COPY.saving)
         setSaveButtons(false, true)
+        changedDuringSave = false
         try {
           Object.keys(textTimers).forEach(function (name) {
             win.clearTimeout(textTimers[name])
             delete textTimers[name]
           })
-          const hoursPending = hoursTimer !== null || hoursVersion !== hoursSavedVersion ||
-            root.getAttribute('data-edit-calls-hours') === 'error'
+          const hoursLane = lanes.hours
+          const hoursCovered = Boolean(hoursLane && hoursLane.running &&
+            (hoursLane.again || hoursSendingVersion === hoursVersion))
+          const hoursPending = !hoursCovered && (hoursTimer !== null || hoursVersion !== hoursSavedVersion ||
+            root.getAttribute('data-edit-calls-hours') === 'error')
           cancelHoursTimer()
           let hoursOk = true
           const hoursError = editor.validate()
@@ -559,11 +573,15 @@
             hoursOk = false
           } else if (hoursPending) {
             hoursOk = await saveHours()
-          } else if (lanes.hours && lanes.hours.running) {
-            hoursOk = await lanes.hours.running
+          } else if (hoursCovered) {
+            hoursOk = await hoursLane.running
           }
           await Promise.all([syncFree(), syncPaid()])
           const ok = hoursOk && root.getAttribute('data-edit-calls-hours') !== 'error' && rowSaved('free') && rowSaved('paid')
+          if (ok && (changedDuringSave || hoursTimer !== null || Object.keys(textTimers).length)) {
+            setSave('changed', '')
+            return 'changed'
+          }
           setSave(ok ? 'saved' : 'error', ok ? COPY.saveDone : COPY.saveSome)
           return ok ? 'saved' : 'error'
         } catch (error) {

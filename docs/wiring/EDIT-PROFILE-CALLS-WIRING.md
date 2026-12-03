@@ -108,7 +108,7 @@ Paid row's Stripe reason links there through `/starter-dashboard#stripe` (item 8
 | `data-edit-calls-state` | calls root | `loading`, `ready`, `error` (load failed; nothing saves) |
 | `data-edit-calls-hours` | calls root | `saving`, `saved`, `error` |
 | `data-edit-calls-state` | each `[data-call-settings-service]` row | `saving`, `saved`, `blocked`, `invalid`, `error` |
-| `data-edit-calls-save` | calls root | `saving`, `saved`, `error` (a Save result), `changed` (a change after the last Save) |
+| `data-edit-calls-save` | calls root | `saving`, `saved`, `error` (a Save result), `changed` (a change after the last Save or during it, or a Stripe/calendar retry after it) |
 
 ## Data flow
 
@@ -120,7 +120,7 @@ Paid row's Stripe reason links there through `/starter-dashboard#stripe` (item 8
 | Free off | `free-call-settings/disable/v3` `{config_id, expected_revision, idempotency_key}`, then a readback (no active service). |
 | Paid on | With no active service, the readiness check first: calendar and hours, Stripe linked, charges enabled, status fresh (the Stripe reason points to the dashboard, Jai 2026-11-14 "A"). Then the title and price check. Then `paid-call-settings/upsert/v3` `{config_id, title, price_cents, duration_minutes: 60, expected_revision, idempotency_key}` and a readback. A blocked switch stays on and saves when the calendar or Stripe changes. |
 | Paid off | `paid-call-settings/disable/v3`, then a readback. |
-| Save button | Cancels the queued autosaves. Hours: when they changed since the last good save or the last save failed, the same #12047 save; invalid hours are not sent and the reason shows. Then the same Free and Paid saves (each reads back; an unchanged service is not written). "All changes saved." only when the hours and both rows end `saved`; a blocked, invalid or failed row gives "Some changes were not saved." One Save at a time; disabled until the load succeeds. |
+| Save button | Cancels the queued autosaves. Hours: when they changed since the last good save or the last save failed, the same #12047 save (an hours autosave already sending the latest hours is awaited, not sent again); invalid hours are not sent and the reason shows. Then the same Free and Paid saves (each reads back; an unchanged service is not written). "All changes saved." only when the hours and both rows end `saved`; a blocked, invalid or failed row gives "Some changes were not saved." One Save at a time; disabled until the load succeeds. |
 | Leave page | While an autosave is queued or a save runs, `beforeunload` asks the browser to confirm. |
 | Google | `grants/oauth/v3` (#1456) with `redirect_uri` = this page; the pop-up returns here and `calendar-google-connect.js` finishes it: `grants/add/v3` (#1457) first; only its "replace" refusal removes the current grant (`grants/delete/v3`) and adds again; then #12047. A Google account used by another Starter (403) changes nothing and shows that reason. |
 | Stripe | `api:KZf7nFnk` `stripe_connect/status/v3` and `start/v3` through `onboarding-v2-stripe.js`; it fires `starters:stripe-connect-state` on `document`, which this module reads. |
