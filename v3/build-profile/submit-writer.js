@@ -169,6 +169,10 @@
       const PAID_SETTINGS_PATH = '/starter/paid-call-settings/get/v3';
       const PAID_UPSERT_PATH = '/starter/paid-call-settings/upsert/v3';
       const PAID_DURATION_MINUTES = 60;
+      // One deadline for the whole activation (token trade, read, create), so a
+      // slow provider never holds the success panel. A create still running
+      // on the server may finish after it; the dashboard then sees that service.
+      const PAID_ACTIVATION_DEADLINE_MS = 15000;
 
       function paidIdempotencyKey() {
         const crypto = window.crypto;
@@ -178,7 +182,23 @@
         return 'build-profile-paid:' + uuid;
       }
 
-      async function activateBuildPaidCall(intent) {
+      function activateBuildPaidCall(intent) {
+        if (!intent || !intent.paid || intent.paid.enabled !== true) return Promise.resolve('not_chosen');
+        let timer = null;
+        const deadline = new Promise((resolve) => {
+          timer = setTimeout(() => resolve('deadline'), PAID_ACTIVATION_DEADLINE_MS);
+        });
+        const attempt = attemptBuildPaidCall(intent);
+        return Promise.race([attempt, deadline]).then((outcome) => {
+          clearTimeout(timer);
+          if (outcome === 'deadline') {
+            console.warn('[build-profile] Paid call: no answer within the deadline; a create may still finish on the server');
+          }
+          return outcome;
+        });
+      }
+
+      async function attemptBuildPaidCall(intent) {
         const paid = intent && intent.paid;
         if (!paid || paid.enabled !== true) return 'not_chosen';
         if (!Number.isSafeInteger(paid.price_dollars) || paid.price_dollars < 1 || paid.price_dollars > 1000) return 'not_chosen';
@@ -206,7 +226,8 @@
           });
           return 'activated';
         } catch (activationError) {
-          console.warn('[build-profile] Paid call stays pending for the dashboard', activationError?.status || activationError?.message || 'PAID_ACTIVATE_FAILED');
+          // A client timeout does not stop the server, so a create may still land.
+          console.warn('[build-profile] Paid call not confirmed; the receipt stays pending for the dashboard', activationError?.status || activationError?.message || 'PAID_ACTIVATE_FAILED');
           return 'deferred';
         }
       }
