@@ -44,8 +44,12 @@
  *              runs and until the load succeeds. The result shows in
  *              [data-calls-step-output="save-status"]. Leaving the page while a
  *              change is not saved yet asks the browser to confirm.
- *   Disconnect [data-calls-step-action="disconnect-calendar"] goes to the
- *              dashboard calendar section (/starter-dashboard) for now.
+ *   Disconnect [data-calls-step-action="disconnect-calendar"] (Kaeser
+ *              2026-12-03): onboarding-calendar.js wireDisconnect(), the same
+ *              flow as Build Profile: hours check, confirm, grants/delete/v3
+ *              (#1660), then #12047 makes the platform calendar from the hours
+ *              and keeps the Free call. The calendar status and the call
+ *              settings are read again (load()).
  *   Stripe     onboarding-v2-stripe.js + onboarding-stripe-view.js own the card
  *              ([data-onboarding-stripe="root"]); this module only listens to
  *              their 'starters:stripe-connect-state' event.
@@ -75,7 +79,6 @@
   const SAVE_STATUS = '[data-calls-step-output="save-status"]'
   const HOURS_ACTIONS = ['add-window', 'remove-window', 'add-extra', 'remove-extra']
   const STRIPE_EVENT = 'starters:stripe-connect-state'
-  const DASHBOARD_CALENDAR_URL = '/starter-dashboard'
   // The dashboard setup gate scrolls to its Stripe card on this hash (staff only).
   const DASHBOARD_STRIPE_URL = '/starter-dashboard#stripe'
   const HOURS_DELAY_MS = 800
@@ -624,14 +627,8 @@
     function onClick(event) {
       const target = event.target
       if (!target || typeof target.closest !== 'function') return
-      const disconnect = target.closest(DISCONNECT)
-      if (disconnect && root.contains(disconnect)) {
-        // A real link keeps its authored href; anything else goes to the dashboard.
-        if (disconnect.tagName === 'A' && disconnect.getAttribute('href')) return
-        event.preventDefault()
-        win.location.assign(DASHBOARD_CALENDAR_URL)
-        return
-      }
+      // Disconnect is handled by the shared module (wireDisconnect).
+      if (target.closest(DISCONNECT)) return
       if (target.closest('[data-day]')) return scheduleHours()
       const action = target.closest('[data-calls-step-action]')
       if (action && HOURS_ACTIONS.indexOf(action.getAttribute('data-calls-step-action')) !== -1) scheduleHours()
@@ -701,6 +698,11 @@
         beforeSave: cancelHoursTimer,
         onCalendarStatus: function () { retryBlocked() },
         connectSelector: CONNECT,
+        disconnectSelector: DISCONNECT,
+        // grants/delete/v3 can end services on the Google calendar: show what
+        // the server has now (load() reads the hours, Free and Paid again).
+        // A refused Disconnect changed nothing, so its message stays.
+        afterDisconnect: function (result) { if (result && result.removed) load() },
       })
       // This page is the Google pop-up return: the shared module finishes it.
       if (controller.setupGoogle()) return 'google-return'
@@ -717,6 +719,7 @@
       if (typeof win.document.addEventListener === 'function') win.document.addEventListener(STRIPE_EVENT, onStripe)
       if (!(await load())) return 'load-failed'
       controller.wireConnect(root, editor)
+      controller.wireDisconnect(root, editor)
       setSaveButtons(true)
       return 'ready'
     }

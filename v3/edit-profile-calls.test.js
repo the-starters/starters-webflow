@@ -12,6 +12,7 @@ const S = XANO + '/api:tCpV3oqd'
 const ENSURE = S + '/onboarding/calendar/ensure-default/v3'
 const STARTER = S + '/starter/get_by_memberstack/v3'
 const OAUTH = S + '/grants/oauth/v3'
+const DELETE = S + '/grants/delete/v3'
 const FREE_GET = S + '/starter/free-call-settings/get/v3'
 const FREE_UPSERT = S + '/starter/free-call-settings/upsert/v3'
 const FREE_DISABLE = S + '/starter/free-call-settings/disable/v3'
@@ -131,10 +132,12 @@ function makePage(options = {}) {
     fail = {},
     callback = null,
     save = false,
+    confirmAnswer = true,
   } = options
   const server = { starter, free: structuredClone(free), paid: structuredClone(paid), fail }
   const calls = []
   const warnings = []
+  const confirms = []
   const timers = new Map()
   let nextTimer = 1
   const docListeners = {}
@@ -192,7 +195,7 @@ function makePage(options = {}) {
   function route(url, method, payload) {
     if (url.startsWith(XANO + '/api:g1vmSLWh/auth/trade-token/v3')) return response(200, { authToken: 'xano-jwt' })
     const failure = server.fail[url]
-    if (failure) return response(failure, { message: 'nope' })
+    if (failure) return response(failure, { message: server.fail.message || 'nope' })
     if (url === STARTER) return response(200, server.starter)
     if (url === ENSURE) {
       server.starter = { ...server.starter, availability: { ...server.starter.availability, items: payload.availability.items } }
@@ -214,6 +217,11 @@ function makePage(options = {}) {
     }
     if (url === PAID_DISABLE) { server.paid.services = server.paid.services.map((s) => ({ ...s, active: false })); return response(200, { ok: true }) }
     if (url === OAUTH) return response(200, { response: { result: { data: { url: GOOGLE_URL } } } })
+    if (url === DELETE) {
+      server.starter = { ...server.starter, nylas_grant_id: '', nylas_grant_email: '', availability: { ...server.starter.availability, manager: 'platform' } }
+      server.paid.services = server.paid.services.map((s) => ({ ...s, active: false }))
+      return response(200, { connected: false })
+    }
     throw new Error('unexpected ' + method + ' ' + url)
   }
 
@@ -238,6 +246,7 @@ function makePage(options = {}) {
     removeEventListener() {},
     localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
     open: () => tab,
+    confirm: (message) => { confirms.push(message); return confirmAnswer },
     console: { warn: (...args) => warnings.push(args.join(' ')) },
     fetch(url, init = {}) {
       const payload = init && init.body ? JSON.parse(init.body) : undefined
@@ -278,7 +287,7 @@ function makePage(options = {}) {
       ;(winListeners.beforeunload || []).forEach((fn) => fn(event))
       return event
     },
-    saveButton, saveStatus,
+    saveButton, saveStatus, confirms,
     controller, editor: () => editorFor(root), tick, writes, writesTo, stripe,
   }
 }
@@ -764,13 +773,52 @@ test('Switch calendar uses the same connect flow; a queued autosave is folded in
   assert.equal(page.writesTo(OAUTH).length, 1)
 })
 
-test('Disconnect goes to the dashboard calendar section and writes nothing', async () => {
-  const page = await ready()
+function googleStarter() {
+  return {
+    timezone: 'Asia/Manila',
+    nylas_grant_id: 'grant-g1',
+    nylas_grant_email: 'starter@gmail.com',
+    availability: { manager: 'calendar', items: { general: { days: [1, 3], start: '09:00', end: '12:00', defaultDays: [1, 3] } } },
+  }
+}
+
+test('Disconnect asks to confirm, removes the Google grant, makes the platform calendar and reads the settings again', async () => {
+  const page = await ready({ starter: googleStarter(), paid: { services: [paidService()], readiness: { ...READY } } })
+  assert.equal(page.paidToggle.checked, true)
+  const before = page.calls.length
   const event = page.disconnect.click()
   assert.equal(event.defaultPrevented, true)
-  assert.deepEqual(page.assigned, ['/starter-dashboard'])
   await page.tick()
+  assert.equal(page.confirms.length, 1)
+  assert.deepEqual(page.assigned, [], 'no redirect to the dashboard')
+  const urls = page.calls.slice(before).map((c) => c.url).filter((u) => !u.includes('/auth/trade-token/'))
+  assert.deepEqual(urls.slice(0, 4), [STARTER, DELETE, ENSURE, STARTER])
+  assert.deepEqual(page.writesTo(DELETE)[0].body, { in_grant_id: 'grant-g1' })
+  const ensure = page.writesTo(ENSURE)[0].body
+  assert.equal(ensure.in_timezone, 'Asia/Manila')
+  assert.ok(ensure.availability.items.general, 'the hours on screen are sent')
+  assert.ok(urls.includes(FREE_GET) && urls.includes(PAID_GET), 'call settings are read again')
+  assert.equal(page.paidToggle.checked, false, 'the paid switch shows the server state after the grant is removed')
+  assert.equal(page.root.querySelector('[data-calls-step-element="calendar-connected"]').hidden, true)
+})
+
+test('Disconnect cancelled at the confirm writes nothing', async () => {
+  const page = await ready({ starter: googleStarter(), confirmAnswer: false })
+  page.disconnect.click()
+  await page.tick()
+  assert.equal(page.confirms.length, 1)
   assert.equal(page.writes().length, 0)
+})
+
+test('Disconnect is refused while the calendar has active calls: Google stays and the reason shows', async () => {
+  const page = await ready({ starter: googleStarter(), fail: { [DELETE]: 400, message: 'Please resolve pending and upcoming calls before disconnecting' } })
+  page.disconnect.click()
+  await page.tick()
+  assert.equal(page.writesTo(ENSURE).length, 0)
+  // The fake document has no createElement, so the message uses the step error line.
+  const line = page.root.querySelector('[data-calls-step-output="calendar-error"]') || page.error
+  assert.match(line.textContent, /Requested or Confirmed calls/)
+  assert.equal(page.server.starter.nylas_grant_id, 'grant-g1')
 })
 
 test('on the Google return pop-up the shared module finishes the connection and the editor is not loaded', async () => {
