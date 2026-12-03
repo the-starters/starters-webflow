@@ -49,6 +49,7 @@
   const SCHEDULING = XANO + '/api:tCpV3oqd'
   const ENSURE_PATH = '/onboarding/calendar/ensure-default/v3'
   const STARTER_PATH = '/starter/get_by_memberstack/v3'
+  const TIMEZONE_PATH = '/starter/set_timezone/v3'
   const RETURN_CHANNEL = 'starters-calendar-connect-return'
   const ONBOARDING_ROUTES = new Set(['/starter-onboarding-v2', '/starter-onboarding-v2-wip'])
   // Build Profile calls step (Jai 2026-11-12: availability belongs in Build Profile).
@@ -314,6 +315,22 @@
       }
       const description = offer ? freeDescription(root) : ''
       if (description) body.free_description = description
+      // Time zone change (Kaeser 2026-12-03, JP "2a Xano change"). #12047 sets
+      // the zone only when none is saved, so a change of a saved zone goes to
+      // starter/set_timezone/v3 first. That endpoint also moves each active
+      // Nylas config to the new zone, or refuses (for example upcoming calls)
+      // and changes nothing. Opt-in: only a page that passes savedTimezone.
+      const savedZone = typeof settings.savedTimezone === 'function' ? (settings.savedTimezone() || '') : ''
+      if (savedZone && hours.timezone && hours.timezone !== savedZone) {
+        try {
+          await post(TIMEZONE_PATH, { member_id: body.member_id, timezone: hours.timezone })
+        } catch (error) {
+          error.timezoneRefused = true
+          error.savedTimezone = savedZone
+          throw error
+        }
+        if (typeof settings.onTimezoneSaved === 'function') settings.onTimezoneSaved(hours.timezone)
+      }
       const result = await post(ENSURE_PATH, body)
       if (typeof settings.onSaved === 'function') settings.onSaved(items)
       return result
