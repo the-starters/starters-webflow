@@ -13,6 +13,7 @@ const ENSURE = S + '/onboarding/calendar/ensure-default/v3'
 const STARTER = S + '/starter/get_by_memberstack/v3'
 const OAUTH = S + '/grants/oauth/v3'
 const DELETE = S + '/grants/delete/v3'
+const SET_TZ = S + '/starter/set_timezone/v3'
 const FREE_GET = S + '/starter/free-call-settings/get/v3'
 const FREE_UPSERT = S + '/starter/free-call-settings/upsert/v3'
 const FREE_DISABLE = S + '/starter/free-call-settings/disable/v3'
@@ -197,8 +198,10 @@ function makePage(options = {}) {
     const failure = server.fail[url]
     if (failure) return response(failure, { message: server.fail.message || 'nope' })
     if (url === STARTER) return response(200, server.starter)
+    if (url === SET_TZ) { server.starter = { ...server.starter, timezone: payload.timezone }; return response(200, { timezone: payload.timezone, configs_updated: 1 }) }
     if (url === ENSURE) {
       server.starter = { ...server.starter, availability: { ...server.starter.availability, items: payload.availability.items } }
+      if (!server.starter.timezone && payload.in_timezone) server.starter.timezone = payload.in_timezone
       server.free.readiness = { calendar_connected: true, availability_configured: true }
       return response(200, { steps_done: ['update_availability'] })
     }
@@ -472,6 +475,88 @@ test('hours autosave: a timezone change and window actions save; a failure shows
   assert.equal(page.writesTo(ENSURE).length, 1)
   assert.equal(page.root.getAttribute('data-edit-calls-hours'), 'error')
   assert.match(page.error.textContent, /couldn’t save your availability/)
+})
+
+test('time zone change: a new zone goes to set_timezone/v3 before #12047; the same zone later does not', async () => {
+  const page = await ready()
+  const tz = page.root.querySelector('[data-calls-step-input="timezone"]')
+  tz.value = 'UTC'
+  tz.dispatch('change')
+  await page.tick()
+  const order = page.writes().map((c) => c.url)
+  assert.deepEqual(order.slice(0, 2), [SET_TZ, ENSURE])
+  assert.deepEqual(page.writesTo(SET_TZ)[0].body, { member_id: 'mem_edit1', timezone: 'UTC' })
+  assert.equal(page.server.starter.timezone, 'UTC')
+  assert.equal(page.root.getAttribute('data-edit-calls-hours'), 'saved')
+  page.addWindow.click()
+  await page.tick()
+  assert.equal(page.writesTo(SET_TZ).length, 1)
+  assert.equal(page.writesTo(ENSURE).length, 2)
+})
+
+test('time zone change refused (upcoming calls): the select goes back, the server reason shows, #12047 is not called', async () => {
+  const reason = 'You have upcoming calls. You can change your time zone after they end.'
+  const page = await ready({ fail: { [SET_TZ]: 400, message: reason } })
+  const tz = page.root.querySelector('[data-calls-step-input="timezone"]')
+  tz.value = 'UTC'
+  tz.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(SET_TZ).length, 1)
+  assert.equal(page.writesTo(ENSURE).length, 0)
+  assert.equal(tz.value, 'Asia/Manila')
+  assert.equal(page.error.textContent, reason)
+  assert.equal(page.root.getAttribute('data-edit-calls-hours'), 'error')
+  assert.equal(page.server.starter.timezone, 'Asia/Manila')
+})
+
+test('time zone change: a server error (not 400) shows the generic time zone message', async () => {
+  const page = await ready({ fail: { [SET_TZ]: 500 } })
+  const tz = page.root.querySelector('[data-calls-step-input="timezone"]')
+  tz.value = 'UTC'
+  tz.dispatch('change')
+  await page.tick()
+  assert.equal(tz.value, 'Asia/Manila')
+  assert.match(page.error.textContent, /couldn’t change your time zone/)
+})
+
+test('time zone: a Starter with no saved zone never calls set_timezone/v3 (#12047 sets the first zone)', async () => {
+  const page = await ready({
+    starter: {
+      timezone: '',
+      availability: { manager: 'platform', items: { general: { days: [1, 3], start: '09:00', end: '12:00', defaultDays: [1, 2, 3] } } },
+      nylas_grant_id: '',
+    },
+  })
+  const tz = page.root.querySelector('[data-calls-step-input="timezone"]')
+  tz.value = 'UTC'
+  tz.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(SET_TZ).length, 0)
+  assert.equal(page.writesTo(ENSURE).length, 1)
+})
+
+test('time zone: after #12047 sets the first zone, a second change in the same session goes to set_timezone/v3', async () => {
+  const page = await ready({
+    starter: {
+      timezone: '',
+      availability: { manager: 'platform', items: { general: { days: [1, 3], start: '09:00', end: '12:00', defaultDays: [1, 2, 3] } } },
+      nylas_grant_id: '',
+    },
+  })
+  const tz = page.root.querySelector('[data-calls-step-input="timezone"]')
+  tz.value = 'UTC'
+  tz.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(SET_TZ).length, 0)
+  assert.equal(page.writesTo(ENSURE).length, 1)
+  assert.equal(page.server.starter.timezone, 'UTC')
+  tz.value = 'Asia/Manila'
+  tz.dispatch('change')
+  await page.tick()
+  const order = page.writes().map((c) => c.url)
+  assert.deepEqual(order.slice(-2), [SET_TZ, ENSURE])
+  assert.deepEqual(page.writesTo(SET_TZ)[0].body, { member_id: 'mem_edit1', timezone: 'Asia/Manila' })
+  assert.equal(page.server.starter.timezone, 'Asia/Manila')
 })
 
 test('hours autosave: a change made during a save runs exactly one more save afterwards', async () => {

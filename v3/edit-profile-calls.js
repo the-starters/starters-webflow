@@ -92,6 +92,7 @@
   const COPY = {
     loadFailed: 'We couldn’t load your call settings. Reload the page to try again.',
     hoursFailed: 'We couldn’t save your availability. Please try again.',
+    timezoneFailed: 'We couldn’t change your time zone. Please try again.',
     hoursFirst: 'Set your weekly hours first.',
     freeBlocked: 'Connect your calendar and set your hours to turn on free calls.',
     freeTooLong: 'Free call description must be 140 characters or fewer.',
@@ -175,6 +176,9 @@
     let controller = null
     let loaded = false
     let saved = { items: {}, days: [] }
+    // The zone stored on the server (availability_v3). A different zone on
+    // save goes through starter/set_timezone/v3 (shared controller).
+    let savedZone = ''
     let free = null
     let paid = null
     let hoursTimer = null
@@ -288,6 +292,7 @@
         }
         if (parsed.hours) Object.assign(state, parsed.hours)
         if (starter.timezone) state.timezone = starter.timezone
+        savedZone = typeof starter.timezone === 'string' ? starter.timezone : ''
         editor.load(state)
         const google = availability.manager === 'calendar' && Boolean(starter.nylas_grant_id)
         editor.setStatus({
@@ -339,7 +344,16 @@
         } catch (error) {
           warn('hours save failed', error && error.message)
           root.setAttribute('data-edit-calls-hours', 'error')
-          showError(COPY.hoursFailed)
+          if (error && error.timezoneRefused) {
+            // Nothing changed on the server: put the select back to the saved
+            // zone and show why (a 400 carries the server's own message, for
+            // example "You have upcoming calls...").
+            if (error.savedTimezone) editor.load({ timezone: error.savedTimezone })
+            const message = error.status === 400 && error.data && typeof error.data.message === 'string' ? error.data.message : ''
+            showError(message || COPY.timezoneFailed)
+          } else {
+            showError(COPY.hoursFailed)
+          }
           return false
         }
       })
@@ -696,6 +710,8 @@
         baseItems: function () { return saved },
         onSaved: remember,
         beforeSave: cancelHoursTimer,
+        savedTimezone: function () { return savedZone },
+        onTimezoneSaved: function (zone) { savedZone = zone },
         onCalendarStatus: function () { retryBlocked() },
         connectSelector: CONNECT,
         disconnectSelector: DISCONNECT,
