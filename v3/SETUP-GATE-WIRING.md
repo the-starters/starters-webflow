@@ -38,6 +38,11 @@ guard rule and the `-test` link stay as they are.
 The marker is added to `/starter-edit-profile`, `/build-profile/consult`, `/build-profile/full-profile` and
 `/starter-dashboard` only on go-live day.
 
+On each moved page (`/starter-edit-profile`, `/build-profile/consult`, `/build-profile/full-profile`), the
+fail-closed `staff-preview-guard.js` script and the noindex meta are removed in the same head edit that adds the
+marker; a kept fail-closed guard sends every non-staff Starter to its fallback. The dashboard keeps its
+flag-mode guard (`data-mode="flag"` never hides or redirects).
+
 Go-live prerequisites outside this repo:
 
 - Xano #12047 (`onboarding/calendar/ensure-default/v3`): its staff gate (`adminops/staff/require_staff_v1`) is

@@ -39,9 +39,9 @@ Do not pin `calendar-google-connect.js` here until the return URIs below are in 
 
 | Module | Boots on |
 | --- | --- |
-| `edit-profile-calls.js` | `/starter-edit-profile-test` only: staging `https://the-starters-3-0.webflow.io`, or `thestarters.com` / `www.thestarters.com` when the page also loads `v3/staff-preview-guard.js` |
-| `onboarding-v2-stripe.js`, `onboarding-stripe-view.js` | the same rule, on `/starter-edit-profile-test` and the onboarding pages |
-| `profile-calls-step.js` | its route list (includes `/starter-edit-profile-test`); the edit editor mounts only on a root with `data-calls-step-context="edit"` |
+| `edit-profile-calls.js` | `/starter-edit-profile-test` and `/starter-edit-profile` only: staging `https://the-starters-3-0.webflow.io`, or `thestarters.com` / `www.thestarters.com` when the page also loads `v3/staff-preview-guard.js` or carries the release marker |
+| `onboarding-v2-stripe.js`, `onboarding-stripe-view.js` | the same rule, on both Edit Profile paths and the onboarding pages |
+| `profile-calls-step.js` | its route list (includes `/starter-edit-profile-test` and `/starter-edit-profile`); the edit editor mounts only on a root with `data-calls-step-context="edit"` |
 
 `/starter-edit-profile` follows the same rule; on go-live day the release marker replaces the staff guard
 (see below). Every other path starts nothing and sends no request.
@@ -159,6 +159,11 @@ guard rule and the `-test` link stay as they are.
 
 The marker is added to `/starter-edit-profile`, `/build-profile/consult`, `/build-profile/full-profile` and
 `/starter-dashboard` only on go-live day.
+
+On each moved page (`/starter-edit-profile`, `/build-profile/consult`, `/build-profile/full-profile`), the
+fail-closed `staff-preview-guard.js` script and the noindex meta are removed in the same head edit that adds the
+marker; a kept fail-closed guard sends every non-staff Starter to its fallback. The dashboard keeps its
+flag-mode guard (`data-mode="flag"` never hides or redirects).
 
 Go-live prerequisites outside this repo:
 
