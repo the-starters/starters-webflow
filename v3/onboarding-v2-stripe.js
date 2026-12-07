@@ -23,8 +23,8 @@
  *      and the confirmation checkbox ticked). Webflow's own required checks
  *      still run after this one.
  *
- * Edit route (Edit Profile v2, JP 2026-11-12): /starter-edit-profile-test
- * runs steps 1, 2 and 2b for the Calls tab Stripe card. Step 3 (the submit
+ * Edit routes (Edit Profile v2, JP 2026-11-12): /starter-edit-profile-test and
+ * /starter-edit-profile run steps 1, 2 and 2b for the Calls tab Stripe card. Step 3 (the submit
  * gate) is onboarding-only: the Calls tab autosaves and has no confirm box.
  * Every render also fires 'starters:stripe-connect-state' on document with
  * detail {state} ('none' | 'opened' | 'pending' | 'ready'), so
@@ -42,7 +42,8 @@
  * This route does not need onboarding-stripe-view.js.
  *
  * Boot: the same rule as the view — staging origin, or thestarters.com /
- * www.thestarters.com only when the page also loads v3/staff-preview-guard.js.
+ * www.thestarters.com only when the page also loads v3/staff-preview-guard.js
+ * or carries <meta name="starters-calls-release" content="live">.
  * Load v3/onboarding-stripe-view.js before this file.
  */
 ;(function (global) {

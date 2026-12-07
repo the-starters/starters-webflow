@@ -39,7 +39,8 @@
  *                  its switch (editor.offerIntroCall()).
  *
  * Boot: staging origin, or thestarters.com / www.thestarters.com only when the
- * page also loads v3/staff-preview-guard.js. Load profile-calls-step.js first.
+ * page also loads v3/staff-preview-guard.js or carries the release marker
+ * <meta name="starters-calls-release" content="live">. Load profile-calls-step.js first.
  */
 ;(function (global) {
   'use strict'

@@ -7,8 +7,8 @@
 ## Build Profile context (JP 2026-11-12: 1a + 2a)
 
 - Pages: `/build-profile/consult-test`, `/build-profile/full-profile-test` (staff test, staff guard pinned);
-  `/build-profile/consult`, `/build-profile/full-profile` only after Jai/Kaeser review (live switch also needs
-  the staff-guard boot rule and the #12047 staff gate removed).
+  `/build-profile/consult`, `/build-profile/full-profile` on go-live day, through the release marker and the
+  #12047 staff gate removal ([Release marker (go-live)](EDIT-PROFILE-CALLS-WIRING.md#release-marker-go-live)).
 - Markup: any calls root inside a Build Profile multistep step (`[data-form="step"]`) with no
   `data-calls-step-context`, or with `data-calls-step-context="build-profile"`. No marker is needed: a new
   attribute written through the Webflow Data API does not reach the published page, and full-profile uses the

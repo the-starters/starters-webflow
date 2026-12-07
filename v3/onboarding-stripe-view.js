@@ -32,7 +32,8 @@
 
   // Staff-only on production until launch (JP 2026-11-09): a production host
   // boots only when the page also loads the fail-closed staff preview guard
-  // (docs/wiring/STAFF-PREVIEW-GUARD-WIRING.md). Staging keeps its exact routes.
+  // (docs/wiring/STAFF-PREVIEW-GUARD-WIRING.md) or carries the release marker.
+  // Staging keeps its exact routes.
   function bootAllowed(global, paths) {
     const location = global.location
     if (!paths.has(location.pathname.replace(/\/$/, ''))) return false
