@@ -1,9 +1,10 @@
 /**
  * Edit Profile v2 — Calls tab controller (JP 2026-11-12, decisions 1a + 2a).
  *
- * Page: the staff-only draft /starter-edit-profile-test. The live
- * /starter-edit-profile keeps its own controllers (free-call-settings.js,
- * paid-call-settings.js) and is not touched by this file.
+ * Page: the staff-only draft /starter-edit-profile-test, and the live
+ * /starter-edit-profile once it carries the release marker (go-live). Until
+ * then the live page keeps its own controllers (free-call-settings.js,
+ * paid-call-settings.js).
  *
  * Jerico's v3/profile-calls-step.js renders and validates the editor. This
  * module loads saved data into it and saves each change ("Changes to your
@@ -58,9 +59,10 @@
  * time; a change made during a save runs once after it, and an unchanged
  * Free/Paid service is not written again.
  *
- * Boot: /starter-edit-profile-test on the staging origin, or on
- * thestarters.com / www.thestarters.com only when the page also loads
- * v3/staff-preview-guard.js. Load order: profile-calls-step.js,
+ * Boot: /starter-edit-profile-test or /starter-edit-profile on the staging
+ * origin, or on thestarters.com / www.thestarters.com only when the page also
+ * loads v3/staff-preview-guard.js or carries
+ * <meta name="starters-calls-release" content="live">. Load order: profile-calls-step.js,
  * calendar-google-connect.js, onboarding-calendar.js, onboarding-stripe-view.js,
  * onboarding-v2-stripe.js, then this file.
  * Wiring: docs/wiring/EDIT-PROFILE-CALLS-WIRING.md
@@ -68,7 +70,9 @@
 ;(function (global) {
   'use strict'
 
+  // JP 2026-12-07: the staff draft and, after go-live, the live address.
   const ROUTE = '/starter-edit-profile-test'
+  const ROUTES = new Set([ROUTE, '/starter-edit-profile'])
   const ROOT = '[data-calls-step="root"][data-calls-step-context="edit"]'
   const STARTER_PATH = '/starter/get_by_memberstack/v3'
   const FREE = '/starter/free-call-settings/'
@@ -117,10 +121,12 @@
 
   function bootAllowed(win) {
     const location = win.location
-    if (location.pathname.replace(/\/$/, '') !== ROUTE) return false
+    if (!ROUTES.has(location.pathname.replace(/\/$/, ''))) return false
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
-    return Boolean(win.document && win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): the release marker opens the page to every Starter.
+    return Boolean(win.document && (win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      win.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
   function activeService(value, label) {
@@ -766,7 +772,7 @@
     return { mount, load, saveHours, syncFree, syncPaid, saveAll }
   }
 
-  const exported = { bootAllowed, paidBlocker, paidIntent, createEditCalls, ROUTE }
+  const exported = { bootAllowed, paidBlocker, paidIntent, createEditCalls, ROUTE, ROUTES }
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exported
     return

@@ -19,10 +19,14 @@
  * 2026-11-17): the dialog stays closed; the page scrolls to the Stripe card
  * once it has loaded, and the hash is removed so a reload works as usual.
  *
- * Staff-only until launch: it runs only after the staff preview guard in FLAG
- * mode says "allowed" (window.StartersStaffPreview resolves true). The flag
- * guard never hides or redirects, so real Starters see nothing. Without the
- * flag guard on the page this module does nothing.
+ * Staff-only unless released: without the release marker it runs only after
+ * the staff preview guard in FLAG mode says "allowed"
+ * (window.StartersStaffPreview resolves true), and the CTA links to
+ * /starter-edit-profile-test#calls. The flag guard never hides or redirects,
+ * so real Starters see nothing; without the flag guard this module does
+ * nothing. A page carrying
+ * <meta name="starters-calls-release" content="live"> opens it to every
+ * Starter (no staff check) and points the CTA to /starter-edit-profile#calls.
  *
  * Status: GET api:tCpV3oqd/starter/paid-call-settings/get/v3 -> readiness
  *   availability_configured + calendar_connected (any calendar) -> "availability"
@@ -53,6 +57,10 @@
   const MODAL_ID = 'starter-setup-required'
   const DIALOG = 'dialog[data-setup-gate][data-modal-target="' + MODAL_ID + '"]'
   const EDIT_PROFILE_CALLS = '/starter-edit-profile-test#calls'
+  // Go-live (JP 2026-12-07): a dashboard with the release marker shows the gate
+  // to every Starter who is missing an item, and links to the live Edit Profile.
+  const RELEASE_MARKER = 'meta[name="starters-calls-release"][content="live"]'
+  const EDIT_PROFILE_CALLS_LIVE = '/starter-edit-profile#calls'
   const STRIPE_CARD = '[data-stripe-connect-element="root"]'
   const STRIPE_START = '[data-stripe-connect-action="start"]'
   const STRIPE_LOADING = '[data-stripe-connect-element="loading"]'
@@ -140,7 +148,7 @@
         item.hidden = !missing.includes(item.getAttribute('data-setup-missing'))
       }
       for (const go of dialog.querySelectorAll('[data-setup-action="go"], [data-setup-action="go-calendar"]')) {
-        if (go.tagName === 'A') go.setAttribute('href', EDIT_PROFILE_CALLS)
+        if (go.tagName === 'A') go.setAttribute('href', released() ? EDIT_PROFILE_CALLS_LIVE : EDIT_PROFILE_CALLS)
       }
       // Kaeser 2026-12-01: no "Skip for now" on the forced setup modal. The
       // authored Skip controls are hidden; the close control stays.
@@ -266,11 +274,17 @@
       })
     }
 
+    function released() {
+      return Boolean(win.document && win.document.querySelector(RELEASE_MARKER))
+    }
+
     // Returns 'opened' | 'complete' | 'stripe-link' | 'skipped:<reason>'.
     async function run() {
-      const staff = win.StartersStaffPreview
-      if (!staff || typeof staff.then !== 'function') return 'skipped:no-staff-flag'
-      if ((await staff) !== true) return 'skipped:not-staff'
+      if (!released()) {
+        const staff = win.StartersStaffPreview
+        if (!staff || typeof staff.then !== 'function') return 'skipped:no-staff-flag'
+        if ((await staff) !== true) return 'skipped:not-staff'
+      }
       if (win.location.hash === STRIPE_HASH) {
         dropHash()
         await scrollToStripeWhenReady()
@@ -302,7 +316,7 @@
     return { run, missingFrom }
   }
 
-  const exported = { bootAllowed, missingFrom, createGate, EDIT_PROFILE_CALLS, MODAL_ID }
+  const exported = { bootAllowed, missingFrom, createGate, EDIT_PROFILE_CALLS, EDIT_PROFILE_CALLS_LIVE, MODAL_ID }
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exported
     return

@@ -5,8 +5,9 @@
 Free call and Paid call into the calls editor and saves each change ("Changes to your calls save as you make
 them"). A dashboard modal (built separately) sends Starters with no calendar or no Stripe to this tab.
 
-The live `/starter-edit-profile` is not changed. It keeps `v3/free-call-settings.js` and
-`v3/paid-call-settings.js`, and this module does not boot there.
+Until go-live, the live `/starter-edit-profile` is not changed: it keeps `v3/free-call-settings.js` and
+`v3/paid-call-settings.js`. This module boots there only when the page loads the staff guard or carries the
+release marker (see "Release marker (go-live)").
 
 ## Status
 
@@ -38,11 +39,12 @@ Do not pin `calendar-google-connect.js` here until the return URIs below are in 
 
 | Module | Boots on |
 | --- | --- |
-| `edit-profile-calls.js` | `/starter-edit-profile-test` only: staging `https://the-starters-3-0.webflow.io`, or `thestarters.com` / `www.thestarters.com` when the page also loads `v3/staff-preview-guard.js` |
-| `onboarding-v2-stripe.js`, `onboarding-stripe-view.js` | the same rule, on `/starter-edit-profile-test` and the onboarding pages |
-| `profile-calls-step.js` | its route list (includes `/starter-edit-profile-test`); the edit editor mounts only on a root with `data-calls-step-context="edit"` |
+| `edit-profile-calls.js` | `/starter-edit-profile-test` and `/starter-edit-profile` only: staging `https://the-starters-3-0.webflow.io`, or `thestarters.com` / `www.thestarters.com` when the page also loads `v3/staff-preview-guard.js` or carries the release marker |
+| `onboarding-v2-stripe.js`, `onboarding-stripe-view.js` | the same rule, on both Edit Profile paths and the onboarding pages |
+| `profile-calls-step.js` | its route list (includes `/starter-edit-profile-test` and `/starter-edit-profile`); the edit editor mounts only on a root with `data-calls-step-context="edit"` |
 
-`/starter-edit-profile` is out on purpose. Every other path starts nothing and sends no request.
+`/starter-edit-profile` follows the same rule; on go-live day the release marker replaces the staff guard
+(see below). Every other path starts nothing and sends no request.
 
 ## Markup contract
 
@@ -143,6 +145,34 @@ the redirect allowlist of `grants/oauth/v3` (#1456) and `grants/add/v3` (#1457):
 - `https://www.thestarters.com/starter-edit-profile-test`
 - `https://thestarters.com/starter-edit-profile-test`
 - `https://the-starters-3-0.webflow.io/starter-edit-profile-test`
+- `https://www.thestarters.com/starter-edit-profile`
+- `https://thestarters.com/starter-edit-profile`
+
+## Release marker (go-live)
+
+`<meta name="starters-calls-release" content="live">` in the page head is the go-live switch (JP 2026-12-07).
+With it, the Calls modules (`edit-profile-calls.js`, `onboarding-calendar.js`, `onboarding-stripe-view.js`,
+`onboarding-v2-stripe.js`, `profile-calls-step.js`) boot for every Starter without the staff guard, and
+`/starter-edit-profile` is a boot route next to `/starter-edit-profile-test`. The dashboard setup gate shows to
+every Starter missing an item and links to `/starter-edit-profile#calls`. No marker means no change: the staff
+guard rule and the `-test` link stay as they are.
+
+The marker is added to `/starter-edit-profile`, `/build-profile/consult`, `/build-profile/full-profile` and
+`/starter-dashboard` only on go-live day.
+
+On each moved page (`/starter-edit-profile`, `/build-profile/consult`, `/build-profile/full-profile`), the
+fail-closed `staff-preview-guard.js` script and the noindex meta are removed in the same head edit that adds the
+marker; a kept fail-closed guard sends every non-staff Starter to its fallback. The dashboard keeps its
+flag-mode guard (`data-mode="flag"` never hides or redirects).
+
+Go-live prerequisites outside this repo:
+
+- Xano #12047 (`onboarding/calendar/ensure-default/v3`): its staff gate (`adminops/staff/require_staff_v1`) is
+  removed on go-live day BEFORE the marker is published (draft, readback, Publish Now).
+- Xano #1456/#1457 return allowlists already include `/starter-edit-profile`, `/build-profile/consult` and
+  `/build-profile/full-profile` on staging, apex and www (checked 2026-12-07).
+- Nylas application callback URIs for the live paths are proven by one staff Google connect on each moved page
+  at the go-live staff check.
 
 ## Known gaps and risks
 

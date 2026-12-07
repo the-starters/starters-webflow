@@ -14,15 +14,15 @@ const guardSrc = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@044e
 const scripts = [
   ['profile-calls-step', 'StarterProfileCallsStep', [
     '/build-profile/full-profile-test', '/build-profile/consult-test', '/starter-edit-profile-test', '/build-profile-form-test',
-    '/starter-onboarding-v2', '/starter-onboarding-v2-wip',
+    '/starter-onboarding-v2', '/starter-onboarding-v2-wip', '/starter-edit-profile', '/build-profile/consult', '/build-profile/full-profile',
   ], true],
-  ['onboarding-stripe-view', 'StarterOnboardingStripeView', ['/starter-onboarding-test', '/starter-onboarding-v2'], true],
+  ['onboarding-stripe-view', 'StarterOnboardingStripeView', ['/starter-onboarding-test', '/starter-onboarding-v2', '/starter-edit-profile-test', '/starter-edit-profile'], true],
   ['starter-setup-gate-view', 'StarterSetupGateView', ['/all-modals'], false],
 ]
 
 function loader(script, api) {
   const source = fs.readFileSync(require.resolve('./' + script), 'utf8')
-  return function load(url, { guard = false } = {}) {
+  return function load(url, { guard = false, marker = false } = {}) {
     let listeners = 0
     const window = {
       location: new URL(url),
@@ -30,7 +30,9 @@ function loader(script, api) {
         readyState: 'loading',
         addEventListener() { listeners++ },
         querySelector(selector) {
-          return guard && selector === 'script[src*="/v3/staff-preview-guard.js"]' ? { src: guardSrc } : null
+          if (guard && selector === 'script[src*="/v3/staff-preview-guard.js"]') return { src: guardSrc }
+          if (marker && selector === 'meta[name="starters-calls-release"][content="live"]') return { content: 'live' }
+          return null
         },
       },
     }
@@ -72,9 +74,29 @@ for (const [script, api, paths, productionForStaff] of scripts) {
     }
   })
 
+  // Go-live (JP 2026-12-07): the release marker opens production to every Starter.
+  test(script + (productionForStaff ? ' activates on production with the release marker' : ' stays off production with the release marker'), () => {
+    for (const origin of production) {
+      for (const path of paths) {
+        const marked = load(origin + path, { marker: true })
+        if (productionForStaff) {
+          assert.ok(marked.api, origin + path)
+          assert.equal(marked.listeners, listenerCount)
+        } else {
+          assert.deepEqual(marked, none)
+        }
+      }
+      assert.deepEqual(load(origin + '/starter-dashboard', { marker: true }), none)
+      assert.deepEqual(load(origin + '/starter-onboarding', { marker: true }), none)
+    }
+  })
+
   test(script + ' never activates on lookalike or downgraded origins', () => {
     for (const origin of lookalikes) {
-      for (const path of paths) assert.deepEqual(load(origin + path, { guard: true }), none, origin + path)
+      for (const path of paths) {
+        assert.deepEqual(load(origin + path, { guard: true }), none, origin + path)
+        assert.deepEqual(load(origin + path, { marker: true }), none, origin + path)
+      }
     }
   })
 }

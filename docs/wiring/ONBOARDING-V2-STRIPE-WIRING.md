@@ -29,9 +29,10 @@ Their boot flags make the head copies win, because deferred head scripts run fir
 | Done | `patch-onboarding-status.js` and `onboarding-done-redirect.js` also run on `/starter-onboarding-v2` |
 | State event | Every render fires `starters:stripe-connect-state` on `document` with `detail: { state }` (`none`, `opened`, `pending`, `ready`) |
 
-Boot: staging origin, or production hosts only when the page loads `v3/staff-preview-guard.js`.
+Boot: staging origin, or production hosts only when the page loads `v3/staff-preview-guard.js` or carries the
+release marker ([Release marker (go-live)](EDIT-PROFILE-CALLS-WIRING.md#release-marker-go-live)).
 
-The module also boots on the staff-only `/starter-edit-profile-test` for the Calls tab Stripe card. There the
+The module also boots on `/starter-edit-profile-test` and `/starter-edit-profile` for the Calls tab Stripe card. There the
 Submit gate does not run; see [Edit Profile v2 Calls tab](EDIT-PROFILE-CALLS-WIRING.md).
 
 The module also boots on the four Build Profile paths (`/build-profile/full-profile-test`,

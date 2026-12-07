@@ -16,18 +16,24 @@
   const consultPaths = new Set(['/build-profile/consult-test', '/build-profile/consult'])
   const buildProfilePaths = new Set(['/build-profile/full-profile-test', '/build-profile/consult-test', '/build-profile/full-profile', '/build-profile/consult'])
   const DESCRIPTION_MAX = 140
-  const routes = new Set(['/starter-edit-profile-test', standalonePath, ...buildProfilePaths, ...onboardingPaths])
+  // Edit Profile v2 Calls: the staff draft and, after go-live, the live page (JP 2026-12-07).
+  const editPaths = new Set(['/starter-edit-profile-test', '/starter-edit-profile'])
+  const routes = new Set([...editPaths, standalonePath, ...buildProfilePaths, ...onboardingPaths])
 
   // Staff-only on production until launch (JP 2026-11-09): a production host
   // boots only when the page also loads the fail-closed staff preview guard
-  // (docs/wiring/STAFF-PREVIEW-GUARD-WIRING.md). Staging keeps its exact routes.
+  // (docs/wiring/STAFF-PREVIEW-GUARD-WIRING.md) or carries the release marker.
+  // Staging keeps its exact routes.
   function bootAllowed(global, paths) {
     const location = global.location
     if (!paths.has(location.pathname.replace(/\/$/, ''))) return false
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
     const query = global.document && global.document.querySelector
-    return Boolean(query && global.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): a page with the release marker boots for every
+    // Starter. Without the marker, production stays staff-only.
+    return Boolean(query && (global.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      global.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
   function minutes(value) {
@@ -96,7 +102,7 @@
     const buildProfile = buildProfilePaths.has(path) && (context === 'build-profile' || context === null)
       && Boolean(root.closest('[data-form="step"]'))
     const step = buildProfile ? root.closest('[data-form="step"]') : root.closest('[data-form="step"][data-index="6"]')
-    const edit = path === '/starter-edit-profile-test'
+    const edit = editPaths.has(path)
     const standalone = path === standalonePath
     const onboarding = onboardingPaths.has(path) && context === 'onboarding'
     if (context === 'build-profile' && (!buildProfile || !step)) return null

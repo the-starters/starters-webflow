@@ -23,8 +23,8 @@
  *      and the confirmation checkbox ticked). Webflow's own required checks
  *      still run after this one.
  *
- * Edit route (Edit Profile v2, JP 2026-11-12): /starter-edit-profile-test
- * runs steps 1, 2 and 2b for the Calls tab Stripe card. Step 3 (the submit
+ * Edit routes (Edit Profile v2, JP 2026-11-12): /starter-edit-profile-test and
+ * /starter-edit-profile run steps 1, 2 and 2b for the Calls tab Stripe card. Step 3 (the submit
  * gate) is onboarding-only: the Calls tab autosaves and has no confirm box.
  * Every render also fires 'starters:stripe-connect-state' on document with
  * detail {state} ('none' | 'opened' | 'pending' | 'ready'), so
@@ -42,7 +42,8 @@
  * This route does not need onboarding-stripe-view.js.
  *
  * Boot: the same rule as the view — staging origin, or thestarters.com /
- * www.thestarters.com only when the page also loads v3/staff-preview-guard.js.
+ * www.thestarters.com only when the page also loads v3/staff-preview-guard.js
+ * or carries <meta name="starters-calls-release" content="live">.
  * Load v3/onboarding-stripe-view.js before this file.
  */
 ;(function (global) {
@@ -56,9 +57,10 @@
   // Shared with v3/starter-dashboard-stripe-connect.js mountCallback.
   const ORIGIN_KEY = 'starters:stripe-connect-origin:v1'
   const ORIGIN_TTL_MS = 30 * 60 * 1000
-  const EDIT_ROUTE = '/starter-edit-profile-test'
+  // JP 2026-12-07: the staff draft and the live Edit Profile v2 address.
+  const EDIT_ROUTES = new Set(['/starter-edit-profile-test', '/starter-edit-profile'])
   const BUILD_ROUTES = new Set(['/build-profile/full-profile-test', '/build-profile/consult-test', '/build-profile/full-profile', '/build-profile/consult'])
-  const ROUTES = new Set(['/starter-onboarding-v2', EDIT_ROUTE, ...BUILD_ROUTES])
+  const ROUTES = new Set(['/starter-onboarding-v2', ...EDIT_ROUTES, ...BUILD_ROUTES])
   const CALLS_ROOT = '[data-calls-step="root"]'
   const BUILD_CARD = CALLS_ROOT + ' [data-stripe-connect-element="root"]'
   const BUILD_START = CALLS_ROOT + ' [data-stripe-connect-action="start"]'
@@ -73,7 +75,9 @@
     if (!ROUTES.has(location.pathname.replace(/\/$/, ''))) return false
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
-    return Boolean(win.document && win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): the release marker opens the page to every Starter.
+    return Boolean(win.document && (win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      win.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
   function viewState(status) {
@@ -99,7 +103,7 @@
     let lastState = null
     let stopWatch = null
     const path = String(win.location.pathname || '').replace(/\/$/, '')
-    const editRoute = path === EDIT_ROUTE
+    const editRoute = EDIT_ROUTES.has(path)
     const buildRoute = BUILD_ROUTES.has(path)
     const startSelector = buildRoute ? BUILD_START : START
 
