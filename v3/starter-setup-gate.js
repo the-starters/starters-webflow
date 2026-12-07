@@ -53,6 +53,10 @@
   const MODAL_ID = 'starter-setup-required'
   const DIALOG = 'dialog[data-setup-gate][data-modal-target="' + MODAL_ID + '"]'
   const EDIT_PROFILE_CALLS = '/starter-edit-profile-test#calls'
+  // Go-live (JP 2026-12-07): a dashboard with the release marker shows the gate
+  // to every Starter who is missing an item, and links to the live Edit Profile.
+  const RELEASE_MARKER = 'meta[name="starters-calls-release"][content="live"]'
+  const EDIT_PROFILE_CALLS_LIVE = '/starter-edit-profile#calls'
   const STRIPE_CARD = '[data-stripe-connect-element="root"]'
   const STRIPE_START = '[data-stripe-connect-action="start"]'
   const STRIPE_LOADING = '[data-stripe-connect-element="loading"]'
@@ -140,7 +144,7 @@
         item.hidden = !missing.includes(item.getAttribute('data-setup-missing'))
       }
       for (const go of dialog.querySelectorAll('[data-setup-action="go"], [data-setup-action="go-calendar"]')) {
-        if (go.tagName === 'A') go.setAttribute('href', EDIT_PROFILE_CALLS)
+        if (go.tagName === 'A') go.setAttribute('href', released() ? EDIT_PROFILE_CALLS_LIVE : EDIT_PROFILE_CALLS)
       }
       // Kaeser 2026-12-01: no "Skip for now" on the forced setup modal. The
       // authored Skip controls are hidden; the close control stays.
@@ -267,10 +271,16 @@
     }
 
     // Returns 'opened' | 'complete' | 'stripe-link' | 'skipped:<reason>'.
+    function released() {
+      return Boolean(win.document && win.document.querySelector(RELEASE_MARKER))
+    }
+
     async function run() {
-      const staff = win.StartersStaffPreview
-      if (!staff || typeof staff.then !== 'function') return 'skipped:no-staff-flag'
-      if ((await staff) !== true) return 'skipped:not-staff'
+      if (!released()) {
+        const staff = win.StartersStaffPreview
+        if (!staff || typeof staff.then !== 'function') return 'skipped:no-staff-flag'
+        if ((await staff) !== true) return 'skipped:not-staff'
+      }
       if (win.location.hash === STRIPE_HASH) {
         dropHash()
         await scrollToStripeWhenReady()
@@ -302,7 +312,7 @@
     return { run, missingFrom }
   }
 
-  const exported = { bootAllowed, missingFrom, createGate, EDIT_PROFILE_CALLS, MODAL_ID }
+  const exported = { bootAllowed, missingFrom, createGate, EDIT_PROFILE_CALLS, EDIT_PROFILE_CALLS_LIVE, MODAL_ID }
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exported
     return

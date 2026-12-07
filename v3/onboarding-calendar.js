@@ -93,7 +93,9 @@
     if (!ROUTES.has(location.pathname.replace(/\/$/, ''))) return false
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
-    return Boolean(win.document && win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): the release marker opens the page to every Starter.
+    return Boolean(win.document && (win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      win.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
   // A stored hours draft must have the editor's read() shape before it is loaded.

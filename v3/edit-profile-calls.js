@@ -68,7 +68,9 @@
 ;(function (global) {
   'use strict'
 
+  // JP 2026-12-07: the staff draft and, after go-live, the live address.
   const ROUTE = '/starter-edit-profile-test'
+  const ROUTES = new Set([ROUTE, '/starter-edit-profile'])
   const ROOT = '[data-calls-step="root"][data-calls-step-context="edit"]'
   const STARTER_PATH = '/starter/get_by_memberstack/v3'
   const FREE = '/starter/free-call-settings/'
@@ -117,10 +119,12 @@
 
   function bootAllowed(win) {
     const location = win.location
-    if (location.pathname.replace(/\/$/, '') !== ROUTE) return false
+    if (!ROUTES.has(location.pathname.replace(/\/$/, ''))) return false
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
-    return Boolean(win.document && win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): the release marker opens the page to every Starter.
+    return Boolean(win.document && (win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      win.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
   function activeService(value, label) {
@@ -766,7 +770,7 @@
     return { mount, load, saveHours, syncFree, syncPaid, saveAll }
   }
 
-  const exported = { bootAllowed, paidBlocker, paidIntent, createEditCalls, ROUTE }
+  const exported = { bootAllowed, paidBlocker, paidIntent, createEditCalls, ROUTE, ROUTES }
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exported
     return

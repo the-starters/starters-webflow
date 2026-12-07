@@ -112,6 +112,7 @@ function makePage(options = {}) {
     path = '/starter-edit-profile-test',
     origin = 'https://www.thestarters.com',
     guard = true,
+    marker = false,
     hash = '',
     tabs = false,
     webflow = null,
@@ -262,7 +263,11 @@ function makePage(options = {}) {
       try { return Promise.resolve(route(url, init.method, payload)) } catch (e) { return Promise.reject(e) }
     },
     document: {
-      querySelector: (sel) => (sel === 'script[src*="/v3/staff-preview-guard.js"]' ? (guard ? {} : null) : body.querySelector(sel)),
+      querySelector: (sel) => {
+        if (sel === 'script[src*="/v3/staff-preview-guard.js"]') return guard ? {} : null
+        if (sel === 'meta[name="starters-calls-release"][content="live"]') return marker ? {} : null
+        return body.querySelector(sel)
+      },
       querySelectorAll: (sel) => body.querySelectorAll(sel),
       addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn) },
       readyState,
@@ -310,7 +315,7 @@ const pressed = (page) => page.days.querySelectorAll('[data-day][aria-pressed="t
 
 // ---- boot gating ----
 
-test('boot: only /starter-edit-profile-test, on staging or on production with the staff guard', () => {
+test('boot: the Edit Profile draft and live page, on staging, or on production with the staff guard or the release marker', () => {
   const win = (o) => makePage(o).win
   assert.equal(bootAllowed(win({})), true)
   assert.equal(bootAllowed(win({ path: '/starter-edit-profile-test/' })), true)
@@ -319,14 +324,19 @@ test('boot: only /starter-edit-profile-test, on staging or on production with th
   assert.equal(bootAllowed(win({ guard: false })), false)
   assert.equal(bootAllowed(win({ origin: 'https://www.thestarters.com.evil.example' })), false)
   assert.equal(bootAllowed(win({ origin: 'http://www.thestarters.com' })), false)
-  for (const path of ['/starter-edit-profile', '/starter-dashboard', '/starter-onboarding-v2', '/build-profile/consult-test', '/']) {
+  // Go-live (JP 2026-12-07): the live page boots only with the guard or the release marker.
+  assert.equal(bootAllowed(win({ path: '/starter-edit-profile', guard: false })), false)
+  assert.equal(bootAllowed(win({ path: '/starter-edit-profile', guard: false, marker: true })), true)
+  assert.equal(bootAllowed(win({ path: '/starter-edit-profile-test', guard: false, marker: true })), true)
+  assert.equal(bootAllowed(win({ origin: 'https://www.thestarters.com.evil.example', guard: false, marker: true })), false)
+  for (const path of ['/starter-edit-profile-x', '/starter-dashboard', '/starter-onboarding-v2', '/build-profile/consult-test', '/']) {
     assert.equal(bootAllowed(win({ path })), false, path)
   }
 })
 
 test('browser boot: nothing starts and no request is made on another path', () => {
   const source = fs.readFileSync(require.resolve('./edit-profile-calls.js'), 'utf8')
-  for (const pathname of ['/starter-edit-profile', '/starter-dashboard']) {
+  for (const pathname of ['/starter-edit-profile-old', '/starter-dashboard']) {
     let fetched = 0
     const window = {
       location: { origin: 'https://the-starters-3-0.webflow.io', pathname },

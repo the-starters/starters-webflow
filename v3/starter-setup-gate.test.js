@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { bootAllowed, missingFrom, createGate, EDIT_PROFILE_CALLS, MODAL_ID } = require('./starter-setup-gate.js')
+const { bootAllowed, missingFrom, createGate, EDIT_PROFILE_CALLS, EDIT_PROFILE_CALLS_LIVE, MODAL_ID } = require('./starter-setup-gate.js')
 
 const XANO = 'https://x08a-5ko8-jj1r.n7c.xano.io'
 const READINESS = XANO + '/api:tCpV3oqd/starter/paid-call-settings/get/v3'
@@ -45,7 +45,7 @@ class El {
   getClientRects() { return this.hidden ? [] : [{}] }
 }
 
-function makePage({ staff = true, flag = true, dialog = true, ready = readiness(), readyStatus = 200, modal = true, path = '/starter-dashboard', hash = '' } = {}) {
+function makePage({ staff = true, flag = true, dialog = true, ready = readiness(), readyStatus = 200, modal = true, path = '/starter-dashboard', hash = '', released = false } = {}) {
   const opened = []
   const closed = []
   const calls = []
@@ -84,7 +84,10 @@ function makePage({ staff = true, flag = true, dialog = true, ready = readiness(
       return Promise.reject(new Error('unexpected ' + url))
     },
     document: {
-      querySelector: (sel) => (sel.startsWith('dialog') ? (dialog ? dlg : null) : body.querySelector(sel)),
+      querySelector: (sel) => {
+        if (sel === 'meta[name="starters-calls-release"][content="live"]') return released ? { content: 'live' } : null
+        return sel.startsWith('dialog') ? (dialog ? dlg : null) : body.querySelector(sel)
+      },
       querySelectorAll: (sel) => body.querySelectorAll(sel),
     },
     lumos: modal ? { modal: { list: { [MODAL_ID]: { close: () => closed.push(MODAL_ID) } }, open: (id) => opened.push(id) } } : undefined,
@@ -373,4 +376,38 @@ test('another hash still opens the setup dialog as usual', async () => {
   assert.equal(await createGate(page.win).run(), 'opened')
   assert.deepEqual(page.opened, [MODAL_ID])
   assert.equal(page.stripeCard.scrolls, 0)
+})
+
+// Go-live (JP 2026-12-07): the release marker on the dashboard opens the gate to
+// every Starter who is missing an item, and the CTA goes to the live Edit Profile.
+test('release marker: a non-staff Starter missing an item sees the modal, and the CTA goes to the live Edit Profile Calls', async () => {
+  const page = withScreens(makePage({ released: true, staff: false, ready: readiness({ availability_configured: false }) }))
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.deepEqual(page.opened, [MODAL_ID])
+  assert.equal(page.goCalendar.attrs.href, EDIT_PROFILE_CALLS_LIVE)
+  assert.equal(EDIT_PROFILE_CALLS_LIVE, '/starter-edit-profile#calls')
+})
+
+test('release marker: works with no staff flag on the page at all', async () => {
+  const page = makePage({ released: true, flag: false, ready: readiness({ stripe_connect_linked: false }) })
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(page.go.attrs.href, EDIT_PROFILE_CALLS_LIVE)
+})
+
+test('release marker: a Starter with everything set up sees no modal', async () => {
+  const page = makePage({ released: true, flag: false })
+  assert.equal(await createGate(page.win).run(), 'complete')
+  assert.deepEqual(page.opened, [])
+})
+
+test('release marker: #stripe lands a non-staff Starter on the Stripe card', async () => {
+  const page = makePage({ released: true, flag: false, hash: '#stripe' })
+  assert.equal(await createGate(page.win).run(), 'stripe-link')
+  assert.equal(page.stripeCard.scrolls, 1)
+})
+
+test('no release marker: staff still get the -test Edit Profile link (staff preview unchanged)', async () => {
+  const page = makePage({ ready: readiness({ availability_configured: false }) })
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(page.go.attrs.href, EDIT_PROFILE_CALLS)
 })

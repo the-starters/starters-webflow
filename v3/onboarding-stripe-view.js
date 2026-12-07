@@ -27,7 +27,8 @@
   // /starter-onboarding-test was renamed /starter-onboarding-v2 on 2026-11-09.
   // /starter-edit-profile-test: the Calls tab Stripe card (Edit Profile v2,
   // JP 2026-11-12); its card has no confirm checkbox and nothing gates on it.
-  const routes = new Set(['/starter-onboarding-test', '/starter-onboarding-v2', '/starter-edit-profile-test'])
+  // JP 2026-12-07: /starter-edit-profile is the live address of Edit Profile v2 after go-live.
+  const routes = new Set(['/starter-onboarding-test', '/starter-onboarding-v2', '/starter-edit-profile-test', '/starter-edit-profile'])
 
   // Staff-only on production until launch (JP 2026-11-09): a production host
   // boots only when the page also loads the fail-closed staff preview guard
@@ -38,7 +39,9 @@
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
     const query = global.document && global.document.querySelector
-    return Boolean(query && global.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): the release marker opens the page to every Starter.
+    return Boolean(query && (global.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      global.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
   function render(root, state) {
