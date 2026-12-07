@@ -19,12 +19,33 @@ screen per missing item, availability first, then Stripe:
 - Legacy list markup still works: `[data-setup-missing="availability|stripe"]` items and `a[data-setup-action="go"]`.
 - **Staff-only until launch:** load `v3/staff-preview-guard.js` with `data-mode="flag"` in the dashboard head
   (normal script tag, before this module). Flag mode never hides or redirects; this module runs only when
-  `window.StartersStaffPreview` resolves `true`. Without the flag guard it does nothing.
+  `window.StartersStaffPreview` resolves `true`. Without the flag guard it does nothing. The release marker
+  below lifts this.
 - **Status:** `GET api:tCpV3oqd/starter/paid-call-settings/get/v3` → `readiness`. `availability` is missing when
   `availability_configured` or `calendar_connected` is not true; `stripe` when `stripe_connect_linked` is not true.
   Google Calendar is optional and never opens the gate. A failed read opens nothing.
 - **Dialog:** `dialog.modal_dialog[data-modal-target="starter-setup-required"][data-setup-gate]` on the dashboard,
   opened with `lumos.modal.open('starter-setup-required')` (`global-embeds/modal/modal.js`, live on all pages).
+
+### Release marker (go-live)
+
+`<meta name="starters-calls-release" content="live">` in the page head is the go-live switch (JP 2026-12-07).
+On the dashboard, `run()` skips the staff check, so every Starter missing an item sees the dialog, and the
+availability CTA links to `/starter-edit-profile#calls`. The Calls modules on the Edit Profile and Build Profile
+pages boot for every Starter on the same marker (`docs/wiring/EDIT-PROFILE-CALLS-WIRING.md`). No marker means no change: the staff
+guard rule and the `-test` link stay as they are.
+
+The marker is added to `/starter-edit-profile`, `/build-profile/consult`, `/build-profile/full-profile` and
+`/starter-dashboard` only on go-live day.
+
+Go-live prerequisites outside this repo:
+
+- Xano #12047 (`onboarding/calendar/ensure-default/v3`): its staff gate (`adminops/staff/require_staff_v1`) is
+  removed on go-live day BEFORE the marker is published (draft, readback, Publish Now).
+- Xano #1456/#1457 return allowlists already include `/starter-edit-profile`, `/build-profile/consult` and
+  `/build-profile/full-profile` on staging, apex and www (checked 2026-12-07).
+- Nylas application callback URIs for the live paths are proven by one staff Google connect on each moved page
+  at the go-live staff check.
 
 ## Step view (`v3/starter-setup-gate-view.js`, staging `/all-modals`)
 

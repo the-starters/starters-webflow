@@ -19,10 +19,14 @@
  * 2026-11-17): the dialog stays closed; the page scrolls to the Stripe card
  * once it has loaded, and the hash is removed so a reload works as usual.
  *
- * Staff-only until launch: it runs only after the staff preview guard in FLAG
- * mode says "allowed" (window.StartersStaffPreview resolves true). The flag
- * guard never hides or redirects, so real Starters see nothing. Without the
- * flag guard on the page this module does nothing.
+ * Staff-only unless released: without the release marker it runs only after
+ * the staff preview guard in FLAG mode says "allowed"
+ * (window.StartersStaffPreview resolves true), and the CTA links to
+ * /starter-edit-profile-test#calls. The flag guard never hides or redirects,
+ * so real Starters see nothing; without the flag guard this module does
+ * nothing. A page carrying
+ * <meta name="starters-calls-release" content="live"> opens it to every
+ * Starter (no staff check) and points the CTA to /starter-edit-profile#calls.
  *
  * Status: GET api:tCpV3oqd/starter/paid-call-settings/get/v3 -> readiness
  *   availability_configured + calendar_connected (any calendar) -> "availability"
@@ -270,11 +274,11 @@
       })
     }
 
-    // Returns 'opened' | 'complete' | 'stripe-link' | 'skipped:<reason>'.
     function released() {
       return Boolean(win.document && win.document.querySelector(RELEASE_MARKER))
     }
 
+    // Returns 'opened' | 'complete' | 'stripe-link' | 'skipped:<reason>'.
     async function run() {
       if (!released()) {
         const staff = win.StartersStaffPreview
