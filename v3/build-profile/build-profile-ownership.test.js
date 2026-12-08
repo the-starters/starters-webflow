@@ -47,7 +47,7 @@ const EXPECTED_CAPTURE = {
 const EXPECTED_CANDIDATES = {
   sourceCommit: 'working-tree@ce40d0270e6e19348b4a85735f7a24cd9936bd19',
   files: {
-    'profile-photo.js': { path: 'v3/build-profile/profile-photo.js', bytes: 16788, sha256: '2374734f99f85f8d9702b410e68ef4a3af480084867cc10d0b70dfc641ad71e7' },
+    'profile-photo.js': { path: 'v3/build-profile/profile-photo.js', bytes: 17068, sha256: '80ea650a42f51597d0df5d7b49d3195b9ae5634203de9bcf0c66bde9e2d147ab' },
     'portfolio-crud.js': { path: 'v3/build-profile/portfolio-crud.js', bytes: 39393, sha256: '0521b262be9da89fc5e5fe0e80d9195a51aac4d85b339aaf002e19544f6aa94d' },
     'portfolio-list.js': { path: 'v3/build-profile/portfolio-list.js', bytes: 4103, sha256: 'fbe44b85ee70713085a38bc79f94c0d71c5edd6a239ceee3c2bb7608273e994c' },
     'company-autocomplete.js': { path: 'v3/build-profile/company-autocomplete.js', bytes: 14773, sha256: '92e8029557b57fa4f29fa218586988d1363f07eab008971327386bdb2427d1b3' },
@@ -293,4 +293,38 @@ test('profile consumers wait for canonical fallback before their first read', ()
   assert.equal(profileReads, 1)
   assert.equal(window.waitProfileData.name, 'waitProfileData')
   assert.ok(insertedScript)
+})
+
+test('profile-photo.js loads the canonical hydrator only on Build Profile routes', () => {
+  function boot(pathname) {
+    const inserted = []
+    const domReady = []
+    function waitProfileData(callback) { callback() }
+    const document = {
+      currentScript: { src: 'https://cdn.example.test/v3/build-profile/profile-photo.js' },
+      addEventListener(type, listener) { if (type === 'DOMContentLoaded') domReady.push(listener) },
+      createElement() { return { addEventListener() {} } },
+      head: { appendChild(node) { inserted.push(node) } },
+    }
+    const window = { location: { pathname }, document, waitProfileData }
+    vm.runInContext(source('profile-photo.js'), vm.createContext({
+      console, document, URL, waitForMember() {}, window,
+    }), { filename: 'profile-photo.js' })
+    return { inserted, domReady, window, waitProfileData }
+  }
+
+  for (const pathname of ['/starter-edit-profile', '/starter-edit-profile-test', '/build-profile', '']) {
+    const result = boot(pathname)
+    assert.equal(result.inserted.length, 0, pathname)
+    assert.equal(result.window.waitProfileData, result.waitProfileData, pathname)
+    assert.equal(result.window.__tsCanonicalProfileHydratorLoading, undefined, pathname)
+    assert.equal(result.domReady.length, 1, `${pathname}: the photo upload still boots`)
+  }
+
+  for (const pathname of ['/build-profile/full-profile', '/build-profile/consult', '/build-profile/full-profile-test', '/build-profile/consult-test']) {
+    const result = boot(pathname)
+    assert.equal(result.inserted.length, 1, pathname)
+    assert.equal(result.inserted[0].src, 'https://cdn.example.test/v3/build-profile/canonical-profile-hydrator.js', pathname)
+    assert.equal(result.domReady.length, 1, pathname)
+  }
 })

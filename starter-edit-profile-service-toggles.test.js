@@ -89,6 +89,7 @@ function boot({
   legacyCallControls = true,
   shareRetainerRateWrapper = false,
   callControlsRequired = false,
+  callsStepRoot = false,
 } = {}) {
   const retainerDescriptionField = control(retainerDescription)
   const retainerRateField = control('2500')
@@ -121,6 +122,15 @@ function boot({
   const retainerRadios = [radio('offer-monthly-retainers', 'yes'), radio('offer-monthly-retainers', 'no')]
   const paidCallRadios = [radio('paid-consulting-calls', 'yes'), radio('paid-consulting-calls', 'no')]
   const freeCallRadios = [radio('free-consulting-calls', 'yes'), radio('free-consulting-calls', 'no')]
+
+  // The Calls section (v3/edit-profile-calls.js) reuses these names for its switches and
+  // wraps its own fields in [paid-call-group]/[free-call-group] under [data-calls-step="root"].
+  if (callsStepRoot) {
+    const insideCallsRoot = (selector) => (selector === '[data-calls-step="root"]' ? {} : null)
+    for (const node of [...paidCallRadios, ...freeCallRadios, paidCallGroup, freeCallGroup]) {
+      node.closest = insideCallsRoot
+    }
+  }
 
   const checkedByGroup = { retainers, paidCalls, freeCalls }
   for (const [radios, checkedValue] of [
@@ -405,6 +415,24 @@ test('re-applying canonical call ownership never installs a hiding rule', () => 
   harness.chooseRetainers('no')
 
   assert.deepEqual(harness.ownershipStyles(), [])
+})
+
+test('Calls section switches are left to their own controller', () => {
+  const harness = boot({ callsStepRoot: true })
+  harness.hydrate()
+
+  harness.choosePaidCalls('no')
+  harness.chooseFreeCalls('no')
+
+  assert.equal(harness.fields.paidCallDescription.value, 'A paid deep dive')
+  assert.equal(harness.fields.freeCallDescription.value, 'A free intro call')
+  assert.equal(harness.groups.paidCallGroup.style.display, undefined)
+  assert.equal(harness.groups.freeCallGroup.style.display, undefined)
+
+  // The retainer toggle in the same block keeps working.
+  harness.chooseRetainers('no')
+  assert.equal(harness.groups.retainerDesc.style.display, 'none')
+  assert.equal(harness.fields.retainerDescription.value, '')
 })
 
 test('a step that no longer carries the legacy call controls installs no hiding rule', () => {
