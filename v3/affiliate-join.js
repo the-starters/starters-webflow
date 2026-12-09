@@ -482,8 +482,9 @@
         'dialog[data-aff-join-popup] .modal-template_content-wrapper>.label_component,',
         'dialog[data-aff-join-popup] .modal-template_headline-wrapper>.heading-style-h1{display:none}',
         'dialog[data-aff-join-popup] .modal-template_content-wrapper{flex:1 1 auto;width:100%;padding:0;gap:0}',
-        'dialog[data-aff-join-popup] .modal-template_headline-wrapper,dialog[data-aff-join-popup] .modal-template_headline-wrapper>.w-richtext{',
-        'display:block;width:100%;margin:0}',
+        // the CMS heading is a .w-richtext too: leave it hidden, show only the text block holding the pop-up
+        'dialog[data-aff-join-popup] .modal-template_headline-wrapper,',
+        'dialog[data-aff-join-popup] .modal-template_headline-wrapper>.w-richtext:not(.heading-style-h1){display:block;width:100%;margin:0}',
     ].join('')
 
     var addStyle = function () {
