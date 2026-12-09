@@ -2744,9 +2744,10 @@ still reads the Starter's posted availability.
 A confirmed-call proposal posts `booking/reschedule/propose/v3` with a required
 reason, the selected slot's unchanged timestamps, the selected IANA timezone,
 and a durable `dashboard-reschedule-propose:` key. A Starter's confirmed-call picker
-offers the same step-aligned starts as a pending offer (below), from more than
-8 hours out for a Free call or more than 48 hours 15 minutes out for a Paid
-call, excluding the current booking time. Counterpart response controls,
+offers the same step-aligned starts as a pending offer (below), from the next
+30-minute step after now for a Free call (same-day moves allowed; a start that
+has passed by confirm is refused) or more than 48 hours 15 minutes out for a
+Paid call, excluding the current booking time. Counterpart response controls,
 endpoints, and receipt behavior are owned by the
 [dashboard booking action contract](#dashboard-booking-action-contract).
 A pending-offer proposal or counter posts the same endpoint and fields with a
