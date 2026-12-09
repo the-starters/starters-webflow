@@ -3469,8 +3469,9 @@ test('a Starter rescheduling a confirmed Free call can pick any time, not only p
   const slots = await mountedRescheduleSlots('starter', booking)
   assert.ok(Array.isArray(slots) && slots.length > 600, 'every 30-minute start for about 13 days')
   const now = Date.now()
-  assert.ok(slots.every((slot) => slot.start - 8 * 3600000 > now - 60000), 'the 8 h cutoff stays')
-  assert.ok(slots.some((slot) => slot.start - 9 * 3600000 <= now), 'times soon after the cutoff are offered')
+  assert.ok(slots.every((slot) => slot.start > now - 60000), 'only future times are offered')
+  assert.ok(slots[0].start - now <= 30 * 60000 + 60000, 'the list starts at the next 30-minute step')
+  assert.ok(slots.some((slot) => slot.start - 8 * 3600000 <= now), 'same-day times within 8 h are offered')
   assert.ok(slots.every((slot) => slot.end - slot.start === 30 * 60000))
   assert.ok(slots.every((slot) => slot.start !== booking.start), 'the current time is left out')
   const hours = new Set(slots.map((slot) => new Date(slot.start).getUTCHours()))
@@ -3491,6 +3492,26 @@ test('a confirmed Paid proposal keeps the 48 h 15 min saved-card lead', () => {
   assert.ok(slots.every((slot) => slot.start > now + 173700000))
   assert.ok(slots.every((slot) => slot.end - slot.start === 60 * 60000))
   const free = api.confirmedProposeSlots({ ...paid, is_paid: false }, now)
-  assert.ok(free.some((slot) => slot.start < now + 173700000), 'Free keeps the shorter 8 h lead')
-  assert.ok(free.every((slot) => slot.start - 8 * 3600000 > now))
+  assert.ok(free.some((slot) => slot.start < now + 173700000), 'Free does not use the Paid lead')
+  assert.ok(free.every((slot) => slot.start > now))
+})
+
+test('a confirmed Free proposal offers same-day times from the next 30-minute step', () => {
+  const now = 1_800_000_000_000 + 10 * 60000
+  const free = rescheduleBooking({ is_paid: false, start: now + 3 * 24 * 3600000, duration: 30 })
+  const slots = api.confirmedProposeSlots(free, now)
+  const step = 30 * 60000
+  const firstStep = Math.floor(now / step) * step + step
+  assert.equal(slots[0].start, firstStep)
+  assert.ok(slots[0].start - now < 8 * 3600000, 'a time within 8 h is offered')
+  assert.ok(slots.every((slot) => slot.start > now))
+  assert.ok(slots.every((slot) => slot.start !== free.start), 'the current time is not offered')
+})
+
+test('a pending offer still keeps the 8 h lead', () => {
+  const now = 1_800_000_000_000
+  const pending = rescheduleBooking({ status: 'pending', is_paid: false, start: now + 3 * 24 * 3600000 })
+  const slots = api.pendingProposeSlots(pending, now)
+  assert.ok(slots.length > 0)
+  assert.ok(slots.every((slot) => slot.start - 8 * 3600000 > now))
 })
