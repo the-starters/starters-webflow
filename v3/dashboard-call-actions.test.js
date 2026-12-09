@@ -3508,6 +3508,41 @@ test('a confirmed Free proposal offers same-day times from the next 30-minute st
   assert.ok(slots.every((slot) => slot.start !== free.start), 'the current time is not offered')
 })
 
+test('a confirmed Free proposal for a time that has passed is refused before any request', async () => {
+  const originalCalendar = global.StartersPaidCallBrandPayment
+  const originalFetch = global.xanoAuthFetch
+  const booking = rescheduleBooking({ booking_id: 'confirmed-passed', is_paid: false, start: Date.now() + 72 * 3600000 })
+  const container = { textContent: '' }
+  const modal = {
+    getAttribute(name) { return name === 'data-booking-id' ? booking.booking_id : null },
+    setAttribute() {},
+    querySelector(selector) {
+      return selector === '[booking-reschedule-calendar]' ? container : null
+    },
+    querySelectorAll() { return [] },
+  }
+  const mounts = []
+  const requests = []
+  try {
+    global.StartersPaidCallBrandPayment = {
+      async mountPaidCalendar(options) { mounts.push(options) },
+    }
+    global.xanoAuthFetch = async (url) => {
+      requests.push(url)
+      return { ok: false, json: async () => ({}) }
+    }
+    await api.mountRescheduleCalendar({ querySelectorAll() { return [] } }, modal, booking, 'starter', 'Agreed in messages')
+    assert.equal(mounts.length, 1)
+    const passed = Date.now() - 60000
+    await assert.rejects(mounts[0].onConfirm({ start: passed, end: passed + 30 * 60000 }),
+      { message: api.FREE_CONFIRMED_PROPOSED_START_MESSAGE })
+    assert.equal(requests.length, 0)
+  } finally {
+    global.StartersPaidCallBrandPayment = originalCalendar
+    global.xanoAuthFetch = originalFetch
+  }
+})
+
 test('a pending offer still keeps the 8 h lead', () => {
   const now = 1_800_000_000_000
   const pending = rescheduleBooking({ status: 'pending', is_paid: false, start: now + 3 * 24 * 3600000 })

@@ -326,6 +326,8 @@
   // time, the same day included. #5756 (confirmed branch) needs only a future,
   // free slot, so the picker starts at the next step after now.
   const FREE_CONFIRMED_PROPOSE_LEAD_MS = 0
+  const FREE_CONFIRMED_PROPOSED_START_MESSAGE =
+    'This time has passed. Choose a later time.'
 
   // F15 (Kaeser + Jai, 2026-10-06): a Brand cancel at or within 8 h of start is
   // charged the full session fee; every other Paid cancel is released.
@@ -2152,6 +2154,11 @@
             !paidProposedStartAllowed(slot && slot.start, referenceTime(booking))
           ) throw new Error(PAID_PROPOSED_START_MESSAGE)
           if (
+            kind === 'reschedule-propose' &&
+            !paidFlag(booking) &&
+            !(Number(slot && slot.start) > referenceTime(booking))
+          ) throw new Error(FREE_CONFIRMED_PROPOSED_START_MESSAGE)
+          if (
             kind === 'pending-propose' &&
             !pendingProposedStartAllowed(booking, slot && slot.start, referenceTime(booking))
           ) throw new Error(PENDING_PROPOSE_START_MESSAGE)
@@ -2791,6 +2798,7 @@
     PAID_LATE_CANCEL_FEE_WINDOW_MS,
     CANCEL_FEE_TEXT,
     PAID_PROPOSED_START_MESSAGE,
+    FREE_CONFIRMED_PROPOSED_START_MESSAGE,
     paidHoldCancelAdmitted,
     paidSavedCardState,
     paidPendingEditAdmitted,
