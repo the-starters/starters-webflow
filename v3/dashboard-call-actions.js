@@ -322,6 +322,12 @@
   const PENDING_PROPOSE_STEP_MINUTES = 30
   const PENDING_PROPOSE_START_MESSAGE =
     'Choose a new time more than 8 hours from now.'
+  // Kaeser (2026-12-08, Brian M): a confirmed Free call can move to any later
+  // time, the same day included. #5756 (confirmed branch) needs only a future,
+  // free slot, so the picker starts at the next step after now.
+  const FREE_CONFIRMED_PROPOSE_LEAD_MS = 0
+  const FREE_CONFIRMED_PROPOSED_START_MESSAGE =
+    'This time has passed. Choose a later time.'
 
   // F15 (Kaeser + Jai, 2026-10-06): a Brand cancel at or within 8 h of start is
   // charged the full session fee; every other Paid cancel is released.
@@ -597,7 +603,9 @@
       timestampMs(booking && booking.start),
       timestampMs(booking && booking.start_old),
     ]
-    const lead = Number(settings.leadMs) > 0 ? Number(settings.leadMs) : PENDING_PROPOSE_LEAD_MS
+    const lead = settings.leadMs != null && Number(settings.leadMs) >= 0
+      ? Number(settings.leadMs)
+      : PENDING_PROPOSE_LEAD_MS
     const last = reference + days * 86400000
     const slots = []
     let start = Math.floor((reference + lead) / step) * step + step
@@ -612,8 +620,9 @@
    * Jai (2026-11-18): a Starter who reschedules a CONFIRMED call may pick any
    * time, not only posted hours, because Brand and Starter can agree a time in
    * messages first. #5756 (confirmed branch) checks only Starter free/busy, so
-   * the picker gets the same step-aligned list as a pending offer. Lead: 8 h
-   * for a Free call; a Paid call keeps the 48 h 15 min saved-card window that
+   * the picker gets the same step-aligned list as a pending offer. Lead: none
+   * for a Free call (Kaeser 2026-12-08: same-day moves are allowed; the list
+   * starts at the next 30-minute step); a Paid call keeps the 48 h 15 min saved-card window that
    * #5756 enforces. The server stays the authority for busy times.
    * @param {object} booking Canonical booking row.
    * @param {number} [now] Reference time in ms.
@@ -621,7 +630,7 @@
    * @returns {{start:number,end:number}[]}
    */
   function confirmedProposeSlots(booking, now, options) {
-    const lead = freeBooking(booking) ? PENDING_PROPOSE_LEAD_MS : PAID_CONFIRMED_CANCEL_LEAD_MS
+    const lead = freeBooking(booking) ? FREE_CONFIRMED_PROPOSE_LEAD_MS : PAID_CONFIRMED_CANCEL_LEAD_MS
     return pendingProposeSlots(booking, now, Object.assign({}, options || {}, { leadMs: lead }))
   }
 
@@ -2145,6 +2154,11 @@
             !paidProposedStartAllowed(slot && slot.start, referenceTime(booking))
           ) throw new Error(PAID_PROPOSED_START_MESSAGE)
           if (
+            kind === 'reschedule-propose' &&
+            !paidFlag(booking) &&
+            !(Number(slot && slot.start) > referenceTime(booking))
+          ) throw new Error(FREE_CONFIRMED_PROPOSED_START_MESSAGE)
+          if (
             kind === 'pending-propose' &&
             !pendingProposedStartAllowed(booking, slot && slot.start, referenceTime(booking))
           ) throw new Error(PENDING_PROPOSE_START_MESSAGE)
@@ -2784,6 +2798,7 @@
     PAID_LATE_CANCEL_FEE_WINDOW_MS,
     CANCEL_FEE_TEXT,
     PAID_PROPOSED_START_MESSAGE,
+    FREE_CONFIRMED_PROPOSED_START_MESSAGE,
     paidHoldCancelAdmitted,
     paidSavedCardState,
     paidPendingEditAdmitted,
