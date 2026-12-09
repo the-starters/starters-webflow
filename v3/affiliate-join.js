@@ -34,8 +34,9 @@
  *   data-aff-api        aff-api base URL (https only, or http://localhost for a
  *                       local preview). Default: window.STARTERS_AFF_API_BASE
  *                       when set (https), else the production function.
- *   data-aff-terms-url  where the terms link goes; without it the terms line
- *                       has no link.
+ *   data-aff-terms-url  where the terms link goes in the page's terms box;
+ *                       without it the terms line has no link. The pop-up
+ *                       shows no terms line.
  *   data-aff-kit-url    the share kit page for the pop-up's "Open your share
  *                       kit" button; without it the button is left out.
  *
@@ -457,8 +458,6 @@
         '.aff-join .aj-tier-amount{font-size:20px;font-weight:500;line-height:1.3}',
         '.aff-join .aj-tier-prize{font-size:13px;line-height:1.4;color:var(--aj-muted)}',
         '.aff-join .aj-tier-what .aj-tier-prize:first-child{font-size:14px;font-weight:500;color:var(--aj-ink)}',
-        '.aff-join.aff-join--popup .aj-fine{margin-top:auto;font-size:12px;color:var(--aj-ink)}',
-        '.aff-join .aj-fine a{color:inherit;text-decoration:underline}',
         '.aff-join .aj-fields{display:flex;flex-direction:column;gap:12px}',
         '.aff-join .aj-field{display:flex;flex-direction:column;gap:6px}',
         '.aff-join .aj-field .aj-label{font-size:12px;font-weight:500;color:var(--aj-ink)}',
@@ -679,12 +678,11 @@
         ])
     }
 
-    /** The left panel: the reward per Brand and each bonus tier, all from the rules. */
-    var offerPanel = function (rules, ctx) {
+    /** The left panel: the reward per Brand and each bonus tier, all from the rules. It has no terms line (dropped 9 Dec 2026). */
+    var offerPanel = function (rules) {
         var copy = offerCopy(rules)
         if (!copy) return null
         var rows = tierRows(rules)
-        var terms = ctx.termsUrl ? el('a', { href: ctx.termsUrl, target: '_blank', rel: 'noopener' }, ['program terms']) : 'program terms'
         return el('div', { className: 'aj-offer' }, [
             el('h3', { className: 'aj-offer-title' }, [copy.headline]),
             el('p', { className: 'aj-intro' }, [copy.intro]),
@@ -699,7 +697,6 @@
                       ])
                   }))
                 : null,
-            el('p', { className: 'aj-fine' }, ['By sharing your code you agree to the ', terms, '.']),
         ])
     }
 
@@ -724,7 +721,7 @@
 
     /** Puts a view's content in the pop-up's two columns: the content, and the offer when the rules came back. */
     var popupLayout = function (view, ctx, nodes) {
-        var offer = view.rules ? offerPanel(view.rules, ctx) : null
+        var offer = view.rules ? offerPanel(view.rules) : null
         var body = el('div', { className: 'aj-body' }, [el('span', { className: 'aj-tag' }, ['Refer & Earn'])].concat(nodes))
         return el('div', { className: 'aj-v2' + (offer ? '' : ' aj-v2--single') }, [body, offer])
     }

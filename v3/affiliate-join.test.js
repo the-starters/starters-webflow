@@ -317,8 +317,8 @@ test('the pop-up draws the V2 design: code and link with Copy, the offer beside 
         'Refer 20 Brands, and get$2,000plus a MacBook Pro',
         'Refer 50 Brands, and get$10,000plus an all-inclusive trip',
     ])
-    assert.equal(texts(offer, 'aj-fine')[0], 'By sharing your code you agree to the program terms.')
-    assert.equal(byTag(offer, 'a')[0].getAttribute('href'), '/friends-terms')
+    assert.equal(byTag(offer, 'a').length, 0, 'no terms line or link in the pop-up')
+    assert.equal(byTag(offer, 'p').map((p) => p.textContent).join(' ').includes('terms'), false)
 })
 
 test('the pop-up links the share kit when set, and drops the offer when the rules are missing', () => {
