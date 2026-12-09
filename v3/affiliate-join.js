@@ -22,12 +22,22 @@
  * enrolled when the program rules have "Enroll new Starters automatically" on.
  * With that switch off, the pop-up shows the terms box and Get my code instead.
  *
+ * The pop-up is drawn as the V2 design (Figma 11142:10461): the code and link
+ * with Copy buttons on the right, and on the left the offer from the program
+ * rules (reward per Brand, each bonus tier with its prize). No amount is
+ * written here: everything comes from the rules staff edit in Marketplace Ops.
+ * The script marks the dialog with data-aff-join-popup and hides the CMS
+ * template's own label, heading, image and button, so the CMS item needs only
+ * the element in its Description.
+ *
  * Optional attributes on the element:
  *   data-aff-api        aff-api base URL (https only, or http://localhost for a
  *                       local preview). Default: window.STARTERS_AFF_API_BASE
  *                       when set (https), else the production function.
  *   data-aff-terms-url  where the terms link goes; without it the terms line
  *                       has no link.
+ *   data-aff-kit-url    the share kit page for the pop-up's "Open your share
+ *                       kit" button; without it the button is left out.
  *
  * The backend is the aff-api Supabase edge function in
  * the-starters/marketplace-ops (POST /me and /join). The page sends only the
@@ -114,12 +124,22 @@
         return DEFAULT_API_BASE
     }
 
-    /** A same-site path for the terms link, or null. */
-    var termsUrl = function (mount) {
-        var value = mount && mount.getAttribute ? mount.getAttribute('data-aff-terms-url') : null
+    /** The element's attribute when it is a same-site path or an https URL, else null. */
+    var safeUrl = function (mount, name) {
+        var value = mount && mount.getAttribute ? mount.getAttribute(name) : null
         if (typeof value !== 'string') return null
         value = value.trim()
         return /^\/[A-Za-z0-9/_-]*$/.test(value) || /^https:\/\/[^\s]+$/.test(value) ? value : null
+    }
+
+    /** Where the terms link goes, or null. */
+    var termsUrl = function (mount) {
+        return safeUrl(mount, 'data-aff-terms-url')
+    }
+
+    /** The share kit page for the pop-up's main button, or null. */
+    var kitUrl = function (mount) {
+        return safeUrl(mount, 'data-aff-kit-url')
     }
 
     /** "popup" for an element inside the site pop-up (data-aff-join="popup"), else "page". */
@@ -174,17 +194,65 @@
         return rules ? dollars(rules.rewardCents) : null
     }
 
-    /** "$250 extra at 3 Brands, $500 extra at 5 Brands", or null without tiers. */
-    var bonusText = function (rules) {
+    /**
+     * The bonus tiers from the rules, in order: { brands: "3 Brands", amount: "$250" or null,
+     * prize: "a MacBook Pro" or null }. A tier with neither a bonus nor a prize is left out.
+     */
+    var tierRows = function (rules) {
         var tiers = rules && Array.isArray(rules.bonusTiers) ? rules.bonusTiers : []
-        var parts = tiers
+        return tiers
             .filter(function (t) {
-                return t && typeof t.referrals === 'number' && typeof t.bonus_cents === 'number' && t.bonus_cents > 0
+                return t && typeof t.referrals === 'number' && t.referrals >= 1 && typeof t.bonus_cents === 'number' && t.bonus_cents >= 0
             })
             .map(function (t) {
-                return dollars(t.bonus_cents) + ' extra at ' + t.referrals + (t.referrals === 1 ? ' Brand' : ' Brands')
+                return {
+                    brands: t.referrals + (t.referrals === 1 ? ' Brand' : ' Brands'),
+                    amount: t.bonus_cents > 0 ? dollars(t.bonus_cents) : null,
+                    prize: typeof t.prize === 'string' && t.prize.trim() ? t.prize.trim() : null,
+                }
             })
+            .filter(function (row) {
+                return row.amount || row.prize
+            })
+    }
+
+    /** "$250 extra at 3 Brands, $2,000 extra plus a MacBook Pro at 20 Brands", or null without tiers. */
+    var bonusText = function (rules) {
+        var parts = tierRows(rules).map(function (row) {
+            var what = row.amount ? row.amount + ' extra' + (row.prize ? ' plus ' + row.prize : '') : row.prize
+            return what + ' at ' + row.brands
+        })
         return parts.length ? parts.join(', ') : null
+    }
+
+    var TIER_WINDOW_TEXT = {
+        calendar_year: ' for Brands referred in the same calendar year',
+        rolling_12_months: ' for Brands referred within 12 months',
+    }
+
+    /** The pop-up's offer panel: its heading and the line above the tiers. */
+    var offerCopy = function (rules) {
+        var reward = rewardText(rules)
+        if (!reward) return null
+        var hasTiers = tierRows(rules).length > 0
+        return {
+            headline: 'Earn ' + reward + ' Per Brand You Refer',
+            intro: hasTiers
+                ? 'Earn ' + reward + ' per referred Brand, plus the following bonuses' + (TIER_WINDOW_TEXT[rules.tierWindow] || '') + ':'
+                : 'Earn ' + reward + ' for every Brand that signs up with your code and pays.',
+        }
+    }
+
+    /** The pop-up's line under its heading: the biggest bonus when there are tiers. */
+    var detailText = function (rules) {
+        var rows = tierRows(rules)
+        var top = rows[rows.length - 1]
+        if (top) {
+            var big = [top.amount ? top.amount + ' cash' : null, top.prize].filter(Boolean).join(' and ')
+            return 'The more Brands you refer, the more you earn. Refer businesses and earn big bonuses like ' + big + '.'
+        }
+        return 'Share your code with Brands that hire freelancers. When a Brand signs up with it and pays, you earn ' +
+            (rewardText(rules) || 'a reward') + '.'
     }
 
     /** "$100 off a Brand's first month" from the code's coupon, or null. */
@@ -364,11 +432,58 @@
         '.aff-join .aj-share{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}',
         '.aff-join .aj-note{padding-top:16px;border-top:1px solid #e3ebe8;font-size:14px;color:var(--aj-soft)}',
         '.aff-join .aj-status{font-size:14px;color:var(--aj-soft);min-height:1.5em}',
-        '.aff-join.aff-join--popup{max-width:none;margin:0;padding:0;border:0;border-radius:0;background:transparent;gap:16px}',
-        '.aff-join.aff-join--popup h2{font-size:30px}',
         '@media (max-width:479px){.aff-join{padding:22px 18px;border-radius:16px}.aff-join h2{font-size:28px}.aff-join .aj-code{font-size:28px}',
-        '.aff-join.aff-join--popup{padding:0}',
         '.aff-join .aj-row{flex-direction:column;align-items:stretch}}',
+        // The pop-up (V2 design, Figma 11142:10461): offer on the left, code and link on the right.
+        '.aff-join.aff-join--popup{--aj-sky:#b6d5d7;display:block;max-width:none;margin:0;padding:0;border:0;border-radius:0;background:#fff;',
+        'font-family:"Inter Variable",Inter,system-ui,sans-serif;font-size:14px;line-height:1.7}',
+        '.aff-join .aj-v2{display:flex;flex-direction:row-reverse;align-items:stretch;min-height:520px}',
+        '.aff-join .aj-v2--single{min-height:320px}',
+        '.aff-join .aj-body{flex:1 1 409px;min-width:0;padding:40px;display:flex;flex-direction:column;justify-content:center;gap:24px}',
+        '.aff-join .aj-offer{flex:0 1 429px;min-width:0;padding:40px;display:flex;flex-direction:column;gap:24px;background:var(--aj-sky)}',
+        '.aff-join .aj-tag{align-self:flex-start;display:inline-flex;align-items:center;height:32px;padding:0 12px;border-radius:4px;',
+        'background:var(--aj-muted);color:#eee;font-size:13px;font-weight:500;line-height:1}',
+        '.aff-join.aff-join--popup h2,.aff-join .aj-offer-title{margin:0;font-family:Baskervville,Georgia,serif;font-weight:500;font-size:36px;',
+        'line-height:1.2;letter-spacing:-1.08px;color:var(--aj-ink)}',
+        '.aff-join.aff-join--popup h2:focus{outline:none}',
+        '.aff-join.aff-join--popup p{font-size:14px;line-height:1.7}',
+        '.aff-join .aj-offer .aj-intro{font-weight:500;color:var(--aj-ink)}',
+        '.aff-join .aj-tiers{gap:4px}',
+        '.aff-join .aj-tier{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border-radius:4px;',
+        'background:#fff;color:var(--aj-ink);font-size:14px;line-height:1.7}',
+        '.aff-join .aj-tier:before{content:none}',
+        '.aff-join .aj-tier strong{font-weight:600}',
+        '.aff-join .aj-tier-what{display:flex;flex-direction:column;align-items:flex-end;text-align:right;flex:none;max-width:55%}',
+        '.aff-join .aj-tier-amount{font-size:20px;font-weight:500;line-height:1.3}',
+        '.aff-join .aj-tier-prize{font-size:13px;line-height:1.4;color:var(--aj-muted)}',
+        '.aff-join .aj-tier-what .aj-tier-prize:first-child{font-size:14px;font-weight:500;color:var(--aj-ink)}',
+        '.aff-join.aff-join--popup .aj-fine{margin-top:auto;font-size:12px;color:var(--aj-ink)}',
+        '.aff-join .aj-fine a{color:inherit;text-decoration:underline}',
+        '.aff-join .aj-fields{display:flex;flex-direction:column;gap:12px}',
+        '.aff-join .aj-field{display:flex;flex-direction:column;gap:6px}',
+        '.aff-join .aj-field .aj-label{font-size:12px;font-weight:500;color:var(--aj-ink)}',
+        '.aff-join .aj-box{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 8px 8px 12px;border:1px solid #eee;',
+        'border-radius:8px;background:#fff}',
+        '.aff-join .aj-value{min-width:0;font-size:14px;color:var(--aj-ink);overflow-wrap:anywhere}',
+        '.aff-join .aj-value--code{font-size:20px;font-weight:500;line-height:1.3;letter-spacing:.02em}',
+        '.aff-join .aj-btn.aj-outline{flex:none;min-height:0;padding:9px 12px;border-radius:4px;border:1.25px solid var(--aj-ink);background:#fff;',
+        'color:var(--aj-ink);font-family:inherit;font-size:13px;font-weight:500;line-height:1}',
+        '.aff-join .aj-btn.aj-outline:hover{background:var(--aj-ink);color:#fff}',
+        '.aff-join .aj-btn.aj-primary{min-height:0;padding:16px 20px;border-radius:4px;background:var(--aj-ink);color:#fff;font-family:inherit;font-size:14px;',
+        'font-weight:700;line-height:1.2;letter-spacing:.28px;text-transform:uppercase}',
+        '.aff-join .aj-btn.aj-primary:hover{background:#000;color:#fff}',
+        '.aff-join .aj-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}',
+        '@media (max-width:860px){.aff-join .aj-v2{flex-direction:column;min-height:0}.aff-join .aj-offer{flex:none}',
+        '.aff-join .aj-body{flex:none;padding:56px 24px 28px}.aff-join .aj-offer{padding:28px 24px}',
+        '.aff-join.aff-join--popup h2,.aff-join .aj-offer-title{font-size:30px}}',
+        // The CMS dialog around the pop-up: wider, no padding, and the template's own parts hidden.
+        'dialog[data-aff-join-popup] .modal_content{max-width:838px;width:100%;border-radius:6px}',
+        'dialog[data-aff-join-popup] .modal-template_image-wrapper,dialog[data-aff-join-popup] .modal-template_button-group,',
+        'dialog[data-aff-join-popup] .modal-template_content-wrapper>.label_component,',
+        'dialog[data-aff-join-popup] .modal-template_headline-wrapper>.heading-style-h1{display:none}',
+        'dialog[data-aff-join-popup] .modal-template_content-wrapper{flex:1 1 auto;width:100%;padding:0;gap:0}',
+        'dialog[data-aff-join-popup] .modal-template_headline-wrapper,dialog[data-aff-join-popup] .modal-template_headline-wrapper>.w-richtext{',
+        'display:block;width:100%;margin:0}',
     ].join('')
 
     var addStyle = function () {
@@ -417,12 +532,13 @@
         }
     }
 
-    var copyButton = function (label, text, status, secondary) {
-        var button = el('button', { type: 'button', className: 'aj-btn' + (secondary ? ' aj-secondary' : '') }, [label])
+    /** A copy button. `name` ("Copy code") is read out when the visible label is only "Copy". */
+    var copyButton = function (label, text, status, style, name) {
+        var button = el('button', { type: 'button', className: 'aj-btn' + (style ? ' aj-' + style : ''), 'aria-label': name || null }, [label])
         button.addEventListener('click', async function () {
             var ok = await copyText(text)
             button.textContent = ok ? 'Copied' : label
-            status.textContent = ok ? label.replace(/^Copy/, 'Copied') + '.' : 'Copy did not work. Select the text and copy it.'
+            status.textContent = ok ? (name || label).replace(/^Copy/, 'Copied') + '.' : 'Copy did not work. Select the text and copy it.'
             setTimeout(function () {
                 button.textContent = label
             }, 2000)
@@ -439,19 +555,9 @@
         return reward ? 'Earn ' + reward + ' for every Brand you bring' : 'Refer Brands to The Starters'
     }
 
-    /**
-     * The heading and first line above the code. On the page the Starter has just joined; in the
-     * pop-up nobody signed up, so it says what the code is for.
-     */
-    var readyCopy = function (view, mode) {
+    /** The heading and first line above the code on the page, where the Starter has just joined. */
+    var readyCopy = function (view) {
         var reward = rewardText(view.rules)
-        if (mode === 'popup') {
-            return {
-                heading: inviteHeading(view.rules),
-                text: 'Share your code with Brands that hire freelancers. When a Brand enters it at checkout and pays, you get ' +
-                    (reward || 'a reward') + '.',
-            }
-        }
         return {
             heading: view.firstName ? 'You’re in, ' + view.firstName : 'You’re in',
             text: 'Ask the Brand to enter your code at checkout. That is how the ' + (reward || 'reward') + ' is credited to you.',
@@ -503,8 +609,7 @@
             ]
         },
         ready: function (view, ctx) {
-            var copy = readyCopy(view, ctx.mode)
-            var bonus = bonusText(view.rules)
+            var copy = readyCopy(view)
             var status = el('p', { className: 'aj-status', role: 'status', 'aria-live': 'polite' })
             var discount = discountText(view.discount)
             var shareText = 'Hiring freelance talent? Use my code ' + view.code + ' on The Starters' +
@@ -518,12 +623,12 @@
                     el('span', { className: 'aj-label' }, ['Your code']),
                     el('span', { className: 'aj-code' }, [view.code]),
                     discount ? el('span', null, [discount]) : null,
-                    copyButton('Copy code', view.code, status, false),
+                    copyButton('Copy code', view.code, status, null),
                 ]),
                 view.link
                     ? el('div', { className: 'aj-row' }, [
                           el('div', null, [el('div', { className: 'aj-label' }, ['Your link']), el('div', { className: 'aj-link' }, [view.link.replace(/^https:\/\/(www\.)?/, '')])]),
-                          copyButton('Copy link', view.link, status, true),
+                          copyButton('Copy link', view.link, status, 'secondary'),
                       ])
                     : null,
                 el('div', { className: 'aj-share' }, [
@@ -531,7 +636,7 @@
                     linkedIn ? el('a', { className: 'aj-btn aj-secondary', href: linkedIn, target: '_blank', rel: 'noopener' }, ['LinkedIn']) : null,
                 ]),
                 status,
-                el('p', { className: 'aj-note' }, [(ctx.mode === 'popup' && bonus ? 'Bonus: ' + bonus + '. ' : '') + payoutText(view.rules)]),
+                el('p', { className: 'aj-note' }, [payoutText(view.rules)]),
             ]
         },
         noCode: function (view, ctx) {
@@ -563,14 +668,81 @@
         },
     }
 
+    /* ------------------------------ the pop-up ------------------------------ */
+
+    /** A labelled read-only value with its Copy button, as in the design's code and link fields. */
+    var field = function (label, value, big, button) {
+        return el('div', { className: 'aj-field' }, [
+            el('span', { className: 'aj-label' }, [label]),
+            el('div', { className: 'aj-box' }, [el('span', { className: 'aj-value' + (big ? ' aj-value--code' : '') }, [value]), button]),
+        ])
+    }
+
+    /** The left panel: the reward per Brand and each bonus tier, all from the rules. */
+    var offerPanel = function (rules, ctx) {
+        var copy = offerCopy(rules)
+        if (!copy) return null
+        var rows = tierRows(rules)
+        var terms = ctx.termsUrl ? el('a', { href: ctx.termsUrl, target: '_blank', rel: 'noopener' }, ['program terms']) : 'program terms'
+        return el('div', { className: 'aj-offer' }, [
+            el('h3', { className: 'aj-offer-title' }, [copy.headline]),
+            el('p', { className: 'aj-intro' }, [copy.intro]),
+            rows.length
+                ? el('ul', { className: 'aj-tiers' }, rows.map(function (row) {
+                      return el('li', { className: 'aj-tier' }, [
+                          el('span', null, ['Refer ', el('strong', null, [row.brands]), ', and get']),
+                          el('span', { className: 'aj-tier-what' }, [
+                              row.amount ? el('span', { className: 'aj-tier-amount' }, [row.amount]) : null,
+                              row.prize ? el('span', { className: 'aj-tier-prize' }, [(row.amount ? 'plus ' : '') + row.prize]) : null,
+                          ]),
+                      ])
+                  }))
+                : null,
+            el('p', { className: 'aj-fine' }, ['By sharing your code you agree to the ', terms, '.']),
+        ])
+    }
+
+    /** The pop-up's views that differ from the page's. */
+    var popupViews = {
+        ready: function (view, ctx) {
+            var status = el('p', { className: 'aj-sr', role: 'status', 'aria-live': 'polite' })
+            return [
+                heading('Share The Starters with Brands you know'),
+                el('p', null, [detailText(view.rules)]),
+                el('div', { className: 'aj-fields' }, [
+                    field('Your code', view.code, true, copyButton('Copy', view.code, status, 'outline', 'Copy code')),
+                    view.link
+                        ? field('Your link', view.link.replace(/^https:\/\/(www\.)?/, ''), false, copyButton('Copy', view.link, status, 'outline', 'Copy link'))
+                        : null,
+                ]),
+                ctx.kitUrl ? el('a', { className: 'aj-btn aj-primary', href: ctx.kitUrl }, ['Open your share kit', el('span', { 'aria-hidden': 'true' }, ['→'])]) : null,
+                status,
+            ]
+        },
+    }
+
+    /** Puts a view's content in the pop-up's two columns: the content, and the offer when the rules came back. */
+    var popupLayout = function (view, ctx, nodes) {
+        var offer = view.rules ? offerPanel(view.rules, ctx) : null
+        var body = el('div', { className: 'aj-body' }, [el('span', { className: 'aj-tag' }, ['Refer & Earn'])].concat(nodes))
+        return el('div', { className: 'aj-v2' + (offer ? '' : ' aj-v2--single') }, [body, offer])
+    }
+
+    /** The nodes for a view: the pop-up's own when it has one, inside the pop-up's columns. */
+    var buildView = function (view, ctx) {
+        var popup = ctx.mode === 'popup'
+        var build = (popup && popupViews[view.name]) || views[view.name] || views.error
+        var nodes = build(view, ctx)
+        return popup ? [popupLayout(view, ctx, nodes)] : nodes
+    }
+
     var render = function (mount, view, ctx) {
-        var build = views[view.name] || views.error
         mount.textContent = ''
         var rest = mount.className.replace(/\baff-join(--popup)?\b/g, '').replace(/\s+/g, ' ').trim()
         mount.className = (rest + ' aff-join' + (ctx.mode === 'popup' ? ' aff-join--popup' : '')).trim()
         mount.setAttribute('data-aff-join-state', view.name)
         mount.setAttribute('aria-labelledby', 'aff-join-title')
-        build(view, ctx).forEach(function (node) {
+        buildView(view, ctx).forEach(function (node) {
             if (node) mount.appendChild(node)
         })
         log('view ' + view.name + (view.reason ? ' (' + view.reason + ')' : ''))
@@ -581,7 +753,7 @@
     var start = async function (mount) {
         addStyle()
         var base = apiBase(mount)
-        var ctx = { base: base, memberstack: null, termsUrl: termsUrl(mount), mode: modeOf(mount), from: fromFor(mount) }
+        var ctx = { base: base, memberstack: null, termsUrl: termsUrl(mount), kitUrl: kitUrl(mount), mode: modeOf(mount), from: fromFor(mount) }
         var show = function (view, focus) {
             render(mount, view, ctx)
             if (focus) {
@@ -608,6 +780,11 @@
     var mountWhenOpen = function (node) {
         if (!node || node.__affJoinStarted) return
         var dialog = node.closest ? node.closest('dialog') : null
+        if (dialog && modeOf(node) === 'popup' && !dialog.hasAttribute('data-aff-join-popup')) {
+            // set the pop-up's size and hide the template's own parts before it opens, so nothing jumps
+            addStyle()
+            dialog.setAttribute('data-aff-join-popup', '')
+        }
         if (dialog && !dialog.open) {
             if (node.__affJoinWaiting || typeof MutationObserver === 'undefined') return
             node.__affJoinWaiting = true
@@ -653,6 +830,7 @@
         apiBase: apiBase,
         endpoint: endpoint,
         termsUrl: termsUrl,
+        kitUrl: kitUrl,
         loginHref: loginHref,
         fromParam: fromParam,
         modeOf: modeOf,
@@ -660,6 +838,10 @@
         readyCopy: readyCopy,
         rewardText: rewardText,
         bonusText: bonusText,
+        tierRows: tierRows,
+        offerCopy: offerCopy,
+        detailText: detailText,
+        buildView: buildView,
         discountText: discountText,
         payoutText: payoutText,
         viewFromReply: viewFromReply,

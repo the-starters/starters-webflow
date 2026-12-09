@@ -29,10 +29,50 @@ function load(answers = {}, opts = {}) {
     }
     window.window = window
     const document = { readyState: 'complete', querySelector: () => null, addEventListener() {} }
+    if (opts.dom) {
+        document.createElement = (tag) => new FakeNode(tag)
+        document.createTextNode = (text) => new FakeNode('#text', text)
+    }
     if (opts.globalBase) window.STARTERS_AFF_API_BASE = opts.globalBase
     vm.runInNewContext(source, { window, document, console, setTimeout, Promise, Date, JSON, encodeURIComponent, URLSearchParams })
     return { api: window.StartersAffiliateJoin, calls, window, storage }
 }
+
+/** Just enough of a DOM element for the script's el() helper, to check what a view draws. */
+class FakeNode {
+    constructor(tag, text = '') {
+        this.tagName = tag
+        this.text = String(text)
+        this.children = []
+        this.attrs = {}
+        this.className = ''
+    }
+    setAttribute(name, value) {
+        this.attrs[name] = String(value)
+    }
+    getAttribute(name) {
+        return name in this.attrs ? this.attrs[name] : null
+    }
+    addEventListener() {}
+    appendChild(child) {
+        this.children.push(child)
+        return child
+    }
+    get textContent() {
+        return this.tagName === '#text' ? this.text : this.children.map((c) => c.textContent).join('')
+    }
+    set textContent(value) {
+        this.children = value === '' ? [] : [new FakeNode('#text', value)]
+    }
+}
+
+/** Every element under `node` (itself included) whose class list has `name`. */
+const byClass = (node, name) => {
+    const found = (node.className || '').split(/\s+/).includes(name) ? [node] : []
+    return found.concat(...node.children.map((c) => byClass(c, name)))
+}
+const byTag = (node, tag) => (node.tagName === tag ? [node] : []).concat(...node.children.map((c) => byTag(c, tag)))
+const texts = (node, name) => byClass(node, name).map((n) => n.textContent)
 
 const signedIn = (token = 'ms-token') => ({
     getCurrentMember: async () => ({ data: { id: 'mem_sb_maya1' } }),
@@ -42,6 +82,19 @@ const signedOut = { getCurrentMember: async () => ({ data: null }), getMemberCoo
 const mount = (attrs) => ({ getAttribute: (name) => (name in attrs ? attrs[name] : null) })
 
 const RULES = { rewardCents: 30000, bonusTiers: [{ referrals: 3, bonus_cents: 25000 }, { referrals: 10, bonus_cents: 100000 }], holdDays: 30 }
+const V2_RULES = {
+    rewardCents: 30000,
+    tierWindow: 'lifetime',
+    holdDays: 30,
+    bonusTiers: [
+        { referrals: 3, bonus_cents: 25000 },
+        { referrals: 5, bonus_cents: 50000 },
+        { referrals: 10, bonus_cents: 100000 },
+        { referrals: 20, bonus_cents: 200000, prize: 'a MacBook Pro' },
+        { referrals: 50, bonus_cents: 1000000, prize: 'an all-inclusive trip' },
+    ],
+}
+const READY = { ok: true, status: 'ready', code: 'MAYA', link: 'https://www.thestarters.com/?via=maya', rules: V2_RULES }
 
 test('shows a signed-out visitor the log-in step without calling the server', async () => {
     const { api, calls } = load()
@@ -117,6 +170,9 @@ test('takes the API base only from https or a local preview, and terms links onl
     assert.equal(api.apiBase(mount({ 'data-aff-api': 'javascript:alert(1)' })), API)
     assert.equal(api.termsUrl(mount({ 'data-aff-terms-url': '/friends-terms' })), '/friends-terms')
     assert.equal(api.termsUrl(mount({ 'data-aff-terms-url': 'javascript:alert(1)' })), null)
+    assert.equal(api.kitUrl(mount({ 'data-aff-kit-url': '/refer-earn' })), '/refer-earn')
+    assert.equal(api.kitUrl(mount({ 'data-aff-kit-url': 'javascript:alert(1)' })), null)
+    assert.equal(api.kitUrl(mount({})), null)
 })
 
 test('writes money and discounts plainly', () => {
@@ -200,14 +256,89 @@ test('tells the pop-up from the page, and where a sign-up came from', () => {
     assert.equal(api.fromFor(mount({ 'data-aff-join': '', 'data-aff-from': 'Bad Value' })), 'email')
 })
 
-test('the pop-up says what the code is for; the page says the Starter is in', () => {
+test('the page says the Starter is in', () => {
     const { api } = load()
-    assert.deepEqual({ ...api.readyCopy({ rules: RULES, firstName: 'Maya' }, 'popup') }, {
-        heading: 'Earn $300 for every Brand you bring',
-        text: 'Share your code with Brands that hire freelancers. When a Brand enters it at checkout and pays, you get $300.',
-    })
-    assert.deepEqual({ ...api.readyCopy({ rules: RULES, firstName: 'Maya' }, 'page') }, {
+    assert.deepEqual({ ...api.readyCopy({ rules: RULES, firstName: 'Maya' }) }, {
         heading: 'You’re in, Maya',
         text: 'Ask the Brand to enter your code at checkout. That is how the $300 is credited to you.',
     })
+})
+
+test('the pop-up offer comes from the rules: reward, each tier, and its prize', () => {
+    const { api } = load()
+    assert.deepEqual(api.tierRows(V2_RULES).map((r) => ({ ...r })), [
+        { brands: '3 Brands', amount: '$250', prize: null },
+        { brands: '5 Brands', amount: '$500', prize: null },
+        { brands: '10 Brands', amount: '$1,000', prize: null },
+        { brands: '20 Brands', amount: '$2,000', prize: 'a MacBook Pro' },
+        { brands: '50 Brands', amount: '$10,000', prize: 'an all-inclusive trip' },
+    ])
+    assert.deepEqual({ ...api.offerCopy(V2_RULES) }, {
+        headline: 'Earn $300 Per Brand You Refer',
+        intro: 'Earn $300 per referred Brand, plus the following bonuses:',
+    })
+    assert.equal(api.detailText(V2_RULES), 'The more Brands you refer, the more you earn. Refer businesses and earn big bonuses like $10,000 cash and an all-inclusive trip.')
+    assert.equal(api.bonusText(V2_RULES).split(', ')[3], '$2,000 extra plus a MacBook Pro at 20 Brands')
+})
+
+test('the pop-up offer follows rule changes: other amounts, a tier window, a prize only, no tiers', () => {
+    const { api } = load()
+    const changed = { rewardCents: 45000, tierWindow: 'calendar_year', bonusTiers: [{ referrals: 1, bonus_cents: 0, prize: 'a team dinner' }, { referrals: 4, bonus_cents: 0 }] }
+    assert.deepEqual(api.tierRows(changed).map((r) => ({ ...r })), [{ brands: '1 Brand', amount: null, prize: 'a team dinner' }])
+    assert.deepEqual({ ...api.offerCopy(changed) }, {
+        headline: 'Earn $450 Per Brand You Refer',
+        intro: 'Earn $450 per referred Brand, plus the following bonuses for Brands referred in the same calendar year:',
+    })
+    assert.equal(api.detailText(changed), 'The more Brands you refer, the more you earn. Refer businesses and earn big bonuses like a team dinner.')
+    const flat = { rewardCents: 30000, bonusTiers: [] }
+    assert.equal(api.offerCopy(flat).intro, 'Earn $300 for every Brand that signs up with your code and pays.')
+    assert.equal(api.detailText(flat), 'Share your code with Brands that hire freelancers. When a Brand signs up with it and pays, you earn $300.')
+    assert.equal(api.offerCopy(null), null)
+})
+
+test('the pop-up draws the V2 design: code and link with Copy, the offer beside them', () => {
+    const { api } = load({}, { dom: true })
+    const view = api.viewFromReply({ status: 200, reply: READY })
+    const [root] = api.buildView(view, { mode: 'popup', termsUrl: '/friends-terms', kitUrl: null })
+    assert.equal(root.className, 'aj-v2')
+    const [body, offer] = root.children
+    assert.equal(body.className, 'aj-body')
+    assert.deepEqual(texts(body, 'aj-tag'), ['Refer & Earn'])
+    assert.equal(byTag(body, 'h2')[0].textContent, 'Share The Starters with Brands you know')
+    assert.deepEqual(texts(body, 'aj-label'), ['Your code', 'Your link'])
+    assert.deepEqual(texts(body, 'aj-value'), ['MAYA', 'thestarters.com/?via=maya'])
+    assert.deepEqual(byTag(body, 'button').map((b) => [b.textContent, b.getAttribute('aria-label')]), [['Copy', 'Copy code'], ['Copy', 'Copy link']])
+    assert.equal(byClass(body, 'aj-primary').length, 0, 'no share kit button without data-aff-kit-url')
+    assert.deepEqual(texts(offer, 'aj-offer-title'), ['Earn $300 Per Brand You Refer'])
+    assert.deepEqual(texts(offer, 'aj-tier'), [
+        'Refer 3 Brands, and get$250',
+        'Refer 5 Brands, and get$500',
+        'Refer 10 Brands, and get$1,000',
+        'Refer 20 Brands, and get$2,000plus a MacBook Pro',
+        'Refer 50 Brands, and get$10,000plus an all-inclusive trip',
+    ])
+    assert.equal(texts(offer, 'aj-fine')[0], 'By sharing your code you agree to the program terms.')
+    assert.equal(byTag(offer, 'a')[0].getAttribute('href'), '/friends-terms')
+})
+
+test('the pop-up links the share kit when set, and drops the offer when the rules are missing', () => {
+    const { api } = load({}, { dom: true })
+    const view = api.viewFromReply({ status: 200, reply: { ...READY, rules: undefined } })
+    const [root] = api.buildView(view, { mode: 'popup', termsUrl: null, kitUrl: '/refer-earn' })
+    assert.equal(root.className, 'aj-v2 aj-v2--single')
+    assert.equal(root.children.length, 1)
+    const kit = byClass(root, 'aj-primary')[0]
+    assert.equal(kit.getAttribute('href'), '/refer-earn')
+    assert.equal(kit.textContent, 'Open your share kit→')
+    assert.equal(byTag(root, 'p')[0].textContent, 'Share your code with Brands that hire freelancers. When a Brand signs up with it and pays, you earn a reward.')
+})
+
+test('the page keeps its own layout, and other pop-up states sit in the same columns', () => {
+    const { api } = load({}, { dom: true })
+    const page = api.buildView(api.viewFromReply({ status: 200, reply: { ...READY, firstName: 'Maya' } }), { mode: 'page', termsUrl: null })
+    assert.equal(page[0].tagName, 'h2')
+    assert.equal(page[0].textContent, 'You’re in, Maya')
+    const [pending] = api.buildView({ name: 'pending' }, { mode: 'popup', termsUrl: null })
+    assert.equal(pending.className, 'aj-v2 aj-v2--single')
+    assert.equal(byTag(pending, 'h2')[0].textContent, 'Thanks for joining')
 })
