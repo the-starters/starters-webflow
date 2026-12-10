@@ -614,7 +614,8 @@ test('Build Profile blocks combined success when enabled Paid intent is invalid'
   assert.equal(result.inputs['[name="paid-call-rate"]'].validationMessage, 'Use a whole-dollar paid-call rate from $1 to $1,000.')
   assert.equal(result.inputs['[name="paid-call-rate"]'].focusCount, 1)
   assert.equal(result.inputs['[name="paid-call-rate"]'].reportValidityCount, 1)
-  assert.equal(result.errorMessage.textContent, 'Something went wrong. Please try again.')
+  // Jai 2026-12-09: the panel names the problem; the Calls step is hidden at submit.
+  assert.equal(result.errorMessage.textContent, 'Use a whole-dollar paid-call rate from $1 to $1,000.')
 })
 
 test('Build Profile points invalid Call Settings copy at the exact authored field', async () => {
@@ -637,6 +638,7 @@ test('Build Profile points invalid Call Settings copy at the exact authored fiel
   assert.equal(paid.inputs['[name="paid-call-description"]'].focusCount, 1)
   assert.equal(paid.inputs['[name="paid-call-description"]'].reportValidityCount, 1)
   assert.match(paid.inputs['[name="paid-call-description"]'].validationMessage, /between 3 and 140/)
+  assert.equal(paid.errorMessage.textContent, 'Use a paid-call title between 3 and 140 characters.')
 
   // Jai 2026-11-27: a 140-character paid title passes, 141 is refused.
   const longest = load({ 'paid-consulting-calls': 'yes', 'paid-call-description': 'x'.repeat(140), 'paid-call-rate': '250' })

@@ -36,6 +36,26 @@
       global.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
+  // Paid call field rules. They match v3/build-profile/submit-writer.js
+  // (whole dollars 1 to 1000; a title of 3 to 140 characters, blank = default).
+  const PRICE_MIN = 1
+  const PRICE_MAX = 1000
+  const TITLE_MIN = 3
+  function priceMessage(value) {
+    const raw = String(value ?? '').trim()
+    if (!raw) return 'Add a price for the consulting call.'
+    if (/^\d+\.\d*$|^\.\d+$/.test(raw)) return 'Use whole dollars, with no cents (for example 100).'
+    if (!/^\d+$/.test(raw)) return 'Use numbers only for the price (for example 100).'
+    const number = Number(raw)
+    if (number < PRICE_MIN || number > PRICE_MAX) return 'Use a price from $1 to $1,000.'
+    return ''
+  }
+  function titleMessage(value) {
+    const length = String(value ?? '').trim().length
+    if (length === 0) return ''
+    return length < TITLE_MIN || length > DESCRIPTION_MAX ? 'Use a call title of 3 to 140 characters.' : ''
+  }
+
   function minutes(value) {
     const match = /^(\d{1,2}):(\d{2}) (AM|PM)$/.exec(value)
     if (!match || +match[1] < 1 || +match[1] > 12 || +match[2] > 59) return NaN
@@ -465,13 +485,56 @@
       renderStatus()
     }
 
+    // Jai 2026-12-09: a bad paid title or price showed only a general error at
+    // the final submit. Check both fields here, on the field and on Continue,
+    // with the same rules as v3/build-profile/submit-writer.js.
+    const paidOn = () => Boolean(paidToggle?.checked || paidRequired)
     function paidPriceError() {
-      if ((paidToggle?.checked || paidRequired) && (!/^\d+$/.test(price?.value.trim() || '') ||
-          Number(price.value) < 1 || Number(price.value) > 1000)) {
-        return 'Add a price for the consulting call.'
-      }
-      return ''
+      return paidOn() && price ? priceMessage(price.value) : ''
     }
+    function paidTitleError() {
+      return paidOn() && paidDescription ? titleMessage(paidDescription.value) : ''
+    }
+    // The authored inputs sit inside a wrapper (the $ icon, the character
+    // count), so a message goes at the end of the field group, below the
+    // helper text, and not inside the wrapper.
+    const fieldHost = (field) => field.closest('[paid-call-group]') || field.parentElement || root
+    const fieldMessages = new Map()
+    function fieldMessage(field) {
+      if (!fieldMessages.has(field)) {
+        const node = doc.createElement('p')
+        node.setAttribute('aria-live', 'polite')
+        node.setAttribute('data-calls-step-output', 'field-error')
+        node.setAttribute('data-calls-step-field', field === price ? 'price' : 'title')
+        node.setAttribute('id', `calls-step-${field === price ? 'price' : 'title'}-error`)
+        if (error.getAttribute('class')) node.setAttribute('class', error.getAttribute('class'))
+        fieldHost(field).appendChild(node)
+        fieldMessages.set(field, node)
+      }
+      return fieldMessages.get(field)
+    }
+    // Link the field to its message, keeping any ids already there. The page's
+    // wf-validate.js can replace aria-describedby, so this runs on each show.
+    function linkFieldMessage(field) {
+      const id = fieldMessages.get(field).getAttribute('id')
+      const described = (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean)
+      if (!described.includes(id)) field.setAttribute('aria-describedby', [...described, id].join(' '))
+    }
+    function fieldCheck(field) {
+      return field === price ? paidPriceError() : paidTitleError()
+    }
+    // Show the message for one field. A field that is now valid clears it.
+    function showFieldMessage(field) {
+      const message = fieldCheck(field)
+      if (!message && !fieldMessages.has(field)) return ''
+      const node = fieldMessage(field)
+      node.textContent = message
+      node.hidden = !message
+      field.setAttribute('aria-invalid', String(Boolean(message)))
+      if (message) linkFieldMessage(field)
+      return message
+    }
+    if (price && !edit && !onboarding) price.setAttribute('inputmode', 'numeric')
 
     // Kaeser 2026-11-26: a Stripe account that is already linked to another
     // Starter is refused (JP 2026-11-23, one Stripe account per Starter), but
@@ -498,8 +561,8 @@
 
     function validateContinue() {
       if (onboarding) return validateHours(read())
-      if (buildProfile) return validateHours(read()) || callTypeError() || paidPriceError() || stripeError()
-      return callTypeError() || paidPriceError() || validateHours(read())
+      if (buildProfile) return validateHours(read()) || callTypeError() || paidPriceError() || paidTitleError() || stripeError()
+      return callTypeError() || paidPriceError() || paidTitleError() || validateHours(read())
     }
 
     if (step && !edit) {
@@ -518,6 +581,7 @@
         continueError = doc.createElement('p')
         continueError.setAttribute('role', 'alert')
         continueError.setAttribute('data-calls-step-output', 'continue-error')
+        if (error.getAttribute('class')) continueError.setAttribute('class', error.getAttribute('class'))
       }
       // Kaeser 2026-11-18 ("Continue does nothing"): the message used to be
       // appended after the Stripe card, below the visible part of the step.
@@ -527,10 +591,18 @@
         : buildProfile && message === callTypeMessage && services[0]
           ? services[0].parentElement || root
           : message === paidPriceError() && price
-            ? price.parentElement || root
-            : error.parentElement || root
+            ? fieldHost(price)
+            : message === paidTitleError() && paidDescription
+              ? fieldHost(paidDescription)
+              : error.parentElement || root
       if (continueError.parentElement !== host) host.appendChild(continueError)
       continueError.textContent = message
+      // The Continue message already says it; do not show the same text twice.
+      const field = message === paidPriceError() ? price : message === paidTitleError() ? paidDescription : null
+      if (field) {
+        field.setAttribute('aria-invalid', 'true')
+        if (fieldMessages.has(field)) fieldMessages.get(field).hidden = true
+      }
       reveal(continueError)
     }
 
@@ -581,8 +653,35 @@
         reveal(paid?.querySelector('[data-call-settings-element="panel"]'))
       }
     })
+    const checkedFields = new Set()
+    // The page's wf-validate.js handles the same input and focusout after the
+    // step (it listens on the form) and resets aria-invalid from native
+    // validity; mark the field again once it has run.
+    function markAfterWfValidate(field) {
+      setTimeout(() => {
+        if (!fieldMessages.has(field) || fieldMessages.get(field).hidden) return
+        field.setAttribute('aria-invalid', 'true')
+        linkFieldMessage(field)
+      }, 0)
+    }
+    const watched = (target) => !edit && !onboarding && target && (target === price || target === paidDescription)
     root.addEventListener('input', (event) => {
-      if (event.target === price && continueError) continueError.textContent = ''
+      if (!watched(event.target)) return
+      if (continueError) continueError.textContent = ''
+      // After the first check, the message follows each key press.
+      if (checkedFields.has(event.target) || event.target.getAttribute('aria-invalid') === 'true') {
+        checkedFields.add(event.target)
+        showFieldMessage(event.target)
+        markAfterWfValidate(event.target)
+      }
+    })
+    // First check when the Starter leaves the field (blur does not bubble).
+    root.addEventListener('focusout', (event) => {
+      if (!watched(event.target)) return
+      const field = event.target
+      checkedFields.add(field)
+      showFieldMessage(field)
+      markAfterWfValidate(field)
     })
     refresh()
     const free = services.find((service) => service.getAttribute('data-call-settings-service') === 'free')
@@ -665,7 +764,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { validateHours, to12h, mount }
+    module.exports = { validateHours, to12h, mount, priceMessage, titleMessage }
     return
   }
   if (!bootAllowed(global, routes) || global.StarterProfileCallsStep) return
