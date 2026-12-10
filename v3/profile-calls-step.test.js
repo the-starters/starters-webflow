@@ -1029,6 +1029,34 @@ test('Build Profile keeps the price marked invalid after wf-validate handles the
   assert.equal(page.priceInput.getAttribute('aria-invalid'), 'false')
 })
 
+test('Build Profile links the price to its message again after wf-validate replaces aria-describedby', async () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.priceInput.setAttribute('aria-describedby', 'price-help')
+  // wf-validate.js (adoptError) points an empty required field at its own
+  // message, replacing aria-describedby, after the step's focusout handler.
+  let top = page.root
+  while (top.parentElement) top = top.parentElement
+  top.addEventListener('focusout', (event) => {
+    event.target.setAttribute('aria-invalid', String(!event.target.value))
+    if (!event.target.value) event.target.setAttribute('aria-describedby', 'wf-validate-error-2')
+  })
+  page.priceInput.value = ''
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const note = fieldNote(page, 'price')
+  assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['wf-validate-error-2', note.getAttribute('id')])
+  // wf-validate replaces it again; then the Starter types 100.00.
+  page.priceInput.setAttribute('aria-describedby', 'wf-validate-error-2')
+  page.priceInput.value = '100.00'
+  fire(page, 'input', page.priceInput)
+  assert.equal(note.hidden, false)
+  assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['wf-validate-error-2', note.getAttribute('id')])
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'true')
+  assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['wf-validate-error-2', note.getAttribute('id')])
+})
+
 test('Build Profile shows no field message before the Starter leaves the field', () => {
   const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
   page.priceInput.value = '1'

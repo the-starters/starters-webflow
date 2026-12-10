@@ -507,14 +507,18 @@
         node.setAttribute('data-calls-step-output', 'field-error')
         node.setAttribute('data-calls-step-field', field === price ? 'price' : 'title')
         node.setAttribute('id', `calls-step-${field === price ? 'price' : 'title'}-error`)
-        // Link the field to its message, keeping any ids already there.
-        const described = (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean)
-        field.setAttribute('aria-describedby', [...described, node.getAttribute('id')].join(' '))
         if (error.getAttribute('class')) node.setAttribute('class', error.getAttribute('class'))
         fieldHost(field).appendChild(node)
         fieldMessages.set(field, node)
       }
       return fieldMessages.get(field)
+    }
+    // Link the field to its message, keeping any ids already there. The page's
+    // wf-validate.js can replace aria-describedby, so this runs on each show.
+    function linkFieldMessage(field) {
+      const id = fieldMessages.get(field).getAttribute('id')
+      const described = (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean)
+      if (!described.includes(id)) field.setAttribute('aria-describedby', [...described, id].join(' '))
     }
     function fieldCheck(field) {
       return field === price ? paidPriceError() : paidTitleError()
@@ -527,6 +531,7 @@
       node.textContent = message
       node.hidden = !message
       field.setAttribute('aria-invalid', String(Boolean(message)))
+      if (message) linkFieldMessage(field)
       return message
     }
     if (price && !edit && !onboarding) price.setAttribute('inputmode', 'numeric')
@@ -668,7 +673,9 @@
       // The page's wf-validate.js handles the same focusout after this one and
       // resets aria-invalid to false; mark the field again once it has run.
       setTimeout(() => {
-        if (fieldMessages.has(field) && !fieldMessages.get(field).hidden) field.setAttribute('aria-invalid', 'true')
+        if (!fieldMessages.has(field) || fieldMessages.get(field).hidden) return
+        field.setAttribute('aria-invalid', 'true')
+        linkFieldMessage(field)
       }, 0)
     })
     refresh()
