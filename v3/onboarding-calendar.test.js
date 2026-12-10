@@ -61,7 +61,7 @@ class Node {
   }
 }
 
-function makePage({ calendar = false, hours, starter = { availability: { manager: 'platform', items: {} }, nylas_grant_id: 'v-1' }, ensureStatus = 200, popup = true, guard = true, origin = 'https://www.thestarters.com', path = '/starter-onboarding-v2' } = {}) {
+function makePage({ calendar = false, hours, starter = { availability: { manager: 'platform', items: {} }, nylas_grant_id: 'v-1' }, ensureStatus = 200, oauthStatus = 200, popup = true, guard = true, origin = 'https://www.thestarters.com', path = '/starter-onboarding-v2' } = {}) {
   const calls = []
   const flowClicks = []
   const statuses = []
@@ -115,7 +115,10 @@ function makePage({ calendar = false, hours, starter = { availability: { manager
       if (url.startsWith(XANO + '/api:g1vmSLWh/auth/trade-token/v3')) return Promise.resolve(response(200, { authToken: 't' }))
       if (url === ENSURE) return Promise.resolve(response(ensureStatus, { steps_done: ['update_availability'] }))
       if (url === STARTER) return Promise.resolve(response(200, starter))
-      if (url === OAUTH) return Promise.resolve(response(200, { response: { result: { data: { url: GOOGLE_URL } } } }))
+      if (url === OAUTH) {
+        if (oauthStatus !== 200) return Promise.resolve(response(oauthStatus, { code: 'ERROR_CODE_INPUT_ERROR', message: 'oauth_start_failed' }))
+        return Promise.resolve(response(200, { response: { status: 200, result: { data: { url: GOOGLE_URL } } } }))
+      }
       return Promise.reject(new Error('unexpected ' + url))
     },
     document: {
@@ -222,6 +225,29 @@ test('Connect Google saves first, then sends the reserved pop-up to Google with 
   assert.deepEqual(oauth.body, { in_provider: 'google', in_redirect_uri: 'https://www.thestarters.com/starter-onboarding-v2' })
   assert.ok(page.calls.findIndex((c) => c.url === ENSURE) < page.calls.findIndex((c) => c.url === OAUTH))
   assert.ok(page.statuses.some((s) => s.calendar === 'connecting'))
+})
+
+test('Connect Google: hours saved but Google sign-in fails to start says so, not a save error', async () => {
+  const page = makePage({ oauthStatus: 400 })
+  createController(page.win).mount()
+  await settle()
+  page.connect.click()
+  await settle()
+  assert.ok(page.calls.some((c) => c.url === ENSURE))
+  assert.ok(page.calls.some((c) => c.url === OAUTH))
+  assert.equal(page.error.textContent, 'We couldn’t open Google sign-in. Please try again.')
+  assert.equal(page.tab.closed, true)
+  assert.deepEqual(page.statuses.at(-1), { calendar: 'disconnected' })
+})
+
+test('Connect Google when the hours save fails still says the hours did not save', async () => {
+  const page = makePage({ ensureStatus: 500 })
+  createController(page.win).mount()
+  await settle()
+  page.connect.click()
+  await settle()
+  assert.equal(page.calls.some((c) => c.url === OAUTH), false)
+  assert.equal(page.error.textContent, 'We couldn’t save your availability. Please try again.')
 })
 
 test('Connect Google with a blocked pop-up asks to allow pop-ups and saves nothing', async () => {
