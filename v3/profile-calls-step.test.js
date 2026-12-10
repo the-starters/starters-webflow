@@ -1057,6 +1057,33 @@ test('Build Profile links the price to its message again after wf-validate repla
   assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['wf-validate-error-2', note.getAttribute('id')])
 })
 
+test('Build Profile keeps the price marked invalid while typing after wf-validate repaints on input', async () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  // wf-validate.js listens for input on the form, above the step, and sets
+  // aria-invalid from native validity (150.00 is valid for step=1) after the
+  // step's input handler.
+  let top = page.root
+  while (top.parentElement) top = top.parentElement
+  const repaint = (event) => event.target.setAttribute('aria-invalid', 'false')
+  top.addEventListener('focusout', repaint)
+  top.addEventListener('input', repaint)
+  page.priceInput.value = '150'
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  page.priceInput.value = '150.00'
+  fire(page, 'input', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const note = fieldNote(page, 'price')
+  assert.equal(note.hidden, false)
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'true')
+  assert.ok(page.priceInput.getAttribute('aria-describedby').split(' ').includes(note.getAttribute('id')))
+  page.priceInput.value = '150'
+  fire(page, 'input', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(note.hidden, true)
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'false')
+})
+
 test('Build Profile shows no field message before the Starter leaves the field', () => {
   const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
   page.priceInput.value = '1'

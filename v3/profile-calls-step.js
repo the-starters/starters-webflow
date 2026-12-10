@@ -654,6 +654,16 @@
       }
     })
     const checkedFields = new Set()
+    // The page's wf-validate.js handles the same input and focusout after the
+    // step (it listens on the form) and resets aria-invalid from native
+    // validity; mark the field again once it has run.
+    function markAfterWfValidate(field) {
+      setTimeout(() => {
+        if (!fieldMessages.has(field) || fieldMessages.get(field).hidden) return
+        field.setAttribute('aria-invalid', 'true')
+        linkFieldMessage(field)
+      }, 0)
+    }
     const watched = (target) => !edit && !onboarding && target && (target === price || target === paidDescription)
     root.addEventListener('input', (event) => {
       if (!watched(event.target)) return
@@ -662,6 +672,7 @@
       if (checkedFields.has(event.target) || event.target.getAttribute('aria-invalid') === 'true') {
         checkedFields.add(event.target)
         showFieldMessage(event.target)
+        markAfterWfValidate(event.target)
       }
     })
     // First check when the Starter leaves the field (blur does not bubble).
@@ -670,13 +681,7 @@
       const field = event.target
       checkedFields.add(field)
       showFieldMessage(field)
-      // The page's wf-validate.js handles the same focusout after this one and
-      // resets aria-invalid to false; mark the field again once it has run.
-      setTimeout(() => {
-        if (!fieldMessages.has(field) || fieldMessages.get(field).hidden) return
-        field.setAttribute('aria-invalid', 'true')
-        linkFieldMessage(field)
-      }, 0)
+      markAfterWfValidate(field)
     })
     refresh()
     const free = services.find((service) => service.getAttribute('data-call-settings-service') === 'free')
