@@ -2069,11 +2069,16 @@ onDomReady(() => {
 		const retainerRate = qs('[data-monthly-retainers-rate]');
 
 		const retainerRadios = qsa('input[name="offer-monthly-retainers"]');
-		const paidCallRadios = qsa('input[name="paid-consulting-calls"]');
-		const freeCallRadios = qsa('input[name="free-consulting-calls"]');
+		// The Calls section ([data-calls-step="root"], v3/edit-profile-calls.js) reuses the
+		// free-/paid-consulting-calls names for its switches and wraps its own fields in
+		// [free-call-group]/[paid-call-group]. Its controller owns those; the legacy toggles
+		// below would hide them and clear typed values whenever a switch turns off.
+		const outsideCallsStep = (el) => !el.closest?.('[data-calls-step="root"]');
+		const paidCallRadios = qsa('input[name="paid-consulting-calls"]').filter(outsideCallsStep);
+		const freeCallRadios = qsa('input[name="free-consulting-calls"]').filter(outsideCallsStep);
 
-		const paidCallGroups = qsa('[paid-call-group]');
-		const freeCallGroups = qsa('[free-call-group]');
+		const paidCallGroups = qsa('[paid-call-group]').filter(outsideCallsStep);
+		const freeCallGroups = qsa('[free-call-group]').filter(outsideCallsStep);
 
 		waitProfileData(() => {
 			retainerToggle();
@@ -2113,7 +2118,7 @@ onDomReady(() => {
 		function paidCallToggle(clearDisabledValues = false) {
 			console.log("paidCallToggle");
 
-			const checkedPaidCallRadio = qs('input[name="paid-consulting-calls"]:checked');
+			const checkedPaidCallRadio = paidCallRadios.find((radio) => radio.checked);
 			const isCallRateYes = checkedPaidCallRadio?.value === 'yes';
 			paidCallGroups.forEach((group) => {
 				group.style.display = isCallRateYes ? '' : 'none';
@@ -2126,7 +2131,7 @@ onDomReady(() => {
 		function freeCallToggle(clearDisabledValues = false) {
 			console.log("freeCallToggle");
 
-			const checkedFreeCallRadio = qs('input[name="free-consulting-calls"]:checked');
+			const checkedFreeCallRadio = freeCallRadios.find((radio) => radio.checked);
 			const isFreeCallYes = checkedFreeCallRadio?.value === 'yes';
 			freeCallGroups.forEach((group) => {
 				group.style.display = isFreeCallYes ? '' : 'none';
