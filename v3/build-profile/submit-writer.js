@@ -354,7 +354,10 @@
           }
           field.focus?.();
           field.reportValidity?.();
-          throw Object.assign(new Error(message), { code });
+          // Jai 2026-12-09: the Calls fields sit in an earlier, hidden step, so
+          // the browser shows no bubble there. The error panel names the
+          // problem for every field, not only for hidden capture inputs.
+          throw Object.assign(new Error(message), { code, panelMessage: message });
         };
 
         // Wherever a blank is the compatibility-empty state, the canonical zero this

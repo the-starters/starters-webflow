@@ -347,7 +347,7 @@ test('Build Profile Next checks hours first, then the paid price, then Stripe', 
   assert.equal(pressNext(page).blocked, false)
   page.api.setStatus({ stripe: 'disconnected' })
   page.priceInput.value = 'abc'
-  assert.equal(pressNext(page).message, 'Add a price for the consulting call.')
+  assert.equal(pressNext(page).message, 'Use numbers only for the price (for example 100).')
   page.root.querySelector('[data-day="1"]').setAttribute('aria-pressed', 'false')
   assert.equal(pressNext(page).message, 'Pick at least one day.')
 })
@@ -568,7 +568,7 @@ test('Build Profile Consult without a paid switch sends paid-consulting-calls=ye
     page.priceInput.value = ''
     assert.equal(pressNext(page).message, 'Add a price for the consulting call.', path)
     page.priceInput.value = '0'
-    assert.equal(pressNext(page).message, 'Add a price for the consulting call.', path)
+    assert.equal(pressNext(page).message, 'Use a price from $1 to $1,000.', path)
     page.priceInput.value = '150'
     assert.equal(pressNext(page).blocked, false, path)
   }
@@ -962,4 +962,100 @@ test('a saved time zone still wins over the browser time zone', () => {
     page.api.load({ timezone: 'Asia/Manila' })
     assert.equal(page.api.read().timezone, 'Asia/Manila')
   })
+})
+
+// Jai 2026-12-09: a bad paid title or price must show at the field, not as a
+// general error at the final submit.
+const { priceMessage, titleMessage } = require('./profile-calls-step')
+
+function fire(page, type, target) {
+  for (let node = target; node; node = node.parentElement) {
+    (node.listeners[type] || []).forEach((listener) => listener({ target, preventDefault() {}, stopImmediatePropagation() {} }))
+  }
+}
+const titleInput = (page) => page.paid.row.querySelector('[data-call-settings-input="title"]')
+const fieldNote = (page, name) => page.root.querySelectorAll('p')
+  .find((node) => node.getAttribute('data-calls-step-field') === name)
+
+test('paid price and title rules match the submit writer', () => {
+  assert.equal(priceMessage(''), 'Add a price for the consulting call.')
+  assert.equal(priceMessage('100.00'), 'Use whole dollars, with no cents (for example 100).')
+  assert.equal(priceMessage('100.'), 'Use whole dollars, with no cents (for example 100).')
+  assert.equal(priceMessage('$100'), 'Use numbers only for the price (for example 100).')
+  assert.equal(priceMessage('0'), 'Use a price from $1 to $1,000.')
+  assert.equal(priceMessage('1001'), 'Use a price from $1 to $1,000.')
+  assert.equal(priceMessage(' 1000 '), '')
+  assert.equal(priceMessage('1'), '')
+  assert.equal(titleMessage(''), '')
+  assert.equal(titleMessage('  '), '')
+  assert.equal(titleMessage('ab'), 'Use a call title of 3 to 140 characters.')
+  assert.equal(titleMessage('abc'), '')
+  assert.equal(titleMessage('x'.repeat(140)), '')
+  assert.equal(titleMessage('x'.repeat(141)), 'Use a call title of 3 to 140 characters.')
+})
+
+test('Build Profile shows a price message under the field when the Starter leaves it', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  assert.equal(page.priceInput.getAttribute('inputmode'), 'numeric')
+  page.priceInput.value = '100.00'
+  fire(page, 'focusout', page.priceInput)
+  const note = fieldNote(page, 'price')
+  assert.equal(note.textContent, 'Use whole dollars, with no cents (for example 100).')
+  assert.equal(note.hidden, false)
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'true')
+  page.priceInput.value = '100'
+  fire(page, 'input', page.priceInput)
+  assert.equal(note.hidden, true)
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'false')
+})
+
+test('Build Profile shows no field message before the Starter leaves the field', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.priceInput.value = '1'
+  fire(page, 'input', page.priceInput)
+  page.priceInput.value = '1.'
+  fire(page, 'input', page.priceInput)
+  assert.equal(fieldNote(page, 'price'), undefined)
+})
+
+test('Build Profile shows a title message under the field and Continue blocks a short title', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.api.setStatus({ stripe: 'ready' })
+  page.priceInput.value = '100'
+  titleInput(page).value = 'ab'
+  fire(page, 'focusout', titleInput(page))
+  assert.equal(fieldNote(page, 'title').textContent, 'Use a call title of 3 to 140 characters.')
+  const result = pressNext(page)
+  assert.deepEqual(result, { blocked: true, message: 'Use a call title of 3 to 140 characters.' })
+  // The Continue message replaces the field note, so the text shows once.
+  assert.equal(fieldNote(page, 'title').hidden, true)
+  titleInput(page).value = 'Strategy call'
+  fire(page, 'input', titleInput(page))
+  assert.equal(pressNext(page).blocked, false)
+})
+
+test('Build Profile checks the title only when the paid call is on', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { freeOn: true, paidOn: false })
+  page.api.setStatus({ stripe: 'ready' })
+  titleInput(page).value = 'ab'
+  fire(page, 'focusout', titleInput(page))
+  assert.equal(pressNext(page).blocked, false)
+  assert.equal(fieldNote(page, 'title'), undefined)
+})
+
+test('Build Profile Continue checks the price before the title', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.api.setStatus({ stripe: 'ready' })
+  page.priceInput.value = '100.00'
+  titleInput(page).value = 'ab'
+  assert.equal(pressNext(page).message, 'Use whole dollars, with no cents (for example 100).')
+  page.priceInput.value = '100'
+  assert.equal(pressNext(page).message, 'Use a call title of 3 to 140 characters.')
+})
+
+test('Edit Profile gets no inline paid field messages from the calls step', () => {
+  const { root, title } = build('/starter-edit-profile-test', 'edit')
+  title.value = 'ab'
+  ;(root.listeners.focusout || []).forEach((listener) => listener({ target: title }))
+  assert.equal(root.querySelectorAll('p').some((node) => node.getAttribute('data-calls-step-output') === 'field-error'), false)
 })
