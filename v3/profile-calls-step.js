@@ -506,6 +506,10 @@
         node.setAttribute('aria-live', 'polite')
         node.setAttribute('data-calls-step-output', 'field-error')
         node.setAttribute('data-calls-step-field', field === price ? 'price' : 'title')
+        node.setAttribute('id', `calls-step-${field === price ? 'price' : 'title'}-error`)
+        // Link the field to its message, keeping any ids already there.
+        const described = (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean)
+        field.setAttribute('aria-describedby', [...described, node.getAttribute('id')].join(' '))
         if (error.getAttribute('class')) node.setAttribute('class', error.getAttribute('class'))
         fieldHost(field).appendChild(node)
         fieldMessages.set(field, node)
@@ -658,8 +662,14 @@
     // First check when the Starter leaves the field (blur does not bubble).
     root.addEventListener('focusout', (event) => {
       if (!watched(event.target)) return
-      checkedFields.add(event.target)
-      showFieldMessage(event.target)
+      const field = event.target
+      checkedFields.add(field)
+      showFieldMessage(field)
+      // The page's wf-validate.js handles the same focusout after this one and
+      // resets aria-invalid to false; mark the field again once it has run.
+      setTimeout(() => {
+        if (fieldMessages.has(field) && !fieldMessages.get(field).hidden) field.setAttribute('aria-invalid', 'true')
+      }, 0)
     })
     refresh()
     const free = services.find((service) => service.getAttribute('data-call-settings-service') === 'free')

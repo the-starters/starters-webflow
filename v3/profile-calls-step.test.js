@@ -1009,6 +1009,26 @@ test('Build Profile shows a price message under the field when the Starter leave
   assert.equal(page.priceInput.getAttribute('aria-invalid'), 'false')
 })
 
+test('Build Profile keeps the price marked invalid after wf-validate handles the same focusout, and links its message', async () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.priceInput.setAttribute('aria-describedby', 'price-help')
+  // The page's wf-validate.js listens on the form, above the step, and paints
+  // aria-invalid from its own rules after the step's focusout handler.
+  let top = page.root
+  while (top.parentElement) top = top.parentElement
+  top.addEventListener('focusout', (event) => event.target.setAttribute('aria-invalid', 'false'))
+  page.priceInput.value = '100.00'
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'true')
+  const note = fieldNote(page, 'price')
+  assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['price-help', note.getAttribute('id')])
+  page.priceInput.value = '100'
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'false')
+})
+
 test('Build Profile shows no field message before the Starter leaves the field', () => {
   const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
   page.priceInput.value = '1'
