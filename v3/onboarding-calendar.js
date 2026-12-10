@@ -77,6 +77,8 @@
   const REQUEST_TIMEOUT_MS = 20000
   const SAVE_ERROR = 'We couldn’t save your availability. Please try again.'
   const GOOGLE_ERROR = 'We couldn’t connect your Google Calendar. Please try again.'
+  // Hours saved, but Google sign-in could not start (grants/oauth/v3 #1456 failed).
+  const GOOGLE_START_ERROR = 'We couldn’t open Google sign-in. Please try again.'
   const HOURS_FIRST = 'Fix your hours above first.'
   const GOOGLE_TAKEN = 'This Google account is already connected to another Starter. Use a different Google account.'
   const GOOGLE_ACTIVE_CALLS =
@@ -561,8 +563,10 @@
           try { tab.opener = null } catch (_error) { /* ignore */ }
           state.busy = true
           editor.setStatus({ calendar: 'connecting' })
+          let hoursSaved = false
           try {
             await save(editor, root)
+            hoursSaved = true
             editor.setStatus({ hoursSaved: true })
             clearHoursDraft(root)
             const id = await memberId()
@@ -573,7 +577,7 @@
             tab.close()
             editor.setStatus({ calendar: 'disconnected' })
             warn('connect google failed', error && error.message)
-            showCalendarError(root, SAVE_ERROR)
+            showCalendarError(root, hoursSaved ? GOOGLE_START_ERROR : SAVE_ERROR)
           } finally {
             state.busy = false
           }
