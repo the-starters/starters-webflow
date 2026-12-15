@@ -34,7 +34,9 @@ From the repository root:
 
 ```sh
 # Full check (needs the four credential env vars)
-hq secrets exec --company the-starters -- node scripts/staging-messages-e2e.mjs
+hq secrets exec --company the-starters \
+  --only STAGING_STARTER_EMAIL,STAGING_STARTER_PASSWORD,STAGING_BRAND_EMAIL,STAGING_BRAND_PASSWORD \
+  -- node scripts/staging-messages-e2e.mjs
 node --env-file=../staging-qa/.env scripts/staging-messages-e2e.mjs
 
 # Canary only: one GET of /messages, no browser, no credentials
@@ -159,6 +161,7 @@ semver tag and an `@latest` purge first.
 | 2026-12-14 | `--canary-only` | 3 passed, exit 0. |
 | 2026-12-14 | `--smoke` | 5 passed, exit 0. |
 | 2026-12-14 | Full, no credentials | Two setup failures naming only the env vars, exit 2. |
+| 2026-12-14 | Full, through `hq secrets exec --only ...` | Did not start: `Secret not found` for `STAGING_STARTER_EMAIL`. |
 | 2026-12-14 | `curl -sS .../messages` | 200, no "Page not found", no "Application error", `talkjs-container` present. |
 
 ## Hand-off contract and adapter

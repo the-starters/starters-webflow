@@ -3,7 +3,9 @@
 // Google Chrome over the Chrome DevTools Protocol with Node's built-in
 // WebSocket and fetch, and only ever on https://the-starters-3-0.webflow.io.
 //
-//   hq secrets exec --company the-starters -- node scripts/staging-messages-e2e.mjs
+//   hq secrets exec --company the-starters \
+//     --only STAGING_STARTER_EMAIL,STAGING_STARTER_PASSWORD,STAGING_BRAND_EMAIL,STAGING_BRAND_PASSWORD \
+//     -- node scripts/staging-messages-e2e.mjs
 //   node --env-file=../staging-qa/.env scripts/staging-messages-e2e.mjs
 //   node scripts/staging-messages-e2e.mjs --canary-only
 //   node scripts/staging-messages-e2e.mjs --smoke
