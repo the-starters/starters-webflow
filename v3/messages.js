@@ -63,6 +63,14 @@
  * round-trip is refused on Safari and iOS, and refused silently. See
  * createIdentityController for the full reasoning and for what happens on the
  * rare click that beats its own prefetch.
+ *
+ * Call request row (US-004, staging only): for a Starter (talent) member on
+ * the exact hosts the-starters-3-0.webflow.io, localhost or 127.0.0.1, this
+ * module loads v3/call-request-adapter.js and v3/messages-call-request.js from
+ * the same jsDelivr ref as itself and installs the row after the mount. On
+ * every other host, and for every Brand, it requests neither file. Any failure
+ * there leaves the inbox as it is. Wiring:
+ * docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action-row-and-time-picker
  */
 ;(function () {
   'use strict'
@@ -86,6 +94,14 @@
       if (!src) return ''
       const value = new URL(src).searchParams.get('v') || ''
       return /^[0-9A-Za-z._-]{1,32}$/.test(value) ? value : ''
+    } catch {
+      return ''
+    }
+  })()
+  // This file's own URL, read while it executes, for the call request files.
+  const MESSAGES_SCRIPT_SRC = (function () {
+    try {
+      return (document.currentScript && document.currentScript.src) || ''
     } catch {
       return ''
     }
@@ -1029,6 +1045,132 @@
     await inbox.select(receipt.conversationId)
   }
 
+  /* --------------------------- call request row ---------------------------- */
+
+  // Staging only (US-004). Exact hosts, compared after lower-casing: the team
+  // cuts releases from main often, so this must stay off thestarters.com by
+  // itself. STARTERS_DEBUG plays no part.
+  const CALL_REQUEST_HOSTS = ['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1']
+  const CALL_REQUEST_LOAD_TIMEOUT_MS = 15000
+  const JSDELIVR_MESSAGES_PATH = /^\/gh\/the-starters\/starters-webflow@[A-Za-z0-9._-]+\/v3\/messages\.js$/
+
+  /**
+   * The folder this file was served from, when the call request files may
+   * load from it: jsDelivr's starters-webflow v3/ folder at the same ref (on
+   * staging that is @main), or this page's own server on localhost. '' means
+   * load nothing.
+   * @returns {string}
+   */
+  function callRequestScriptBase(scriptSrc, pageHostname) {
+    const host = String(pageHostname || '').toLowerCase()
+    if (CALL_REQUEST_HOSTS.indexOf(host) === -1) return ''
+    let url
+    try {
+      url = new URL(String(scriptSrc || ''))
+    } catch {
+      return ''
+    }
+    const fromJsDelivr =
+      url.protocol === 'https:' &&
+      url.hostname === 'cdn.jsdelivr.net' &&
+      JSDELIVR_MESSAGES_PATH.test(url.pathname)
+    const fromLocalhost =
+      host !== 'the-starters-3-0.webflow.io' &&
+      url.hostname === host &&
+      /\/messages\.js$/.test(url.pathname)
+    if (!fromJsDelivr && !fromLocalhost) return ''
+    return url.origin + url.pathname.replace(/messages\.js$/, '')
+  }
+
+  function loadCallRequestScript(base, file, ready) {
+    if (ready()) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script')
+      let settled = false
+      let timer = null
+      const finish = (error) => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        if (error) reject(error)
+        else resolve()
+      }
+      timer = window.setTimeout(() => {
+        finish(new Error(file + ' did not load in time'))
+      }, CALL_REQUEST_LOAD_TIMEOUT_MS)
+      script.async = true
+      script.src = base + file
+      script.dataset.startersCallRequest = 'true'
+      script.onload = () => {
+        finish(ready() ? null : new Error(file + ' is invalid'))
+      }
+      script.onerror = () => {
+        finish(new Error(file + ' failed to load'))
+      }
+      document.head.appendChild(script)
+    })
+  }
+
+  /**
+   * Start downloading the call request files for a Starter on a staging host,
+   * before TalkJS is ready. Returns the download, or null when nothing loads.
+   * @returns {Promise|null}
+   */
+  function prepareCallRequest(member) {
+    if (roleFamily(member) !== 'talent') return null
+    const base = callRequestScriptBase(
+      MESSAGES_SCRIPT_SRC,
+      window.location && window.location.hostname,
+    )
+    if (!base) return null
+    const loading = Promise.all([
+      loadCallRequestScript(base, 'call-request-adapter.js', () =>
+        Boolean(
+          window.StartersCallRequestAdapter &&
+            typeof window.StartersCallRequestAdapter.create === 'function',
+        ),
+      ),
+      loadCallRequestScript(base, 'messages-call-request.js', () =>
+        Boolean(
+          window.StartersMessagesCallRequest &&
+            typeof window.StartersMessagesCallRequest.install === 'function',
+        ),
+      ),
+    ])
+    loading.catch(() => {})
+    return loading
+  }
+
+  /**
+   * Record the latest conversation selection from before the mount (the row
+   * may load after TalkJS selected one), and return the function that
+   * installs the row once the inbox is mounted. Never throws and never
+   * rejects: a failure only warns on staging.
+   */
+  function watchCallRequest(loading, inbox) {
+    if (!loading) return function () {}
+    let latest = null
+    try {
+      if (typeof inbox.onConversationSelected === 'function') {
+        inbox.onConversationSelected((event) => {
+          latest = event
+        })
+      }
+    } catch (error) {}
+    return function startCallRequest(context) {
+      loading
+        .then(() => {
+          if (!context.isCurrent()) return
+          window.StartersMessagesCallRequest.install(
+            Object.assign({ inbox, selection: () => latest }, context),
+          )
+        })
+        .catch((error) => {
+          warn('The call request row did not start', error)
+        })
+    }
+  }
+
   async function mountMessages() {
     const openingGeneration = ++messagesGeneration
     const container = document.getElementById('talkjs-container')
@@ -1045,6 +1187,7 @@
         return
       }
 
+      const callRequestLoad = prepareCallRequest(member)
       const Talk = await waitForTalkJs()
       const me = new Talk.User(talkUserFields(member))
       const sessionOwner = await waitForTalkJsSessionOwner()
@@ -1069,9 +1212,16 @@
       const calls = window.StartersMessagesCalls && window.StartersMessagesCalls.install({
         inbox, member, container, identity,
       })
+      const startCallRequest = watchCallRequest(callRequestLoad, inbox)
       await inbox.mount(container)
       if (messagesGeneration !== openingGeneration) return
       clearTalkJsRecoveryReload()
+      startCallRequest({
+        session,
+        member,
+        container,
+        isCurrent: () => messagesGeneration === openingGeneration,
+      })
 
       // Contact sharing reminder (v3/contact-reminder.js, loaded from Webflow Head code). Optional: no-op when absent.
       if (typeof window.attachContactReminder === 'function') {

@@ -12,8 +12,9 @@ Install steps and staging checks live in the
 ## Status
 
 - Contract version 1, written in US-002 on 2026-12-15.
-- The adapter is built and unit tested, in client mode. `/messages` does not
-  load it yet; US-004 (Starter row) and US-006 (card buttons) do that.
+- The adapter is built and unit tested, in client mode. Since US-004,
+  `/messages` loads it for Starters on the staging site with the Starter row;
+  US-006 (card buttons) loads it for the card.
 - JP's endpoints do not exist yet. Until they do, client mode posts open cards
   on staging and every other write answers `backend_not_connected`.
 - No card has been sent live yet. The first live send (US-002 e2e test 1)

@@ -18,12 +18,18 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   read it back with `call_request` custom data (22 of 22).
 - The Xano endpoint that reads the agreed call time exists on staging
   (US-003) and passes live: 25 of 26 test chats, median 1.6 s, and the
-  `--read-time` check (21 of 21). No page calls it yet; see
+  `--read-time` check (21 of 21). See
   [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time).
+- The Starter's call request row (US-004) is built and unit tested, and it
+  passes live on staging with this branch's code served by the checker
+  (`--local-code --call-request-row`, 29 of 29 on 2026-12-15). Staging serves
+  it only after the merge and a jsDelivr `@main` purge. See
+  [Starter action row and time picker](#starter-action-row-and-time-picker).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15; thestarters.com still loads releases (see
   [How staging loads Messages](#how-staging-loads-messages)).
-  Nothing else in this guide is built or installed in Webflow yet.
+  Nothing else in this guide is installed in Webflow, and US-004 needs no
+  Webflow change.
 - The signed-in part of the check needs a saved session for each role. The
   owner makes them once with `--sign-in` (see [Saved sessions](#saved-sessions)).
 - Sections marked "Filled in by" are placeholders for later stories.
@@ -40,9 +46,12 @@ the Chrome DevTools Protocol. It only ever opens
 `https://the-starters-3-0.webflow.io` and refuses any other host. It never
 reads, stores, or handles a password. It sends no message, except in
 `--send-test-card`, which sends one call request card and runs only with the
-owner's go (see [Live send check](#live-send-check-owner-go-needed)), and
+owner's go (see [Live send check](#live-send-check-owner-go-needed)),
 `--seed-thursday-5pm`, which sends the two owner-approved chat messages once
-(see [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once)).
+(see [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once)),
+and `--send-suggested-request`, which sends one call request card through the
+Starter's row and runs only with the owner's go (see
+[Suggested send check](#suggested-send-check-owner-go-needed)).
 
 ### Run it
 
@@ -85,6 +94,17 @@ node scripts/staging-messages-e2e.mjs --read-time
 # See "Thursday 5pm live scenario" below.
 node scripts/staging-messages-e2e.mjs --seed-thursday-5pm
 node scripts/staging-messages-e2e.mjs --read-time --expect-thursday-5pm
+
+# US-004: the full check, then the Starter's call request row and no row for
+# the Brand. Sends nothing (read-time may make one OpenAI call on Xano).
+# --local-code serves this checkout's Messages files in the checker's own
+# Chrome, so a branch runs on staging before it is merged.
+node scripts/staging-messages-e2e.mjs --local-code --call-request-row
+node scripts/staging-messages-e2e.mjs --call-request-row      # after merge + purge
+
+# Owner's go only: the row check, then SENDS ONE call request card through the
+# row's own buttons (US-004 e2e 3; see "Suggested send check" below)
+node scripts/staging-messages-e2e.mjs --local-code --send-suggested-request
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -187,6 +207,9 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--read-time` | The full check, then, in the Starter's page with its own Xano bearer, calls the US-003 read-time endpoint for the shared conversation twice and for a made-up conversation id once. Sends no message. The first call may make one OpenAI call on Xano and add one `call_time_read` row. See [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time). | All of the full check, plus `starter: read-time answers 200 with a valid status for the shared conversation`, `starter: read-time answers again from the cache` (same status and start time), `starter: read-time refuses a made-up conversation with 403`. |
 | `--read-time --expect-thursday-5pm` | `--read-time`, plus: before the calls, reads when the Starter's Thursday seed message was sent; the two shared-conversation calls send the page's timezone as both `starter_tz` and `brand_tz`; and the first answer must be `agreed` for the coming Thursday 17:00. Sends no message. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of `--read-time`, plus `starter: the Thursday seed messages are in the conversation` and `starter: read-time answers agreed for the coming Thursday 5pm`. |
 | `--seed-thursday-5pm` | Owner-approved, once. The full check, then sends two chat messages: the test Starter's question, then the test Brand's reply, each read back. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of the full check, plus `starter: Thursday seed message sent`, `starter: Thursday seed message shows in the conversation`, `brand: the Starter's Thursday seed message shows for the Brand`, `brand: Thursday seed message sent`, `brand: Thursday seed message shows in the conversation`. |
+| `--local-code` | Goes with the full check, `--call-request-row` or `--send-suggested-request`. In the checker's own Chrome only, DevTools Fetch interception serves this checkout's `v3/messages.js`, `messages-calls.js`, `messages-call-request.js` and `call-request-adapter.js` in place of `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/<file>` (any query). Only those four URLs are paused; nothing else is intercepted or changed. | `setup: local code files`, and per role `<role>: this checkout's Messages code served` (the Starter's page loads all four, the Brand's page only the two Messages files). |
+| `--call-request-row` | US-004 e2e 1, 2 and 4. The full check, then on the Starter's page: the row, its suggestion and timing, the read-time count from DevTools Network events, and the picker (opened through the row's own button, then closed); on the Brand's page, after 10 s: no row and no read-time call. Sends nothing; the first read-time call may make one OpenAI call on Xano. See [Staging check of the row](#staging-check-of-the-row). | All of the full check, plus `starter: the Thursday seed messages are in the conversation`, `starter: call request row shows`, `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: read-time called once on open, then not again without a new message`, `starter: the picker opens with the suggested time, ready to send`, `brand: no call request row`, `brand: no read-time call`. |
+| `--send-suggested-request` | Owner's go only. US-004 e2e 3. `--call-request-row`, then sends the suggested time once through the picker's own Send button. See [Suggested send check](#suggested-send-check-owner-go-needed). | All of `--call-request-row`, plus `starter: suggested request sent through the row`, `starter: the row shows Request sent for the suggested time`, `starter: the sent card is the newest open card at the suggested time`. |
 
 ### Output and exit codes
 
@@ -220,10 +243,14 @@ profiles, never a saved session.
 - Read Memberstack anywhere but the staging origin. From the member it keeps
   only the id and each plan's id and status.
 - Type into the TalkJS composer or send a message, DM, or notification. The
-  two exceptions are `--send-test-card`, which sends exactly one call request
-  card through the adapter, and `--seed-thursday-5pm`, which sends the two
-  owner-approved chat messages; neither uses the composer.
+  three exceptions are `--send-test-card`, which sends exactly one call request
+  card through the adapter, `--seed-thursday-5pm`, which sends the two
+  owner-approved chat messages, and `--send-suggested-request`, which sends
+  one call request card through the row's own Send button; none uses the
+  composer.
 - Open any host other than `the-starters-3-0.webflow.io`, or touch production.
+  `--local-code` only changes what this checker's own Chrome receives for four
+  jsDelivr URLs; it changes nothing that anyone else loads.
 - Create Memberstack accounts.
 
 ### What it can change on staging
@@ -237,6 +264,10 @@ the two test members the first time. No message is sent, except the one card
 sends. `--read-time` also asks Xano to read the shared
 conversation's time: that can make one OpenAI call and add one row to Xano's
 `call_time_read` table (a repeat run with no new message is served from it).
+The Starter's row does the same once per page load with the US-004 code
+(`--call-request-row`, or any Starter visit once it is on `main`), and its
+picker reads the Starter's own Free and Paid Call settings. A row check leaves
+the first-time tip as it was (it never presses Got it) and dismisses nothing.
 
 ### How staging loads Messages
 
@@ -269,9 +300,13 @@ host. A small inline script writes the two Messages script tags:
 - **Rollback.** The HQ operator keeps a copy of the head code from before the
   switch (`messages-head-before-staging-switch-2026-12-15.html`). Paste it
   back into the Messages page head and publish to staging.
-- **New files on Messages.** A later story that loads another file on
-  `/messages` (the adapter, for example) adds it to the switch, so staging
-  and live load it from the same ref as the rest.
+- **New files on Messages.** A file that only `v3/messages.js` needs can be
+  loaded by `messages.js` itself from the folder it was served from (its own
+  `document.currentScript.src`), so it follows the same ref with no Webflow
+  change. US-004 loads the adapter and the Starter row that way, and only on
+  the staging site (see
+  [Starter action row and time picker](#starter-action-row-and-time-picker)).
+  A file the page head must load itself goes into the switch instead.
 
 **Host gate rule for later stories.** The team cuts releases (`@latest`) from
 `main` often, so anything merged to `main` can reach thestarters.com soon
@@ -302,6 +337,9 @@ Live runs on staging with the owner, 2026-12-15:
 | US-003 review, after adding `--seed-thursday-5pm` and `--expect-thursday-5pm` (neither run): `--canary-only`, full, `--read-time` | 3, 18 and 21 passed, exit 0 each. `--read-time` answered `none` from the cache both times, so no OpenAI call. No checker Chrome left running. No message sent. |
 | `--seed-thursday-5pm` (owner's go, once) | 23 passed, 0 failed, exit 0. The Starter's and the Brand's messages were each sent once from their own page and show for both people. |
 | `--read-time --expect-thursday-5pm` | 23 passed, 0 failed, exit 0. `agreed` for the coming Thursday 17:00 in the Starter's timezone, then the same answer from the cache; made-up conversation 403. |
+| US-004 `--local-code --call-request-row` (this branch, before merge) | First run: 26 passed, 3 failed. The row showed as a TalkJS panel, but the suggestion never reached it and the checker could not read it. The likely cause: TalkJS loaded the panel page a second time and the row only answered the first load. Fixed so the newest load wins (unit tested). The second run, before that fix, already passed 29 of 29; every run since has passed 29 of 29 (five more, the last on the final code): TalkJS panel, the agreed Thursday 5pm suggested 2.8 to 3.6 s after the inbox mount, one read-time call on open and none in the 6 s after, picker set to Thursday 17:00 with Send on (call types `free`), and no row and no read-time call for the Brand. No message sent. |
+| US-004 overlay, forced by hand for one run (not committed) | 29 passed, 0 failed with the panel switched off in the local file: the row drawn over the chat, suggestion after 2.3 s. Screenshots of both looked right after two layout fixes (the panel frame is wider than TalkJS shows it, so the row now fits itself to the visible width; the overlay, picker and tip sit in the chat column on the right). |
+| US-004 `--canary-only`, full (deployed `@main`, without the row) | 3 and 18 passed, exit 0 each. |
 
 ## Hand-off contract and adapter
 
@@ -312,9 +350,10 @@ and the book and decline browser events. Every call request write the front
 end makes goes through
 [`v3/call-request-adapter.js`](../../v3/call-request-adapter.js).
 
-- **Status:** built and unit tested. Not loaded by `/messages` yet; US-004 (the
-  Starter row) and US-006 (the card buttons) load it. JP's endpoints do not
-  exist yet, so the adapter is in client mode. No card has been sent live.
+- **Status:** built and unit tested. Since US-004, `/messages` loads it for
+  Starters on the staging site (with the row); US-006 adds it for the card
+  buttons. JP's endpoints do not exist yet, so the adapter is in client mode.
+  One test card was sent live by `--send-test-card` (below).
 - **Mode:** `CALL_REQUEST_MODE` at the top of the adapter is the only switch.
   `'client'` posts an open card as the Starter through the TalkJS session, on
   the staging site and localhost only, and writes nothing else. `'server'`
@@ -407,7 +446,8 @@ cached, and OpenAI reads stop at 2,000 a day.
 - **Status:** built and live on staging since 2026-12-15, in a new Xano group
   ("Call Request AI (staging)") apart from JP's booking group. Locked to
   test members on the staging site. 25 of 26 test chats right through the
-  endpoint, median 1.6 s. No page calls it yet; US-004 does.
+  endpoint, median 1.6 s. The Starter's row (US-004) calls it; see
+  [When read-time runs](#when-read-time-runs).
 - **Contract** (what US-004 sends and gets back, statuses, reason codes,
   errors): [`v3/call-request-ai-contract.md`](../../v3/call-request-ai-contract.md).
 - **Xano guide** (where it lives, the lock, the cache, the cap, the eval
@@ -485,7 +525,214 @@ new year). A miss prints only how many hours off the answer was.
 
 ## Starter action row and time picker
 
-Filled in by US-004.
+The Starter's "Send call request" row above the message box (US-004), in
+[`v3/messages-call-request.js`](../../v3/messages-call-request.js). It
+suggests the time the two people agreed on and sends it in two clicks:
+Send call request, then Send to the Brand.
+
+- **Status:** built and unit tested. Passes live on staging with this
+  branch's code (`--local-code --call-request-row`, 29 of 29). Staging serves
+  it once the branch is merged to `main` and jsDelivr `@main` is purged. The
+  live send (e2e 3) waits for the owner's go; see
+  [Suggested send check](#suggested-send-check-owner-go-needed).
+- **Staging only.** Nothing here runs on thestarters.com, and nothing there
+  even downloads it (below).
+
+### What loads where
+
+- [`v3/messages.js`](../../v3/messages.js) decides, after the Memberstack
+  lookup: only a **Starter** (the `talent` plan family) on the exact hosts
+  `the-starters-3-0.webflow.io`, `localhost` or `127.0.0.1` (lower-cased, not
+  a pattern; `window.STARTERS_DEBUG` cannot widen it) gets the row. For
+  everyone else, Brands included and every other host, `messages.js`
+  requests neither file.
+- It loads `v3/call-request-adapter.js` and `v3/messages-call-request.js` from
+  the folder `messages.js` itself was served from, read from its own
+  `document.currentScript.src` while it runs: jsDelivr
+  `gh/the-starters/starters-webflow@<ref>/v3/` (staging serves `@main`), or
+  the page's own server on localhost. Any other source loads nothing. No
+  Webflow change is needed.
+- The download starts during the TalkJS start-up. `messages.js` records the
+  conversation TalkJS selects before the row arrives, then calls
+  `StartersMessagesCallRequest.install({ inbox, session, member, container,
+  selection, isCurrent })` once the inbox is mounted. A remount replaces the
+  row; a stale mount never installs it.
+- **Failure leaves Messages alone.** A file that fails or takes more than
+  15 s, or an install that throws, only logs a staging console warning. The
+  inbox, deep links and the Schedule a call button work as before.
+  `v3/messages.test.js` covers each case.
+
+### The row: TalkJS panel, or drawn over the chat
+
+- **Panel.** The row is one TalkJS HTML panel (`inbox.createHtmlPanel`,
+  56 px high, for every conversation), shown while a two-person conversation
+  is selected and hidden otherwise. Its URL is a self-contained `data:` page
+  (the staging test's row). The panel page and this page talk through
+  `postMessage` with a random per-page nonce: the panel says `ready`, reports
+  each view it drew, and passes the Starter's clicks up; only the newest panel
+  page that said `ready` counts, because TalkJS can load it again.
+- **Panel finding (2026-12-15).** TalkJS accepts the `data:` URL: the panel
+  showed on staging and said ready about 3 s after the inbox mounted. No
+  same-origin page and no new Webflow page are needed. One catch: the 3.0
+  theme's panel padding gives the panel frame about 48 px more width than
+  TalkJS shows, which hid the row's dismiss button. The panel page measures
+  what is really on screen (`IntersectionObserver`) and fits the row to it;
+  the theme stays as it is.
+- **Overlay fallback.** If the panel has not said `ready` 8 seconds after it
+  was created, or TalkJS refuses it, the same row is drawn by this page over
+  the chat, inside `#talkjs-container` (set to `position: relative` if it was
+  static): a floating bar in the chat column, right above the message box,
+  or full width when the inbox is one column (under 645 px).
+- **States** (mockup "Button states"): the plain **Send call request** pill;
+  the **suggestion** (the time, Send call request, and x to dismiss;
+  "Not agreed yet" when read-time says `proposed`); **Request sent for**
+  the open request's time, with **Change** and **Cancel**.
+- **Picker** (drawn over the chat; a bottom sheet in one-column inboxes):
+  date and time in the Starter's timezone, "Brand sees ..." when the Brand's
+  timezone differs, and **Send to `<Brand's name>`**. Send calls
+  `adapter.send` (Change calls `adapter.change`, Cancel asks first, then
+  calls `adapter.cancel`) and shows the adapter's reason inline, for example
+  `calendar_clash` or `too_soon`. Esc, the scrim or x closes it. In client
+  mode, Change and Cancel show "This goes live when the booking backend is
+  connected." The picker checks no calendar itself: that is JP's send
+  endpoint.
+- **First-time tip** (mockup Q6): "New: send a call request", shown once per
+  member above the row (`localStorage`
+  `starters:call-request:tip-seen:<member id>`), until Got it or the first
+  sent request.
+- **Dismissed times** (mockup Q7): the x keeps that time hidden, across
+  reloads, until a newer message brings a different time (`localStorage`
+  `starters:call-request:dismissed:<conversation id>`, the last 20 times).
+
+### When read-time runs
+
+The row reads the selected conversation through the page's TalkJS session
+(`session.conversation(id).subscribeMessages`). Chat messages are the
+members' own messages: system messages and `call_request` cards do not count.
+
+- **The gate** (the staging test's `CallTime.mentionsTime` and
+  `CallAi.gate`): each new chat message goes through a loose time-talk check
+  (days, dates, clock times, "how about 5", call, meet, schedule, "that
+  works", timezones; "good morning" does not count). read-time runs only when
+  a new message passes it, or for the 3 messages after a read found a time,
+  so "yes, works for me" is still read. A message with no day or time makes
+  no call.
+- Opening a conversation counts its loaded messages as new, so a chat that
+  talks about time gets one read on open (usually answered from Xano's cache,
+  so no OpenAI call). Coming back to a conversation reads only what arrived
+  since. One read at a time per conversation; messages that arrive meanwhile
+  get their own check after it.
+- The call follows the [AI contract](../../v3/call-request-ai-contract.md):
+  `POST` `api:2PphXxRT/talkjs/call-request/read-time/v3` with the page's Xano
+  bearer (`window.getXanoAuthToken`; one retry with a fresh bearer on 401),
+  `conversation_id`, `starter_tz` (the browser's timezone) and `brand_tz`
+  (the Starter's too, see below). It gives up after 20 s.
+
+### The suggestion
+
+- `agreed` or `proposed` from read-time is the suggestion. `none` with the
+  model's own reason means no time: no suggestion.
+- **Fallback to the text match** (the staging test's `CallTime.spot`): on any
+  failure (network, timeout, any HTTP error, no bearer, a malformed answer)
+  and on the "did not read" codes `ai_unavailable`, `switched_off`,
+  `cap_reached`, `ai_error`, `ai_refused` and `ai_bad_answer`, the row
+  suggests the newest date and time in the last 6 chat messages, each read in
+  its sender's timezone. The chat is never blocked or told about it.
+- The time shows in the Starter's timezone. It is not shown when it is past,
+  dismissed, or the open request's own time.
+- **Open request.** The newest card this Starter sent that is `open` and
+  still bookable (`closesUtc` ahead), or the request just sent from this page.
+  The row shows Request sent for it, unless the chat moved on: when the
+  message that settled the suggestion (the AI's quote matched to a message,
+  or else the newest message at the read) is newer than the card and names a
+  different time, the row suggests that time again. Sending it is a new
+  `send`: JP's `send` marks the old request `replaced`; client mode cannot,
+  so the old card stays open (a client mode limit in the
+  [contract](MESSAGES-CALL-REQUEST-CONTRACT.md#client-mode-limits)).
+
+### Data sources: the Brand's timezone and the call types
+
+- **`callTypes`**: the Starter's own settings, read with their Xano bearer
+  when the picker first opens: `GET api:tCpV3oqd/starter/free-call-settings/get/v3`
+  and `GET api:tCpV3oqd/starter/paid-call-settings/get/v3` (Xano #5673 and
+  #2924, read only, Origin-locked to the staging site for test members). A
+  type is offered when its `readiness.bookable` is true. With neither, the
+  picker shows the adapter's `no_call_types` text, or `calendar_not_connected`
+  when no calendar is connected, and Send stays off; a failed read shows
+  `unavailable` and is tried again next time the picker opens. JP's `send`
+  takes the types from the settings itself, so in server mode this list is
+  only a hint.
+- **`brandTz`**: no existing source holds a Brand's timezone. Checked
+  read-only on 2026-12-15: `user_v3`, `brands_v3`, the legacy `brands` table,
+  the booking tables (`nylas_bookings_v3` and the booking command and outbox
+  tables), the Brand's Memberstack fields and TalkJS user data. The fallback:
+  the IANA timezone read-time answers with when it differs from the
+  Starter's (the zone the time was meant in, for example "9am EST"), else
+  the Starter's own. read-time gets the Starter's timezone as `brand_tz`.
+  This is an open issue for the owner and JP: storing the Brand's browser
+  timezone (for example at sign-in) would let read-time read the Brand's
+  "5pm" in the Brand's zone and the card show the Brand's time.
+
+### Never
+
+- Sends a TalkJS message or card itself: the only write is the adapter's,
+  after the Starter presses Send.
+- Sends PostHog events (US-007 adds them).
+- Calls a booking endpoint, checks a calendar or applies a notice rule (JP's).
+- Logs ids, times or message text: staging console lines name codes only.
+
+### Staging check of the row
+
+`node scripts/staging-messages-e2e.mjs --local-code --call-request-row` (see
+[Modes](#modes)) proves the US-004 e2e tests that send nothing:
+
+| e2e test | Checks |
+| --- | --- |
+| 1. The Brand accepted Thursday 5pm: the row suggests it within 5 s | `starter: call request row suggests the agreed Thursday 5pm` (read from the panel page itself through DevTools, or from the overlay) and `starter: the suggestion shows within 5 s of the inbox mount` (the row's first suggestion against the probe's mount time, both `performance.now()`). The expected label is worked out by the checker from when the Starter's seed message was sent, as in `--expect-thursday-5pm`. |
+| 2. A message with no day or time makes no read-time call | `starter: read-time called once on open, then not again without a new message` (DevTools Network events: one POST for the shared conversation, none in the 6 s after the suggestion). A new message cannot be sent without the owner's go, so the "new message without a time" case itself is covered by `v3/messages-call-request.test.js`. |
+| 3. Sending the suggested time shows Request sent for | `--send-suggested-request`, owner's go only (below). The row check already opens the picker through the row's own button and checks it is set to the suggested time with Send on. |
+| 4. A Brand opens the same chat: no row | `brand: no call request row` (no request for `messages-call-request.js`, no script tag, no row code, no row on the page after 10 s) and `brand: no read-time call`. |
+
+The checker reads the panel by attaching DevTools to the page's frames and
+running fixed source in an isolated world of the panel page, and presses the
+row's buttons the same way, so it uses the row exactly as a person would. It
+prints `PASS`/`FAIL` lines with fixed labels only: never ids, names, chat
+text or bearer tokens. After the merge, purge jsDelivr `@main` for
+`v3/messages.js`, `v3/messages-call-request.js` and
+`v3/call-request-adapter.js`, then run `--call-request-row` without
+`--local-code`.
+
+Unit tests: `node --test v3/messages-call-request.test.js v3/messages.test.js`
+(the gate, the text match, read-time answers and fallbacks, the panel page,
+the 8 s fallback, the picker and adapter reasons, dismissals, the tip, and
+the staging-only loading in `messages.js`).
+
+### Suggested send check (owner go needed)
+
+US-004 e2e 3. One command, with the saved sessions:
+
+```sh
+node scripts/staging-messages-e2e.mjs --local-code --send-suggested-request
+```
+
+**What it sends.** One open call request card, as the test Starter, in the
+shared staging conversation, for the suggested Thursday 17:00 (the
+Starter's timezone), with the call types the Starter offers. **TalkJS may
+email or notify the test Brand.** Client mode cannot edit or delete it
+afterwards.
+
+**When.** Before 15:00 on Thursday 17 December 2026 in the Starter's
+timezone: client mode closes a request 2 hours before it starts, and after
+Thursday 17:00 the agreed time has passed and the row stops suggesting it.
+
+**How it runs.** All of `--call-request-row`. Then, only if the row suggests
+exactly the expected Thursday 17:00 and the picker is set to it with Send on,
+it presses the picker's own Send button once (the page refuses a second
+press) and checks the row switches to Request sent for that time, in the
+row's state and on screen, and that the newest card in the conversation is
+open at that time. It is never retried: if it fails after the press, look at
+the conversation before running again. Record the result in the
+[Verification log](#verification-log), with no ids or message text.
 
 ## Call request card
 
