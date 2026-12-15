@@ -20,10 +20,13 @@ writes nothing but its own table.
   to end (see [Verification log](#verification-log)). The target was 24 of 26
   and under 3 s.
 - No page calls it yet. US-004 (the Starter row) does, through the contract.
-- The "Thursday 5pm" live scenario (a real staging chat where the Brand
-  accepts a time) is owner-approved, once: `--seed-thursday-5pm` sends the
-  two messages and `--read-time --expect-thursday-5pm` checks the answer. See
+- The "Thursday 5pm" live scenario passed on 2026-12-15 with the owner's go:
+  `--seed-thursday-5pm` sent the two messages once and
+  `--read-time --expect-thursday-5pm` got `agreed` for the coming Thursday
+  17:00, then the same answer from the cache. See
   [Thursday 5pm live scenario](MESSAGES-CALL-REQUEST-WIRING.md#thursday-5pm-live-scenario-owner-approved-once).
+- The owner confirmed on 2026-12-15 that the key belongs to an OpenAI project
+  with a $25 monthly budget.
 
 ## Where it lives
 
@@ -149,8 +152,8 @@ To stop only the spending, delete `OPENAI_API_KEY`: reads then answer
 4. In Xano workspace 2, **Settings > Environment Variables**, add it as
    `OPENAI_API_KEY`.
 
-Step 4 was done on 2026-12-15. Steps 1 to 3 are the owner's; the key Xano
-holds should belong to that $25 project. At about $0.0001 per read the cap of
+All four steps were done by the owner on 2026-12-15: the key Xano holds
+belongs to an OpenAI project with a $25 monthly budget. At about $0.0001 per read the cap of
 2,000 reads a day is about $6 a month at most.
 
 ## Checks
@@ -213,6 +216,8 @@ Xano bearer (`window.getXanoAuthToken`), so the browser sends the staging
 | No bearer | 401. |
 | Earlier, while building | One accidental OpenAI call from the eval endpoint: a zero cap override was read as no override (Xano's loose `0 == null`). Fixed with `is_null`; the cap check then passed. |
 | Review | `daily_cap_override` above 2,000 used to replace the cap, so the eval key could lift the shared daily cap. The eval endpoint now uses it only when it is lower than 2,000. `run-endpoint.mjs --checks` afterwards: 5 of 5, no OpenAI call. |
+| `--seed-thursday-5pm` (owner's go, once) | 23 of 23, exit 0. Both messages sent, each from its own role's page, and each shows for both people. |
+| `--read-time --expect-thursday-5pm` | 23 of 23, exit 0. First read `agreed` for the coming Thursday 17:00 in the Starter's timezone, second read the same answer from the cache, made-up id 403. |
 
 ## Rollback
 

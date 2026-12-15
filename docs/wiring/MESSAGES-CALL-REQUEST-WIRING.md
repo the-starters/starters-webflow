@@ -300,6 +300,8 @@ Live runs on staging with the owner, 2026-12-15:
 | `--send-test-card` (owner's go) | 22 passed, 0 failed, exit 0. One card sent as the test Starter; the Starter and the Brand both read it back as the newest card with `type` `call_request` and `status` `open`. |
 | US-003 `--read-time` | 21 passed, 0 failed, exit 0. The shared conversation answered `none` (no chat message to read; the test card is skipped), the second call was cached, the made-up conversation got 403. One OpenAI call on Xano, no message sent. |
 | US-003 review, after adding `--seed-thursday-5pm` and `--expect-thursday-5pm` (neither run): `--canary-only`, full, `--read-time` | 3, 18 and 21 passed, exit 0 each. `--read-time` answered `none` from the cache both times, so no OpenAI call. No checker Chrome left running. No message sent. |
+| `--seed-thursday-5pm` (owner's go, once) | 23 passed, 0 failed, exit 0. The Starter's and the Brand's messages were each sent once from their own page and show for both people. |
+| `--read-time --expect-thursday-5pm` | 23 passed, 0 failed, exit 0. `agreed` for the coming Thursday 17:00 in the Starter's timezone, then the same answer from the cache; made-up conversation 403. |
 
 ## Hand-off contract and adapter
 
