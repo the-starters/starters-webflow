@@ -117,8 +117,8 @@ every field name above except these:
 
 ## Can the browser post the card?
 
-Yes, by the TalkJS docs and the SDK source. It is not proven live yet (see the
-end of this section). The TalkJS Classic SDK accepts custom data on a message
+Yes. The TalkJS docs and the SDK source said so, and a live send on staging on
+2026-12-15 proved it (see the end of this section). The TalkJS Classic SDK accepts custom data on a message
 the browser sends, with browser conversation synchronization off, in an
 existing conversation that Xano owns. Evidence, gathered on 2026-12-15 without
 sending anything:
@@ -160,14 +160,15 @@ So client mode posts the card through
 `session.getOrCreateConversation(id).sendMessage(text, { custom })` on an older
 SDK. It needs no staging-only Xano helper.
 
-What is not proven yet: a live send. US-002 e2e test 1 is that proof
-(`node scripts/staging-messages-e2e.mjs --send-test-card`, run only with the
-owner's go; see the
-[wiring guide](MESSAGES-CALL-REQUEST-WIRING.md#live-send-check-owner-go-needed)).
-If it shows the message without its custom data, or TalkJS refuses it, client
-mode switches to a staging-only Xano endpoint that posts the card through the
-TalkJS REST API, taking the same body as `send` below. That endpoint would be
-a follow-up for US-003 and US-005, and this section would say so.
+Proven live on 2026-12-15 with the owner's go. US-002 e2e test 1
+(`node scripts/staging-messages-e2e.mjs --send-test-card`; see the
+[wiring guide](MESSAGES-CALL-REQUEST-WIRING.md#live-send-check-owner-go-needed))
+sent one card as the test Starter in client mode. The Starter and the Brand
+both read it back as the newest card with `type` `call_request` and `status`
+`open`, so TalkJS kept the custom data. No staging-only Xano helper is needed.
+If TalkJS ever starts dropping or refusing browser custom data, client mode
+would switch to a staging-only Xano endpoint that posts the card through the
+TalkJS REST API, taking the same body as `send` below.
 
 ### Custom data from a browser is not trusted
 

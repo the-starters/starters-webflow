@@ -13,9 +13,9 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
 - The staging check below exists and passes live on staging, signed-in part
   included (18 of 18 on 2026-12-15; see the [Verification log](#verification-log)).
 - The hand-off contract and the call request adapter exist and are unit
-  tested (US-002), but `/messages` does not load the adapter yet. The live
-  send check for it (`--send-test-card`) is built and waits for the owner's
-  go.
+  tested (US-002), but `/messages` does not load the adapter yet. Client mode
+  is proven live: `--send-test-card` sent one card on 2026-12-15 and both roles
+  read it back with `call_request` custom data (22 of 22).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15; thestarters.com still loads releases (see
   [How staging loads Messages](#how-staging-loads-messages)).
@@ -270,6 +270,7 @@ Live runs on staging with the owner, 2026-12-15:
 | After review fixes: `--canary-only`, `--smoke`, full | 3, 5 and 18 passed, exit 0 each. No checker Chrome left running. |
 | Staging switch published (owner's go) | Staging served the switch. Run for each host, it picks `@main` on the staging site and `@latest` on thestarters.com and www.thestarters.com. Full check afterwards: 18 passed, exit 0. The live page was unchanged. |
 | US-002 review, after adding `--send-test-card` (not run): `--canary-only`, full | 3 and 18 passed, exit 0 each. No checker Chrome left running. No message sent. |
+| `--send-test-card` (owner's go) | 22 passed, 0 failed, exit 0. One card sent as the test Starter; the Starter and the Brand both read it back as the newest card with `type` `call_request` and `status` `open`. |
 
 ## Hand-off contract and adapter
 
@@ -297,7 +298,7 @@ end makes goes through
   carry custom data while browser conversation synchronization is off. The
   evidence is in
   [Can the browser post the card?](MESSAGES-CALL-REQUEST-CONTRACT.md#can-the-browser-post-the-card).
-  It is not proven live yet; the live send below is the proof.
+  Proven live on 2026-12-15 by the live send below (22 of 22).
 - **Tests:** `node --test v3/call-request-adapter.test.js`. They cover server
   mode against a stubbed endpoint, the book and decline events, client mode
   with a stand-in TalkJS session, the mode switch, input checks and error
