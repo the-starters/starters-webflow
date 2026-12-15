@@ -5384,6 +5384,28 @@ empty Messages footer for Brands that need the Hire payment-method dialog.
 Native dialog guest fields are optional; the shared booking details step supplies
 generated guest entry when no authored guest tree is present.
 
+### Call request adapter
+
+`call-request-adapter.js` is the one place the Messages call request front end
+writes through: the Starter sends, changes or cancels a call request, and the
+Brand books or declines one from the card. `CALL_REQUEST_MODE` at the top of
+the file is the only switch. `'client'` (staging, until JP's booking backend
+exists) posts an open card as the Starter through the page's TalkJS session,
+on the staging site and localhost only, and writes nothing else. `'server'`
+calls JP's endpoints. Book and decline raise the cancelable window events
+`starters:call-request-book` and `starters:call-request-decline`, so JP's
+booking flow can take over. When no listener takes a booking, `book()`
+answers `handled: false`, so the card's Book this call can fall back to the
+Schedule a call chooser above. The card's custom data, the endpoints,
+the error reasons and the events are defined in the
+[hand-off contract](../docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md). It is
+not loaded by `/messages` yet; status and the live send check are in the
+[wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#hand-off-contract-and-adapter).
+
+```sh
+node --test v3/call-request-adapter.test.js
+```
+
 ### CS-17 backend release prerequisite
 
 The prepared shared-cancellation endpoint5760 and dependencies2098/2099 are

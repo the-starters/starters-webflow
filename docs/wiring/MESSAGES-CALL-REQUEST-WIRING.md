@@ -12,6 +12,8 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
 
 - The staging check below exists and passes live on staging, signed-in part
   included (18 of 18 on 2026-12-15; see the [Verification log](#verification-log)).
+- The hand-off contract and the call request adapter exist and are unit
+  tested (US-002), but `/messages` does not load the adapter yet.
   Nothing else in this guide is built or installed in Webflow yet.
 - The signed-in part of the check needs a saved session for each role. The
   owner makes them once with `--sign-in` (see [Saved sessions](#saved-sessions)).
@@ -217,7 +219,91 @@ Live runs on staging with the owner, 2026-12-15:
 
 ## Hand-off contract and adapter
 
-Filled in by US-002.
+JP builds the booking backend against
+[MESSAGES-CALL-REQUEST-CONTRACT.md](MESSAGES-CALL-REQUEST-CONTRACT.md): the
+card's TalkJS custom data, the six endpoints, the error reasons the page shows,
+and the book and decline browser events. Every call request write the front
+end makes goes through
+[`v3/call-request-adapter.js`](../../v3/call-request-adapter.js).
+
+- **Status:** built and unit tested. Not loaded by `/messages` yet; US-004 (the
+  Starter row) and US-006 (the card buttons) load it. JP's endpoints do not
+  exist yet, so the adapter is in client mode. No card has been sent live.
+- **Mode:** `CALL_REQUEST_MODE` at the top of the adapter is the only switch.
+  `'client'` posts an open card as the Starter through the TalkJS session, on
+  the staging site and localhost only, and writes nothing else. `'server'`
+  calls JP's endpoints. To connect JP's backend, set it to `'server'` and
+  release; see
+  [Switching to JP's endpoints](MESSAGES-CALL-REQUEST-CONTRACT.md#switching-to-jps-endpoints).
+- **TalkJS:** a browser-sent message may carry custom data while browser
+  conversation synchronization is off. The evidence is in
+  [Can the browser post the card?](MESSAGES-CALL-REQUEST-CONTRACT.md#can-the-browser-post-the-card)
+  and the live send below is the proof.
+- **Tests:** `node --test v3/call-request-adapter.test.js`. They cover server
+  mode against a stubbed endpoint, the book and decline events, client mode
+  with a stand-in TalkJS session, the mode switch, input checks and error
+  reasons, with no network.
+
+### Live send check (owner go needed)
+
+This is US-002 e2e test 1: a card sent in client mode shows for both people.
+It sends one real message in the staging TalkJS app, in the conversation
+between the test Starter and the test Brand, and TalkJS may email the test
+Brand about it. Client mode cannot edit or delete it afterwards. Run it only
+with the owner's go.
+
+1. Make the adapter loadable. Either push the branch and use the commit's
+   jsDelivr URL below, or copy the file
+   (`pbcopy < v3/call-request-adapter.js`) and paste it into the console
+   first, then drop the loader part of the call.
+2. In a Chrome window signed in as the test Starter, open
+   `https://the-starters-3-0.webflow.io/messages?conversation=<conversation id>`
+   and wait for the chat to load.
+3. In the DevTools console, run this one call, with `<commit>` set:
+
+   ```js
+   await (async () => {
+     if (!window.StartersCallRequestAdapter) {
+       await new Promise((resolve, reject) => {
+         const script = document.createElement('script')
+         script.src = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@<commit>/v3/call-request-adapter.js'
+         script.onload = resolve
+         script.onerror = reject
+         document.head.appendChild(script)
+       })
+     }
+     const start = new Date(Date.now() + 3 * 24 * 3600 * 1000)
+     start.setUTCMinutes(0, 0, 0)
+     return StartersCallRequestAdapter.create({ mode: 'client', role: 'starter' }).send({
+       conversationId: new URLSearchParams(location.search).get('conversation'),
+       startUtc: start.toISOString(),
+       starterTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+       brandTz: 'America/New_York',
+       callTypes: ['free'],
+     })
+   })()
+   ```
+
+   It passes when it returns `ok: true` with `request.type` `call_request` and
+   `request.status` `open`, and a "Call request" message shows in the chat.
+4. In a second Chrome profile signed in as the test Brand, open the same URL.
+   The message shows there too. Load the adapter the same way, then run:
+
+   ```js
+   await StartersCallRequestAdapter.create({ role: 'brand' })
+     .listCards({ conversationId: new URLSearchParams(location.search).get('conversation') })
+   ```
+
+   It passes when `cards[0]` has the same `requestId`, `type`
+   `call_request` and `status` `open`. Run the same `listCards` call in the
+   Starter's window: same answer.
+5. Record the result in the [Verification log](#verification-log), with no
+   ids or message text.
+
+If step 3 answers `no_session`, the chat had not finished loading; wait and
+run it again. If TalkJS refuses the message, or the Brand's `listCards` finds
+it without the card, client mode needs the staging-only Xano fallback the
+contract describes.
 
 ## Xano endpoint: agreed call time
 
