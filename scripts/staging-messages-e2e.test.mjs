@@ -408,7 +408,11 @@ test('parseArgs picks one mode', () => {
   assert.deepEqual(parseArgs(['--smoke']), { mode: 'smoke' });
   assert.deepEqual(parseArgs(['--help']), { mode: 'help' });
   assert.throws(() => parseArgs(['--smoke', '--canary-only']), /only one/);
-  assert.throws(() => parseArgs(['--prod']), /unknown argument/);
+  assert.throws(() => parseArgs(['--prod']), /unknown argument --prod/);
+  // A stray value (perhaps a secret pasted as an argument) is never echoed.
+  for (const arg of ['--token=abc123', 'starter.fixture@example.test', 'hunter2']) {
+    assert.throws(() => parseArgs([arg]), (error) => error.message === 'unknown argument', arg);
+  }
 });
 
 test('DevTools URL comes from stderr or DevToolsActivePort, local only', () => {
@@ -472,6 +476,7 @@ const probeState = (overrides = {}) => ({
   authorizedId: CONVERSATION_ID,
   authorizeFailed: false,
   selectCalls: 1,
+  selectRequestedId: CONVERSATION_ID,
   selectFailed: false,
   selectionEvents: 2,
   selectedId: CONVERSATION_ID,
@@ -545,25 +550,31 @@ test('conversation authorized needs the receipt id, and the fixed id when one is
   assert.equal(evaluateAuthorized('brand', never).reason, 'the page did not call authorizeConversation()');
 });
 
-test('shared conversation selected means the inbox selected the authorized id', () => {
+test('shared conversation selected means the page selected the authorized id and the inbox shows it', () => {
   assert.equal(evaluateSelected('starter', pageState()).ok, true);
   assert.equal(selectionSettled(pageState()), true);
 
+  // [state, reason, settled]: a rejected select settles at once as a failure.
   const cases = [
-    [pageState({}, { selectedId: 'conv_recent' }), 'the inbox selected a different conversation than the authorized one'],
-    [pageState({}, { selectedId: null }), 'inbox.select() ran but the inbox reported no selected conversation'],
-    [pageState({}, { selectedId: null, selectCalls: 0 }), 'the inbox reported no selected conversation'],
-    [pageState({}, { selectedId: null, selectFailed: true }), 'inbox.select() rejected'],
-    [pageState({}, { authorizedId: null, selectedId: null }), 'no authorized conversation to compare with'],
+    [pageState({}, { selectedId: 'conv_recent' }), 'the inbox selected a different conversation than the authorized one', false],
+    [pageState({}, { selectedId: null }), 'inbox.select() ran but the inbox reported no selected conversation', false],
+    [pageState({}, { selectedId: null, selectFailed: true }), 'inbox.select() rejected', true],
+    [pageState({}, { authorizedId: null, selectedId: null }), 'no authorized conversation to compare with', false],
+    // TalkJS showing the shared conversation as the most recent one is not
+    // proof that the deep link selected it.
+    [pageState({}, { selectCalls: 0, selectRequestedId: null }), 'the page did not call inbox.select()', false],
+    [pageState({}, { selectRequestedId: 'conv_other' }), 'inbox.select() was not called with the authorized conversation', false],
+    [pageState({}, { selectFailed: true }), 'inbox.select() rejected', true],
   ];
-  for (const [state, reason] of cases) {
+  for (const [state, reason, settled] of cases) {
     const result = evaluateSelected('starter', state);
     assert.equal(result.ok, false, reason);
     assert.equal(result.reason, reason);
-    assert.equal(selectionSettled(state), false, reason);
+    assert.equal(selectionSettled(state), settled, reason);
   }
   // null === null must never read as "selected".
-  assert.equal(selectionSettled(pageState({}, { authorizedId: null, selectedId: null })), false);
+  assert.equal(selectionSettled(pageState({}, { authorizedId: null, selectRequestedId: null, selectedId: null })), false);
+  assert.equal(selectionSettled(pageState({ path: '/login' })), false);
 });
 
 test('both roles must select the same conversation; ids never reach the reason', () => {
@@ -652,8 +663,74 @@ test('probe records mount, authorization and selection along the messages.js pat
   assert.equal(state.authorizeCalls, 1);
   assert.equal(state.authorizedId, CONVERSATION_ID);
   assert.equal(state.selectCalls, 1);
+  assert.equal(state.selectRequestedId, CONVERSATION_ID);
   assert.equal(state.selectedId, CONVERSATION_ID);
   assert.equal(state.selectionEvents, 2);
+});
+
+// Reads the probe the way pageMessagesState hands it to Node.
+const stateFrom = (win) => pageState({}, { ...win[PROBE_KEY] });
+
+test('probe: an auto-selected shared conversation without the deep-link select does not pass', async () => {
+  const win = fakeWindow();
+  install(win);
+  const owner = fakeOwner();
+  win.StartersTalkJsSessionOwner = owner;
+  const session = await win.StartersTalkJsSessionOwner.openSession({ clientOwner: MESSAGES_CLIENT_OWNER });
+  const inbox = session.createInbox({});
+  await inbox.mount({ id: 'talkjs-container' });
+  // TalkJS opens the most recent conversation, which is already the shared one.
+  inbox.emit(CONVERSATION_ID);
+  await win.StartersTalkJsSessionOwner.authorizeConversation({ clientOwner: MESSAGES_CLIENT_OWNER, counterpartId: BRAND_ID });
+
+  assert.equal(win[PROBE_KEY].selectedId, CONVERSATION_ID);
+  assert.equal(win[PROBE_KEY].selectRequestedId, null);
+  assert.equal(selectionSettled(stateFrom(win)), false);
+  assert.equal(evaluateSelected('starter', stateFrom(win)).reason, 'the page did not call inbox.select()');
+
+  await inbox.select(CONVERSATION_ID);
+  assert.equal(evaluateSelected('starter', stateFrom(win)).ok, true);
+});
+
+test('probe: a rejected deep-link select fails even when the inbox already shows the conversation', async () => {
+  const win = fakeWindow();
+  install(win);
+  const owner = fakeOwner();
+  const selectError = new Error('select');
+  owner.session.createInbox = () => {
+    const inbox = new FakeInbox();
+    inbox.select = async () => {
+      throw selectError;
+    };
+    return inbox;
+  };
+  win.StartersTalkJsSessionOwner = owner;
+  const session = await win.StartersTalkJsSessionOwner.openSession({});
+  const inbox = session.createInbox({});
+  await inbox.mount({ id: 'talkjs-container' });
+  inbox.emit(CONVERSATION_ID);
+  const receipt = await win.StartersTalkJsSessionOwner.authorizeConversation({ clientOwner: MESSAGES_CLIENT_OWNER, counterpartId: BRAND_ID });
+  await assert.rejects(inbox.select(receipt.conversationId), (error) => error === selectError);
+
+  assert.equal(win[PROBE_KEY].selectFailed, true);
+  assert.equal(selectionSettled(stateFrom(win)), true);
+  assert.equal(evaluateSelected('starter', stateFrom(win)).reason, 'inbox.select() rejected');
+});
+
+test('probe: select records a conversation object id and the latest call wins', async () => {
+  const win = fakeWindow();
+  install(win);
+  win.StartersTalkJsSessionOwner = fakeOwner();
+  const session = await win.StartersTalkJsSessionOwner.openSession({});
+  const inbox = session.createInbox({});
+  await inbox.mount({ id: 'talkjs-container' });
+  await inbox.select({ id: 'conv_first' });
+  assert.equal(win[PROBE_KEY].selectRequestedId, 'conv_first');
+  await inbox.select(CONVERSATION_ID);
+  assert.equal(win[PROBE_KEY].selectRequestedId, CONVERSATION_ID);
+  await inbox.select(null);
+  assert.equal(win[PROBE_KEY].selectRequestedId, null);
+  assert.equal(win[PROBE_KEY].selectCalls, 3);
 });
 
 test('probe keeps the owner undefined until the page assigns it', () => {
@@ -875,6 +952,16 @@ test('pageLogin never calls Memberstack off the staging origin', async () => {
   const result = JSON.parse(JSON.stringify(await login(STAGING_ORIGIN, 'a', 'b')));
   assert.deepEqual(result, { ok: false, code: 'not-on-staging' });
   assert.equal(called, false);
+});
+
+test('pageLogin does not read the resolved value: getCurrentMember() decides', async () => {
+  for (const resolved of [undefined, null, { data: {} }, { data: { id: STARTER_ID } }]) {
+    const login = inPage(pageLogin, {
+      location: { origin: STAGING_ORIGIN },
+      $memberstackDom: { loginMemberEmailPassword: async () => resolved },
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(await login(STAGING_ORIGIN, 'a', 'b'))), { ok: true }, JSON.stringify(resolved));
+  }
 });
 
 test('pageCurrentMemberId returns only the id', async () => {

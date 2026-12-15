@@ -87,6 +87,10 @@ const USAGE = [
 
 // --- Results and output ------------------------------------------------------
 
+// The current run's sensitive values, so the process-level error handlers
+// redact exactly what main() would.
+let activeSensitive = new Set();
+
 export const pass = (name) => ({ name, ok: true });
 export const fail = (name, reason, { setup = false } = {}) => ({ name, ok: false, reason, setup });
 
@@ -170,7 +174,8 @@ export function parseArgs(argv) {
     if (arg === '--canary-only') modes.add('canary');
     else if (arg === '--smoke') modes.add('smoke');
     else if (arg === '--help' || arg === '-h') return { mode: 'help' };
-    else throw new Error(`unknown argument ${arg}`);
+    // Echo only flag-shaped arguments: a value typed by mistake may be a secret.
+    else throw new Error(/^--?[A-Za-z][A-Za-z-]{0,40}$/.test(arg) ? `unknown argument ${arg}` : 'unknown argument');
   }
   if (modes.size > 1) throw new Error('use only one of --canary-only and --smoke');
   return { mode: modes.size ? [...modes][0] : 'full' };
@@ -376,9 +381,13 @@ export function authorizeSettled(state) {
   return onMessagesPage(state) && Boolean(state.probe && (state.probe.authorizedId || state.probe.authorizeFailed));
 }
 
+// Settled once the page's select(authorized id) rejected, or once it asked for
+// the authorized id and TalkJS reported that conversation selected.
 export function selectionSettled(state) {
-  return onMessagesPage(state)
-    && Boolean(state.probe && state.probe.authorizedId && state.probe.selectedId === state.probe.authorizedId);
+  if (!onMessagesPage(state) || !state.probe || !state.probe.authorizedId) return false;
+  const probe = state.probe;
+  return Boolean(probe.selectFailed
+    || (probe.selectRequestedId === probe.authorizedId && probe.selectedId === probe.authorizedId));
 }
 
 export function evaluateInboxMount(role, state) {
@@ -421,13 +430,16 @@ export function evaluateSelected(role, state) {
   if (!onMessagesPage(state)) return fail(name, offPageReason(state));
   const probe = state.probe;
   if (!probe || !probe.authorizedId) return fail(name, 'no authorized conversation to compare with');
-  if (probe.selectedId === probe.authorizedId) return pass(name);
   if (probe.selectFailed) return fail(name, 'inbox.select() rejected');
-  if (!probe.selectedId) {
+  // TalkJS may already show the shared conversation as the most recent one, so
+  // the selection event alone does not prove the deep link selected it.
+  if (probe.selectRequestedId !== probe.authorizedId) {
     return fail(name, probe.selectCalls
-      ? 'inbox.select() ran but the inbox reported no selected conversation'
-      : 'the inbox reported no selected conversation');
+      ? 'inbox.select() was not called with the authorized conversation'
+      : 'the page did not call inbox.select()');
   }
+  if (probe.selectedId === probe.authorizedId) return pass(name);
+  if (!probe.selectedId) return fail(name, 'inbox.select() ran but the inbox reported no selected conversation');
   return fail(name, 'the inbox selected a different conversation than the authorized one');
 }
 
@@ -468,6 +480,7 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
     authorizedId: null,
     authorizeFailed: false,
     selectCalls: 0,
+    selectRequestedId: null,
     selectFailed: false,
     selectionEvents: 0,
     selectedId: null,
@@ -537,9 +550,18 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
       if (!main) return result;
       return observe(result, () => { state.mounted = true; }, () => { state.mountFailed = true; });
     });
-    wrap(inbox, 'select', (original) => function select() {
+    wrap(inbox, 'select', (original) => function select(conversation) {
       const main = inbox === mainInbox;
-      if (main) state.selectCalls += 1;
+      if (main) {
+        // The latest call wins: what v3/messages.js asked TalkJS to show.
+        state.selectCalls += 1;
+        state.selectFailed = false;
+        state.selectRequestedId = null;
+        quiet(() => {
+          const id = isObject(conversation) ? conversation.id : conversation;
+          if (typeof id === 'string' && id) state.selectRequestedId = id;
+        })();
+      }
       let result;
       try {
         result = original.apply(this, arguments);
@@ -677,13 +699,14 @@ export function pageLoginReady(origin) {
 }
 
 // The email and password arrive as call arguments, never as source text. Only
-// a boolean and a short error code come back: no member data, no tokens.
+// a boolean and a short error code come back: no member data, no tokens. A
+// refusal is a thrown error; the resolved value's shape is not relied on, and
+// getCurrentMember() in Node decides whether the member is signed in.
 export async function pageLogin(origin, email, password) {
   if (location.origin !== origin) return { ok: false, code: 'not-on-staging' };
   try {
-    const response = await window.$memberstackDom.loginMemberEmailPassword({ email, password });
-    const member = response && response.data && response.data.member;
-    return { ok: Boolean(member && member.id) };
+    await window.$memberstackDom.loginMemberEmailPassword({ email, password });
+    return { ok: true };
   } catch (error) {
     const code = error && typeof error.code === 'string' && /^[A-Za-z0-9_-]{1,60}$/.test(error.code) ? error.code : '';
     return { ok: false, code };
@@ -911,7 +934,31 @@ async function closeChrome(browser) {
   liveBrowsers.delete(browser);
 }
 
-// Synchronous last resort for signals, the run watchdog and process exit.
+// For signals, the run watchdog and crashes. Chrome's helper processes keep
+// writing to the profile for a moment after the browser process dies, so an
+// immediate delete fails (ENOTEMPTY) and leaves the folder behind. Kill, wait
+// for the exit, then delete with retries; capped so the process always ends.
+const EMERGENCY_CLEANUP_MS = 8000;
+
+function emergencyCleanupThenExit(code) {
+  const browsers = [...liveBrowsers];
+  for (const browser of browsers) {
+    try {
+      if (!hasExited(browser.child)) browser.child.kill('SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  }
+  const cleanup = Promise.all(browsers.map(async (browser) => {
+    await waitForExit(browser.child, 5000);
+    await rm(browser.userDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+    liveBrowsers.delete(browser);
+  }));
+  const cap = new Promise((done) => setTimeout(done, EMERGENCY_CLEANUP_MS).unref());
+  Promise.race([cleanup, cap]).finally(() => process.exit(code));
+}
+
+// Synchronous last resort on process exit; normally nothing is left by then.
 function emergencyCleanup() {
   for (const browser of liveBrowsers) {
     try {
@@ -1017,8 +1064,10 @@ async function checkMessages(cdp, page, role, target, expectedConversationId, re
   const read = (isDone) => pollPage(cdp, page, pageMessagesState, [STAGING_ORIGIN, PROBE_KEY], isDone, {
     onValue: (state) => {
       const probe = state && state.probe;
-      if (probe && probe.authorizedId) sensitive.add(String(probe.authorizedId));
-      if (probe && probe.selectedId) sensitive.add(String(probe.selectedId));
+      if (!probe) return;
+      for (const id of [probe.authorizedId, probe.selectRequestedId, probe.selectedId]) {
+        if (id) sensitive.add(String(id));
+      }
     },
   });
 
@@ -1178,6 +1227,7 @@ async function runSmoke(env, report) {
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const sensitive = new Set();
+  activeSensitive = sensitive;
   const results = [];
   const report = (result) => {
     results.push(result);
@@ -1225,21 +1275,29 @@ if (isDirectRun()) {
   // Anything that ends the process before main() settles counts as a failure.
   process.exitCode = EXIT_CODES.failed;
   process.once('exit', emergencyCleanup);
-  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
-    process.once(signal, () => {
-      emergencyCleanup();
-      process.exit(code);
-    });
+  for (const [signal, code] of [['SIGHUP', 129], ['SIGINT', 130], ['SIGTERM', 143]]) {
+    process.once(signal, () => emergencyCleanupThenExit(code));
   }
+  // Replaces Node's default crash print (stack and error properties) with one
+  // redacted line, so no error path writes unredacted text.
+  let crashed = false;
+  const onCrash = (error) => {
+    if (crashed) return;
+    crashed = true;
+    const line = `FAIL ${CHECKS.run}: ${sanitize(errorReason(error), activeSensitive) || 'crashed'}\n`;
+    process.stdout.write(line, () => emergencyCleanupThenExit(EXIT_CODES.failed));
+  };
+  process.on('uncaughtException', onCrash);
+  process.on('unhandledRejection', onCrash);
   const watchdog = setTimeout(() => {
-    emergencyCleanup();
-    process.stdout.write(`FAIL ${CHECKS.run}: stopped after ${RUN_TIMEOUT_MS / 60000} min\n`, () => process.exit(EXIT_CODES.failed));
+    const line = `FAIL ${CHECKS.run}: stopped after ${RUN_TIMEOUT_MS / 60000} min\n`;
+    process.stdout.write(line, () => emergencyCleanupThenExit(EXIT_CODES.failed));
   }, RUN_TIMEOUT_MS);
   watchdog.unref();
   main().then((code) => {
     process.exitCode = code;
   }, (error) => {
-    console.log(`FAIL ${CHECKS.run}: ${sanitize(errorReason(error))}`);
+    console.log(`FAIL ${CHECKS.run}: ${sanitize(errorReason(error), activeSensitive)}`);
     process.exitCode = EXIT_CODES.failed;
   });
 }

@@ -81,10 +81,10 @@ cross-role check. Each wait is about 30 s. The whole run stops after 6 minutes.
 | `canary: /messages has no "Page not found"` | The HTML does not contain that text. |
 | `canary: /messages has no "Application error"` | The HTML does not contain that text. |
 | `setup: Chrome started with DevTools` | Headless Chrome started and the DevTools connection opened. |
-| `<role>: signed in` | `$memberstackDom.loginMemberEmailPassword` succeeded on `/login` and `getCurrentMember()` returns a member. |
+| `<role>: signed in` | `$memberstackDom.loginMemberEmailPassword` did not throw on `/login`, and then `getCurrentMember()` returns a member. A thrown error fails with Memberstack's short error code only. |
 | `<role>: TalkJS inbox mounted` | `inbox.mount(#talkjs-container)` resolved, the container holds an iframe from `talkjs.com`, and the page's `role="alert"` failure notice is absent. |
 | `<role>: conversation authorized` | `StartersTalkJsSessionOwner.authorizeConversation` (Xano `talkjs/conversation/v3`) returned a conversation id. With `STAGING_MESSAGES_CONVERSATION_ID` set, it must be that id. |
-| `<role>: shared conversation selected` | The inbox's latest selected conversation is the authorized one. |
+| `<role>: shared conversation selected` | The page called `inbox.select()` with the authorized id, the call did not reject, and the inbox's latest `onConversationSelected` event names that id. The event alone is not enough: TalkJS may already show the shared conversation as the most recent one. |
 | `starter and brand: same conversation selected` | Both roles selected the same conversation. Compared in Node; the ids are never printed. |
 
 When a step fails, the checks after it for that role print `FAIL ...: not run`
@@ -121,7 +121,9 @@ then one `SUMMARY <n> passed, <m> failed` line.
 Every printed name and reason first has every sensitive value the script holds
 replaced (emails, passwords, member ids, conversation ids, raw and
 URL-encoded), then goes through a regex pass for member ids, emails, JWTs and
-long token-like strings.
+long token-like strings. An unexpected crash prints one redacted
+`FAIL run: <reason>` line instead of Node's stack trace, closes Chrome and
+deletes the profile.
 
 ### What it never does
 
