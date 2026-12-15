@@ -5389,6 +5389,46 @@ empty Messages footer for Brands that need the Hire payment-method dialog.
 Native dialog guest fields are optional; the shared booking details step supplies
 generated guest entry when no authored guest tree is present.
 
+The Starter's call request row is the other call entry on this page, staging
+only: `v3/messages.js` itself loads `call-request-adapter.js` and
+`messages-call-request.js` for Starters on the staging site, from its own
+jsDelivr ref. Nothing changes in the page head; see
+[Messages call request row](#messages-call-request-row).
+
+### Messages call request row
+
+`messages-call-request.js` is the Starter's "Send call request" row above the
+message box (US-004). It reads the chat for the time the two people agreed
+on through the Xano read-time endpoint, shows it as a suggestion, and sends
+it through the [call request adapter](#call-request-adapter) from a picker.
+
+- **Staging only.** `v3/messages.js` loads it, with the adapter, only for a
+  Starter (`talent` plan family) on the exact hosts
+  `the-starters-3-0.webflow.io`, `localhost` or `127.0.0.1`, from the folder
+  `messages.js` was served from (`document.currentScript.src`; staging serves
+  `@main`). Brands and every other host, thestarters.com included, request
+  neither file, and `STARTERS_DEBUG` cannot change that. Any load or install
+  failure leaves the inbox as it was.
+- **Row.** A TalkJS HTML panel (a self-contained `data:` page, which TalkJS
+  accepts); if it has not said ready within 8 seconds, the same row is drawn
+  over the chat. Plain button, suggestion (with dismiss), or Request sent for
+  with Change and Cancel. The first-time tip shows once per member.
+- **Reading the time.** read-time runs only when a new chat message mentions
+  a day or time, or for the 3 messages after a found time. A failed read, or
+  a "did not read" code such as `cap_reached`, falls back to the staging
+  test's text match.
+- **Data.** Call types come from the Starter's own Free and Paid Call
+  settings (`readiness.bookable`). No source holds a Brand's timezone, so the
+  row uses the timezone read-time names, else the Starter's.
+
+Everything else (states, the gate, the fallback, data sources, the staging
+check `--local-code --call-request-row`, and the owner-gated send check) is in
+the [wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action-row-and-time-picker).
+
+```sh
+node --test v3/messages-call-request.test.js v3/messages.test.js
+```
+
 ### Call request adapter
 
 `call-request-adapter.js` is the one place the Messages call request front end
@@ -5403,8 +5443,10 @@ booking flow can take over. When no listener takes a booking, `book()`
 answers `handled: false`, so the card's Book this call can fall back to the
 Schedule a call chooser above. The card's custom data, the endpoints,
 the error reasons and the events are defined in the
-[hand-off contract](../docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md). It is
-not loaded by `/messages` yet; status and the live send check are in the
+[hand-off contract](../docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md).
+`/messages` loads it for Starters on the staging site with the
+[call request row](#messages-call-request-row); status and the live send
+check are in the
 [wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#hand-off-contract-and-adapter).
 
 ```sh
@@ -5419,8 +5461,8 @@ browser. The request, the `agreed` / `proposed` / `none` answer, the reason
 codes and the errors are in the
 [AI contract](call-request-ai-contract.md). The Xano side, its lock, cache,
 daily cap and kill switch are in the
-[Xano guide](../docs/wiring/MESSAGES-CALL-REQUEST-XANO.md). Staging only, and
-no page calls it yet.
+[Xano guide](../docs/wiring/MESSAGES-CALL-REQUEST-XANO.md). Staging only; the
+[call request row](#messages-call-request-row) calls it.
 
 ### CS-17 backend release prerequisite
 

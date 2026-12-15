@@ -116,7 +116,47 @@ import {
   throwawayFoldersOf,
   waitForSignIn,
   withWait,
+  BRAND_WATCH_MS,
+  CALL_REQUEST_FILES,
+  LOCAL_CODE_BASE,
+  LOCAL_CODE_DIR,
+  LOCAL_CODE_FILES,
+  PANEL_MARKER,
+  PANEL_OPEN_PICKER_SOURCE,
+  PANEL_READ_SOURCE,
+  ROW_QUIET_MS,
+  ROW_SUGGEST_LIMIT_MS,
+  SUGGESTED_SENT_KEY,
+  callRequestFileOf,
+  evaluateBrandNoReadTime,
+  evaluateBrandNoRow,
+  evaluateLocalCodeServed,
+  evaluateLocalCodeSources,
+  evaluatePicker,
+  evaluateRowInTime,
+  evaluateRowReadTime,
+  evaluateRowShows,
+  evaluateRowSuggests,
+  evaluateSuggestedCard,
+  evaluateSuggestedSent,
+  evaluateSuggestedShows,
+  isPanelFrameUrl,
+  localCodeFileFor,
+  localCodePatterns,
+  pageCallRequestClick,
+  pageCallRequestRow,
+  pageNewestCard,
+  pageNoCallRequestRow,
+  pickerSettled,
+  pickerValues,
+  readTimeConversationOf,
+  rowLabel,
+  rowSettled,
+  rowShowsSuggestion,
+  rowStateNote,
+  suggestedSendSettled,
 } from './staging-messages-e2e.mjs';
+import { createRequire } from 'node:module';
 
 // Obviously fake fixtures. None of these is a real account or token.
 const STARTER_ID = 'mem_sb_starterFixture01';
@@ -2451,5 +2491,360 @@ test('main --seed-thursday-5pm and --read-time --expect-thursday-5pm stop at set
     assert.equal(withSessions.code, EXIT_CODES.setup, argv.join(' '));
     const printed = withSessions.lines.join('\n');
     for (const value of [CONVERSATION_ID, ...BOTH_SEED_TEXTS]) assert.equal(printed.includes(value), false, value);
+  }
+});
+
+// --- Call request row (--local-code, --call-request-row, --send-suggested-request)
+
+const rowModule = createRequire(import.meta.url)('../v3/messages-call-request.js');
+
+test('parseArgs: --call-request-row and --send-suggested-request are their own modes, by exact flag only', () => {
+  assert.deepEqual(parseArgs(['--call-request-row']), { mode: 'call-request-row' });
+  assert.deepEqual(parseArgs(['--send-suggested-request']), { mode: 'send-suggested-request' });
+  assert.throws(() => parseArgs(['--call-request-row', '--send-suggested-request']), /only one/);
+  assert.throws(() => parseArgs(['--send-suggested-request', '--read-time']), /only one/);
+  assert.throws(() => parseArgs(['--send-suggested-request=yes']), (error) => error.message === 'unknown argument');
+  assert.throws(() => parseArgs(['--send-suggested-requests']), /unknown argument --send-suggested-requests/);
+  // The plain run and the row check never select the send.
+  assert.notEqual(parseArgs([]).mode, 'send-suggested-request');
+  assert.notEqual(parseArgs(['--local-code', '--call-request-row']).mode, 'send-suggested-request');
+});
+
+test('parseArgs: --local-code goes with the full check and the two row modes only, once', () => {
+  assert.deepEqual(parseArgs(['--local-code']), { mode: 'full', localCode: true });
+  assert.deepEqual(parseArgs(['--local-code', '--call-request-row']), { mode: 'call-request-row', localCode: true });
+  assert.deepEqual(parseArgs(['--call-request-row', '--local-code']), { mode: 'call-request-row', localCode: true });
+  assert.deepEqual(parseArgs(['--local-code', '--send-suggested-request']), { mode: 'send-suggested-request', localCode: true });
+  for (const other of ['--canary-only', '--smoke', '--sign-in', '--forget-sessions', '--send-test-card', '--read-time', '--seed-thursday-5pm']) {
+    assert.throws(() => parseArgs(['--local-code', other]), /use --local-code only with/, other);
+  }
+  assert.throws(() => parseArgs(['--local-code', '--local-code']), /use --local-code once/);
+  assert.throws(() => parseArgs(['--local-code=yes']), (error) => error.message === 'unknown argument');
+});
+
+test('the watchdog gives the row check and the suggested send their extra time', () => {
+  assert.equal(runTimeoutMs({ mode: 'call-request-row' }), 8 * 60 * 1000);
+  assert.equal(runTimeoutMs({ mode: 'send-suggested-request' }), 11 * 60 * 1000);
+  assert.equal(runTimeoutMs({ mode: 'full', localCode: true }), 6 * 60 * 1000);
+});
+
+test('--local-code serves exactly the four Messages files at the jsDelivr @main folder, query or not', () => {
+  assert.equal(LOCAL_CODE_BASE, 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/');
+  assert.deepEqual([...LOCAL_CODE_FILES], ['messages.js', 'messages-calls.js', 'messages-call-request.js', 'call-request-adapter.js']);
+  assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages.js?v=1.59.732`), 'messages.js');
+  assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages-calls.js`), 'messages-calls.js');
+  assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages-call-request.js`), 'messages-call-request.js');
+  assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}call-request-adapter.js`), 'call-request-adapter.js');
+  for (const url of [
+    `${LOCAL_CODE_BASE}talkjs-auth-session.js`,
+    `${LOCAL_CODE_BASE}messages.jsx`,
+    `${LOCAL_CODE_BASE}messages.js.map`,
+    'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js',
+    'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v2/messages.js',
+    'https://evil.example/gh/the-starters/starters-webflow@main/v3/messages.js',
+    'https://user:pw@cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js',
+    'http://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js',
+    'not a url',
+  ]) assert.equal(localCodeFileFor(url), null, url);
+  assert.deepEqual(localCodePatterns(), LOCAL_CODE_FILES.map((file) => ({ urlPattern: `${LOCAL_CODE_BASE}${file}*`, requestStage: 'Request' })));
+});
+
+test('the local code check reads this checkout\'s four files and refuses anything else', async () => {
+  const sources = {};
+  for (const file of LOCAL_CODE_FILES) sources[file] = readFileSync(join(LOCAL_CODE_DIR, file), 'utf8');
+  assert.deepEqual(evaluateLocalCodeSources(sources), pass(CHECKS.localCodeSource));
+  const missing = evaluateLocalCodeSources({ ...sources, 'messages-call-request.js': null });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.setup, true);
+  assert.equal(missing.reason, 'could not read v3/messages-call-request.js');
+  assert.equal(evaluateLocalCodeSources({ ...sources, 'messages.js': 'console.log(1)' }).reason, 'v3/messages.js does not look like that file');
+});
+
+test('the served check: the Starter gets all four local files, the Brand only the two Messages files', () => {
+  const all = Object.fromEntries(LOCAL_CODE_FILES.map((file) => [file, 1]));
+  const starter = evaluateLocalCodeServed('starter', all);
+  assert.equal(starter.ok, true);
+  assert.equal(starter.detail, LOCAL_CODE_FILES.join(', '));
+  assert.equal(evaluateLocalCodeServed('starter', { 'messages.js': 1 }).reason, 'the page did not load messages-calls.js, messages-call-request.js, call-request-adapter.js from this checkout');
+  assert.equal(evaluateLocalCodeServed('brand', { 'messages.js': 1, 'messages-calls.js': 1 }).ok, true);
+  assert.equal(evaluateLocalCodeServed('brand', all).reason, 'the Brand\'s page loaded messages-call-request.js, call-request-adapter.js');
+  assert.equal(evaluateLocalCodeServed('brand', {}).ok, false);
+});
+
+test('network records: the read-time conversation and the call request files', () => {
+  assert.equal(readTimeConversationOf(JSON.stringify({ conversation_id: CONVERSATION_ID, starter_tz: 'UTC', brand_tz: 'UTC' })), CONVERSATION_ID);
+  assert.equal(readTimeConversationOf('not json'), '');
+  assert.equal(readTimeConversationOf(undefined), '');
+  assert.equal(callRequestFileOf(`${LOCAL_CODE_BASE}messages-call-request.js`), 'messages-call-request.js');
+  assert.equal(callRequestFileOf('http://localhost:8080/v3/call-request-adapter.js'), 'call-request-adapter.js');
+  assert.equal(callRequestFileOf(`${LOCAL_CODE_BASE}messages.js`), null);
+  assert.deepEqual([...CALL_REQUEST_FILES], ['messages-call-request.js', 'call-request-adapter.js']);
+});
+
+test('the expected row label and picker values agree with the row\'s own, worked out independently', () => {
+  for (const [iso, tz] of [
+    ['2026-12-17T16:00:00.000Z', 'Europe/Berlin'],
+    ['2026-12-17T09:00:00.000Z', 'Asia/Manila'],
+    ['2027-03-28T08:00:00.000Z', 'Europe/London'],
+    ['2026-12-31T23:45:00.000Z', 'America/New_York'],
+    ['2026-12-18T00:05:00.000Z', 'UTC'],
+  ]) {
+    assert.equal(rowLabel(iso, tz), rowModule.format(new Date(iso), tz), `${iso} ${tz}`);
+    assert.deepEqual(pickerValues(iso, tz), rowModule.inputValues(new Date(iso), tz), `${iso} ${tz}`);
+  }
+  assert.equal(rowLabel('2026-12-17T16:00:00.000Z', 'Europe/Berlin'), 'Thu, 17 Dec · 5:00 PM');
+});
+
+test('the panel frame is the row\'s own data: page only', () => {
+  assert.equal(PANEL_MARKER, rowModule.PANEL_MARKER);
+  assert.equal(isPanelFrameUrl(rowModule.panelUrl('nonce')), true);
+  assert.equal(isPanelFrameUrl('data:text/html;charset=utf-8,%3Cp%3Ehi%3C%2Fp%3E'), false);
+  assert.equal(isPanelFrameUrl(`https://example.test/?${PANEL_MARKER}`), false);
+  assert.equal(isPanelFrameUrl(undefined), false);
+});
+
+// The row's snapshot as pageCallRequestRow hands it to Node.
+function rowValue(row = {}, extra = {}) {
+  return {
+    onStaging: true,
+    apiPresent: true,
+    mountedAt: 1000,
+    overlay: null,
+    row: {
+      installed: true,
+      surface: 'panel',
+      panelReadies: 1,
+      conversationSelected: true,
+      view: { mode: 'suggest', label: 'Thu, 17 Dec · 5:00 PM', proposed: false },
+      shown: { mode: 'suggest', text: 'Thu, 17 Dec · 5:00 PMSend call request×', at: 3000 },
+      firstShownAt: { default: 1500, suggest: 3000, sent: 0 },
+      tip: false,
+      dialog: '',
+      picker: null,
+      callTypes: null,
+      callTypesReason: '',
+      readTime: { readTimeCalls: 1, readTimeFailures: 0, lastOutcome: 'agreed' },
+      starterTz: 'Europe/Berlin',
+      ...row,
+    },
+    ...extra,
+  };
+}
+
+test('the row shows once it is installed on a selected conversation, as a panel or the overlay', () => {
+  assert.equal(rowSettled(rowValue()), true);
+  assert.equal(rowSettled(rowValue({ surface: 'pending' })), false);
+  assert.equal(rowSettled(rowValue({ conversationSelected: false })), false);
+  assert.deepEqual(evaluateRowShows(rowValue()), { ...pass(CHECKS.rowShows), detail: 'TalkJS panel' });
+  assert.equal(evaluateRowShows(rowValue({ surface: 'overlay' })).detail, 'overlay');
+  assert.equal(evaluateRowShows({ onStaging: true, apiPresent: false, row: null }).reason, 'the page has no call request row (messages-call-request.js did not load)');
+  assert.equal(evaluateRowShows(rowValue({ installed: false })).reason, 'the row did not install');
+  assert.equal(evaluateRowShows(rowValue({ surface: 'pending' })).reason, 'the row is still waiting for the TalkJS panel');
+  assert.equal(evaluateRowShows(rowValue({ conversationSelected: false })).reason, 'the row has no two-person conversation selected');
+  assert.equal(evaluateRowShows({ onStaging: false }).reason, 'the page left the staging site');
+});
+
+test('the suggestion check reads what the row shows, and never prints it', () => {
+  const label = 'Thu, 17 Dec · 5:00 PM';
+  assert.equal(rowShowsSuggestion({ mode: 'suggest', text: `${label}Send call request×` }, label), true);
+  assert.deepEqual(evaluateRowSuggests({ mode: 'suggest', text: `${label}Send call request` }, label), pass(CHECKS.rowSuggests));
+  assert.equal(evaluateRowSuggests({ mode: 'suggest', text: 'Fri, 18 Dec · 10:00 AM' }, label).reason, 'the row suggests another time');
+  assert.equal(evaluateRowSuggests({ mode: 'sent', text: `Request sent for ${label}` }, label).reason, 'the row shows Request sent for, not the suggestion');
+  assert.equal(evaluateRowSuggests({ mode: 'default', text: 'Send call request' }, label).reason, 'the row shows no suggestion');
+  assert.equal(evaluateRowSuggests(null, label).reason, 'the row could not be read');
+  assert.equal(evaluateRowSuggests({ mode: 'suggest', text: label }, '').reason, 'not run: no send time for the Starter\'s seed message');
+  assert.equal(rowStateNote(rowValue()), 'row state suggest, panel shows suggest, panel loads 1, read-time agreed');
+  assert.equal(rowStateNote(rowValue({ readTime: { lastOutcome: 'Thursday 5pm works for me' } })).endsWith('read-time no answer'), true);
+  assert.equal(rowStateNote(null), '');
+});
+
+test('the suggestion must show within 5 s of the inbox mount', () => {
+  assert.equal(ROW_SUGGEST_LIMIT_MS, 5000);
+  assert.deepEqual(evaluateRowInTime(rowValue()), { ...pass(CHECKS.rowInTime), detail: '2.0 s' });
+  assert.equal(evaluateRowInTime(rowValue({ firstShownAt: { suggest: 6200 } })).reason, 'it took 5.2 s');
+  assert.equal(evaluateRowInTime(rowValue({ firstShownAt: { suggest: 0 } })).reason, 'the suggestion never showed');
+  assert.equal(evaluateRowInTime(rowValue({}, { mountedAt: 0 })).reason, 'the inbox mount time was not recorded');
+  assert.equal(evaluateRowInTime(null).ok, false);
+});
+
+test('read-time: one call for the shared conversation on open, none in the quiet window after', () => {
+  assert.ok(ROW_QUIET_MS >= 5000);
+  assert.deepEqual(evaluateRowReadTime({ shared: 1, total: 1, quiet: 0 }), { ...pass(CHECKS.rowReadTime), detail: '1 on open, 0 after' });
+  assert.equal(evaluateRowReadTime({ shared: 1, total: 2, quiet: 0 }).detail, '2 on open, 0 after');
+  assert.equal(evaluateRowReadTime({ shared: 0, total: 0, quiet: 0 }).reason, 'no read-time call for the shared conversation');
+  assert.equal(evaluateRowReadTime({ shared: 2, total: 2, quiet: 0 }).reason, '2 read-time calls for the shared conversation');
+  assert.equal(evaluateRowReadTime({ shared: 1, total: 2, quiet: 1 }).reason, '1 read-time call(s) with no new message');
+});
+
+test('the picker check: open, set to the suggested time, and Send on', () => {
+  const picker = { date: '2026-12-17', time: '17:00', sendEnabled: true, note: '', lastResult: '' };
+  const expected = { date: '2026-12-17', time: '17:00' };
+  assert.equal(pickerSettled(rowValue({ picker, callTypes: ['free'] })), true);
+  assert.equal(pickerSettled(rowValue({ picker, callTypes: null, callTypesReason: '' })), false);
+  assert.equal(pickerSettled(rowValue({ picker, callTypes: null, callTypesReason: 'unavailable' })), true);
+  assert.deepEqual(evaluatePicker(rowValue({ picker, callTypes: ['free', 'paid'] }), expected), { ...pass(CHECKS.rowPicker), detail: 'free,paid' });
+  assert.equal(evaluatePicker(rowValue({ picker: null }), expected).reason, 'the picker did not open');
+  assert.equal(evaluatePicker(rowValue({ picker: { ...picker, time: '18:00' }, callTypes: ['free'] }), expected).reason, 'the picker is not set to the suggested time');
+  assert.equal(evaluatePicker(rowValue({ picker: { ...picker, sendEnabled: false }, callTypes: [], callTypesReason: 'no_call_types' }), expected).reason, 'Send is off (no_call_types)');
+  assert.equal(evaluatePicker(rowValue({ picker: { ...picker, sendEnabled: false }, callTypes: [], callTypesReason: 'Your rate is $50' }), expected).reason, 'Send is off (an unknown reason)');
+});
+
+test('the Brand check: no row file requested, no tag, no code, no row, no read-time call', () => {
+  assert.ok(BRAND_WATCH_MS > rowModule.PANEL_FALLBACK_MS);
+  const clean = { onStaging: true, apiPresent: false, scripts: 0, layer: false };
+  assert.deepEqual(evaluateBrandNoRow(clean, []), pass(CHECKS.brandNoRow));
+  assert.equal(evaluateBrandNoRow(clean, ['messages-call-request.js']).reason, 'the Brand\'s page requested messages-call-request.js');
+  assert.equal(evaluateBrandNoRow({ ...clean, scripts: 1 }, []).reason, 'the Brand\'s page has a messages-call-request.js script tag');
+  assert.equal(evaluateBrandNoRow({ ...clean, apiPresent: true }, []).reason, 'the Brand\'s page has the call request row code');
+  assert.equal(evaluateBrandNoRow({ ...clean, layer: true }, []).reason, 'the Brand\'s page shows a call request row');
+  assert.deepEqual(evaluateBrandNoReadTime(0), pass(CHECKS.brandNoReadTime));
+  assert.equal(evaluateBrandNoReadTime(2).reason, '2 read-time call(s) from the Brand\'s page');
+});
+
+test('the suggested send: the adapter answer, the row, and the card', () => {
+  const label = 'Thu, 17 Dec · 5:00 PM';
+  const sentRow = rowValue({ view: { mode: 'sent', label }, dialog: '', picker: null });
+  assert.equal(suggestedSendSettled(sentRow), true);
+  assert.equal(suggestedSendSettled(rowValue({ dialog: 'picker', picker: { lastResult: '' } })), false);
+  assert.equal(suggestedSendSettled(rowValue({ dialog: 'picker', picker: { lastResult: 'too_soon' } })), true);
+  assert.deepEqual(evaluateSuggestedSent({ ok: true }, sentRow, label), pass(CHECKS.suggestedSent));
+  assert.equal(evaluateSuggestedSent({ ok: false, reason: 'already_sent' }, sentRow, label).reason, 'the Send button was not pressed (already_sent)');
+  assert.equal(evaluateSuggestedSent({ ok: true }, rowValue({ dialog: 'picker', picker: { lastResult: 'calendar_clash' } }), label).reason, 'the adapter answered calendar_clash');
+  assert.equal(evaluateSuggestedSent({ ok: true }, rowValue(), label).reason, 'the row did not switch to Request sent for');
+  assert.equal(evaluateSuggestedSent({ ok: true }, rowValue({ view: { mode: 'sent', label: 'Fri' } }), label).reason, 'the row switched to another time');
+
+  assert.deepEqual(evaluateSuggestedShows({ mode: 'sent', text: `Request sent for ${label}ChangeCancel` }, label), pass(CHECKS.suggestedShows));
+  assert.equal(evaluateSuggestedShows({ mode: 'suggest', text: label }, label).reason, 'the row does not show Request sent for');
+  assert.equal(evaluateSuggestedShows({ mode: 'sent', text: 'Request sent for Fri' }, label).reason, 'the row shows Request sent for another time');
+
+  const start = '2026-12-17T16:00:00.000Z';
+  assert.deepEqual(evaluateSuggestedCard({ ok: true, newest: { status: 'open', startUtc: start } }, start), pass(CHECKS.suggestedCard));
+  assert.equal(evaluateSuggestedCard({ ok: true, newest: { status: 'open', startUtc: '2026-12-18T09:00:00.000Z' } }, start).reason, 'the newest card is not at the suggested time');
+  assert.equal(evaluateSuggestedCard({ ok: true, newest: null }, start).reason, 'no call request card in the conversation');
+  assert.equal(evaluateSuggestedCard({ ok: false, reason: 'no_session' }, start).reason, 'listCards answered no_session');
+});
+
+// A tiny page for the row's page functions.
+function rowPage({ origin = STAGING_ORIGIN, inFrame = false, api = null, adapter = null, probe = { mountedAt: 1234 }, elements = {}, scripts = [] } = {}) {
+  const layer = elements.layer || null;
+  const sandbox = {
+    JSON,
+    Object,
+    String,
+    location: { origin },
+    document: {
+      querySelector: (selector) => (selector === '[data-starters-call-request-layer]' ? layer : elements[selector] || null),
+      querySelectorAll: (selector) => (selector === 'script[src]' ? scripts.map((src) => ({ src })) : []),
+    },
+  };
+  if (api) sandbox.StartersMessagesCallRequest = api;
+  if (adapter) sandbox.StartersCallRequestAdapter = adapter;
+  if (probe) sandbox[PROBE_KEY] = probe;
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  const fn = (page) => vm.runInContext(`(${page.toString()})`, sandbox);
+  return { sandbox, fn };
+}
+
+test('pageCallRequestRow returns the row\'s own snapshot, the overlay as drawn and the mount time, on staging only', () => {
+  const snapshot = rowValue().row;
+  const overlay = { getAttribute: () => 'suggest', textContent: 'Thu, 17 Dec · 5:00 PMSend call request×' };
+  const page = rowPage({ api: { snapshot: () => snapshot }, elements: { '[data-starters-call-request-row]': overlay } });
+  const value = plain(page.fn(pageCallRequestRow)(STAGING_ORIGIN, PROBE_KEY));
+  assert.deepEqual(value.row, plain(snapshot));
+  assert.deepEqual(value.overlay, { mode: 'suggest', text: overlay.textContent });
+  assert.equal(value.mountedAt, 1234);
+  assert.equal(value.apiPresent, true);
+  const empty = plain(rowPage().fn(pageCallRequestRow)(STAGING_ORIGIN, PROBE_KEY));
+  assert.deepEqual(empty, { onStaging: true, apiPresent: false, row: null, overlay: null, mountedAt: 1234 });
+  assert.deepEqual(plain(rowPage({ origin: 'https://thestarters.com' }).fn(pageCallRequestRow)(STAGING_ORIGIN, PROBE_KEY)), { onStaging: false });
+  assert.deepEqual(plain(rowPage({ inFrame: true }).fn(pageCallRequestRow)(STAGING_ORIGIN, PROBE_KEY)), { onStaging: false });
+});
+
+test('pageCallRequestClick presses only controls inside the row\'s layer, and the guarded Send only once', () => {
+  const clicks = [];
+  const button = (name, disabled = false) => ({ disabled, click: () => clicks.push(name) });
+  const controls = { '[data-starters-call-request-send]': button('send'), '[data-x]': button('x') };
+  const layer = { querySelector: (selector) => controls[selector] || null };
+  const page = rowPage({ elements: { layer } });
+  const click = page.fn(pageCallRequestClick);
+  assert.deepEqual(plain(click(STAGING_ORIGIN, '[data-missing]', '')), { ok: false, reason: 'missing' });
+  assert.deepEqual(plain(click(STAGING_ORIGIN, '[data-starters-call-request-send]', SUGGESTED_SENT_KEY)), { ok: true });
+  assert.deepEqual(plain(click(STAGING_ORIGIN, '[data-starters-call-request-send]', SUGGESTED_SENT_KEY)), { ok: false, reason: 'already_sent' });
+  assert.deepEqual(clicks, ['send']);
+  const descriptor = Object.getOwnPropertyDescriptor(page.sandbox, SUGGESTED_SENT_KEY);
+  assert.equal(descriptor.enumerable, false);
+  assert.equal(descriptor.writable, false);
+
+  const disabled = rowPage({ elements: { layer: { querySelector: () => button('off', true) } } }).fn(pageCallRequestClick);
+  assert.deepEqual(plain(disabled(STAGING_ORIGIN, '[data-starters-call-request-send]', SUGGESTED_SENT_KEY)), { ok: false, reason: 'disabled' });
+  assert.deepEqual(plain(rowPage({ elements: {} }).fn(pageCallRequestClick)(STAGING_ORIGIN, '[data-x]', '')), { ok: false, reason: 'missing' });
+  assert.deepEqual(plain(rowPage({ origin: 'https://thestarters.com', elements: { layer } }).fn(pageCallRequestClick)(STAGING_ORIGIN, '[data-x]', '')), { ok: false, reason: 'off_staging' });
+  assert.deepEqual(clicks, ['send']);
+});
+
+test('pageNoCallRequestRow counts row script tags, the row code and the layer', () => {
+  const clean = plain(rowPage({ scripts: [`${LOCAL_CODE_BASE}messages.js`] }).fn(pageNoCallRequestRow)(STAGING_ORIGIN));
+  assert.deepEqual(clean, { onStaging: true, apiPresent: false, scripts: 0, layer: false });
+  const busy = plain(rowPage({ api: {}, scripts: [`${LOCAL_CODE_BASE}messages-call-request.js`], elements: { layer: {} } }).fn(pageNoCallRequestRow)(STAGING_ORIGIN));
+  assert.deepEqual(busy, { onStaging: true, apiPresent: true, scripts: 1, layer: true });
+  assert.equal(evaluateBrandNoRow(busy, []).ok, false);
+});
+
+test('pageNewestCard reads the newest card through the page\'s adapter, status and start only', async () => {
+  const listed = [];
+  const adapter = {
+    create: (options) => ({
+      listCards: async (input) => {
+        listed.push({ options, input });
+        return { ok: true, cards: [{ requestId: 'req-secret', status: 'open', startUtc: '2026-12-17T16:00:00.000Z', starterTz: 'Europe/Berlin' }] };
+      },
+    }),
+  };
+  const read = plain(await rowPage({ adapter }).fn(pageNewestCard)(STAGING_ORIGIN, CONVERSATION_ID));
+  assert.deepEqual(read, { ok: true, newest: { status: 'open', startUtc: '2026-12-17T16:00:00.000Z' } });
+  assert.deepEqual(plain(listed), [{ options: { role: 'starter' }, input: { conversationId: CONVERSATION_ID } }]);
+  assert.deepEqual(plain(await rowPage().fn(pageNewestCard)(STAGING_ORIGIN, CONVERSATION_ID)), { ok: false, reason: 'adapter_missing' });
+  assert.deepEqual(plain(await rowPage({ origin: 'https://thestarters.com', adapter }).fn(pageNewestCard)(STAGING_ORIGIN, CONVERSATION_ID)), { ok: false, reason: 'off_staging' });
+});
+
+test('the panel sources read the row\'s mode and text, and press only Send call request', () => {
+  const run = (source, row, button) => vm.runInNewContext(source, {
+    document: {
+      getElementById: (id) => (id === 'row' ? row : null),
+      querySelector: (selector) => (selector === '[data-a="open-picker"]' ? button : null),
+    },
+  });
+  const row = (classes, hasChange, text) => ({
+    classList: { contains: (name) => classes.includes(name) },
+    querySelector: (selector) => (selector === '[data-a="change"]' && hasChange ? {} : null),
+    textContent: text,
+  });
+  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row', 'sug'], false, 'Thu'))), { mode: 'suggest', text: 'Thu' });
+  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row'], true, 'Request sent for Thu'))), { mode: 'sent', text: 'Request sent for Thu' });
+  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row'], false, 'Send call request'))), { mode: 'default', text: 'Send call request' });
+  assert.equal(run(PANEL_READ_SOURCE, null), null);
+  let pressed = 0;
+  assert.equal(run(PANEL_OPEN_PICKER_SOURCE, null, { click: () => { pressed += 1; } }), true);
+  assert.equal(pressed, 1);
+  assert.equal(run(PANEL_OPEN_PICKER_SOURCE, null, null), false);
+});
+
+test('main --call-request-row, --send-suggested-request and --local-code stop at setup without sessions', async (t) => {
+  for (const argv of [['--call-request-row'], ['--send-suggested-request'], ['--local-code', '--call-request-row'], ['--local-code']]) {
+    const sessionDir = await tempDir(t);
+    const { code, lines } = await runMain(argv, { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+    assert.equal(code, EXIT_CODES.setup, argv.join(' '));
+    const expected = [
+      'PASS setup: session folder',
+      'FAIL setup: starter session: not signed in yet (run --sign-in starter)',
+      'FAIL setup: brand session: not signed in yet (run --sign-in brand)',
+      'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
+    ];
+    if (argv.includes('--local-code')) expected.push('PASS setup: local code files');
+    expected.push(`SUMMARY ${argv.includes('--local-code') ? 2 : 1} passed, 3 failed`);
+    assert.deepEqual(lines, expected, argv.join(' '));
+    assert.deepEqual(await readdir(sessionDir), []);
   }
 });

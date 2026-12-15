@@ -11,6 +11,8 @@
 //   node scripts/staging-messages-e2e.mjs --send-test-card  # owner's go only
 //   node scripts/staging-messages-e2e.mjs --read-time [--expect-thursday-5pm]
 //   node scripts/staging-messages-e2e.mjs --seed-thursday-5pm  # owner's go only
+//   node scripts/staging-messages-e2e.mjs --local-code --call-request-row
+//   node scripts/staging-messages-e2e.mjs --local-code --send-suggested-request  # owner's go only
 //
 // No passwords. `--sign-in [starter|brand]` opens a visible Chrome window on
 // staging /login, a person signs in through Memberstack by hand, and the
@@ -41,6 +43,20 @@
 // the two owner-approved chat messages that set that time up: one as the test
 // Starter, then the reply as the test Brand, each through its own page's
 // TalkJS session, and reads each back.
+//
+// US-004, the Starter's call request row. --local-code makes this checker's
+// own Chrome serve this checkout's v3/messages.js, messages-calls.js,
+// messages-call-request.js and call-request-adapter.js in place of the
+// jsDelivr @main copies (DevTools Fetch interception of those four exact
+// URLs, nothing else), so staging runs this branch without a merge.
+// --call-request-row runs the full check, then on the Starter's page waits
+// for the row (TalkJS panel or the overlay), checks it suggests the agreed
+// Thursday 5pm within 5 s of the inbox mount, counts read-time requests from
+// DevTools Network events, opens and closes the picker, and on the Brand's
+// page checks there is no row and no read-time call. It sends nothing.
+// --send-suggested-request (owner's go only, US-004 e2e 3) does all of that,
+// then sends the suggested time once through the row's own buttons and checks
+// the row shows Request sent for it.
 //
 // Exit codes: 0 every check passed, 1 a check failed, 2 setup missing (no
 // saved session, Chrome, or a bad argument). Guide:
@@ -145,6 +161,33 @@ const SEED_EXTRA_MS = 3 * 60 * 1000;
 // Page answers that end a wait for a seed message; others are retried.
 const FINAL_SEED_READ_REASONS = Object.freeze(['not_allowed', 'off_staging']);
 
+// --local-code. Exactly these files, at exactly this jsDelivr folder (what
+// staging /messages loads since the 2026-12-15 head switch), are served from
+// this checkout in the checker's own Chrome. Nothing else is intercepted.
+export const LOCAL_CODE_BASE = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/';
+export const LOCAL_CODE_FILES = Object.freeze(['messages.js', 'messages-calls.js', 'messages-call-request.js', 'call-request-adapter.js']);
+export const LOCAL_CODE_DIR = fileURLToPath(new URL('../v3/', import.meta.url));
+// The files only a Starter's page may request.
+export const CALL_REQUEST_FILES = Object.freeze(['messages-call-request.js', 'call-request-adapter.js']);
+
+// --call-request-row and --send-suggested-request (US-004).
+export const ROW_SUGGEST_LIMIT_MS = 5000;
+// The row's own panel-to-overlay fallback is 8 s; the wait allows for it.
+const ROW_WAIT_MS = 25000;
+// After the suggestion shows, how long read-time must stay quiet.
+export const ROW_QUIET_MS = 6000;
+// The Brand's page is watched this long after its conversation is selected,
+// longer than the row's 8 s fallback.
+export const BRAND_WATCH_MS = 10000;
+const PICKER_WAIT_MS = 20000;
+const ROW_EXTRA_MS = 2 * 60 * 1000;
+const SUGGESTED_SEND_TIMEOUT_MS = 30000;
+const SUGGESTED_EXTRA_MS = 3 * 60 * 1000;
+// The panel page carries this marker (v3/messages-call-request.js PANEL_MARKER).
+export const PANEL_MARKER = 'starters-call-request-panel';
+// Set in the Starter's page before the one suggested send, so a second click refuses.
+export const SUGGESTED_SENT_KEY = '__startersSuggestedRequestSent';
+
 export const CHECK_TIMEOUT_MS = 30000;
 const POLL_MS = 250;
 const EVAL_TIMEOUT_MS = 10000;
@@ -200,11 +243,23 @@ export const CHECKS = Object.freeze({
   seedSent: (role) => `${role}: Thursday seed message sent`,
   seedShows: (role) => `${role}: Thursday seed message shows in the conversation`,
   seedStarterSeen: 'brand: the Starter\'s Thursday seed message shows for the Brand',
+  localCodeSource: 'setup: local code files',
+  localCodeServed: (role) => `${role}: this checkout's Messages code served`,
+  rowShows: 'starter: call request row shows',
+  rowSuggests: 'starter: call request row suggests the agreed Thursday 5pm',
+  rowInTime: 'starter: the suggestion shows within 5 s of the inbox mount',
+  rowReadTime: 'starter: read-time called once on open, then not again without a new message',
+  rowPicker: 'starter: the picker opens with the suggested time, ready to send',
+  brandNoRow: 'brand: no call request row',
+  brandNoReadTime: 'brand: no read-time call',
+  suggestedSent: 'starter: suggested request sent through the row',
+  suggestedShows: 'starter: the row shows Request sent for the suggested time',
+  suggestedCard: 'starter: the sent card is the newest open card at the suggested time',
   run: 'run',
 });
 
 const USAGE = [
-  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time [--expect-thursday-5pm] | --seed-thursday-5pm]',
+  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time [--expect-thursday-5pm] | --seed-thursday-5pm | [--local-code] [--call-request-row | --send-suggested-request]]',
   '  (no flag)                          check /messages for the test Starter and Brand with their saved sessions',
   '  --sign-in [starter|brand]          open Chrome so a person signs in by hand, then save that session',
   '                                     (no role: Starter, then Brand)',
@@ -219,6 +274,13 @@ const USAGE = [
   '                                     in the Starter\'s timezone (run it right after --seed-thursday-5pm)',
   '  --seed-thursday-5pm                the full check, then SENDS TWO chat messages: the Starter asks for Thursday',
   '                                     at 5pm, the Brand accepts (owner\'s go only, once; TalkJS may notify both)',
+  '  --local-code                       with the full check, --call-request-row or --send-suggested-request: this',
+  '                                     checker\'s Chrome serves this checkout\'s four Messages files instead of @main',
+  '  --call-request-row                 the full check, then the Starter\'s call request row (panel or overlay, the',
+  '                                     Thursday 5pm suggestion within 5 s, read-time count, picker) and no row for',
+  '                                     the Brand; sends nothing (read-time may make one OpenAI call on Xano)',
+  '  --send-suggested-request           --call-request-row, then SENDS ONE call request card through the row\'s own',
+  '                                     buttons and checks Request sent for (owner\'s go only; TalkJS may email the Brand)',
   'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
   `Saved sessions live in ${SESSION_DIR_ENV} (default ~/${DEFAULT_SESSION_SUBDIR}), never inside git.`,
   'Exit codes: 0 all checks passed, 1 a check failed, 2 setup missing.',
@@ -315,11 +377,14 @@ export function errorReason(error) {
 // Flags that take an optional role (`--flag`, `--flag <role>` or
 // `--flag=<role>`) and the mode each one selects. No role means both.
 const ROLE_FLAGS = Object.freeze({ '--sign-in': 'sign-in', '--forget-sessions': 'forget' });
+// The modes --local-code may go with: the ones that open signed-in /messages.
+const LOCAL_CODE_MODES = Object.freeze(['full', 'call-request-row', 'send-suggested-request']);
 
 export function parseArgs(argv) {
   const modes = new Set();
   let roles = null;
   let expectThursday = false;
+  let localCode = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const flag = Object.keys(ROLE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
@@ -330,6 +395,13 @@ export function parseArgs(argv) {
     // Exact flag only: it sends two chat messages.
     else if (arg === '--seed-thursday-5pm') modes.add('seed-thursday-5pm');
     else if (arg === '--read-time') modes.add('read-time');
+    else if (arg === '--call-request-row') modes.add('call-request-row');
+    // Exact flag only: it sends a call request card.
+    else if (arg === '--send-suggested-request') modes.add('send-suggested-request');
+    else if (arg === '--local-code') {
+      if (localCode) throw new Error('use --local-code once');
+      localCode = true;
+    }
     else if (arg === '--expect-thursday-5pm') {
       if (expectThursday) throw new Error('use --expect-thursday-5pm once');
       expectThursday = true;
@@ -349,10 +421,12 @@ export function parseArgs(argv) {
     // Echo only flag-shaped arguments: a value typed by mistake may be a secret.
     else throw new Error(/^--?[A-Za-z][A-Za-z-]{0,40}$/.test(arg) ? `unknown argument ${arg}` : 'unknown argument');
   }
-  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions, --send-test-card, --read-time and --seed-thursday-5pm');
+  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions, --send-test-card, --read-time, --seed-thursday-5pm, --call-request-row and --send-suggested-request');
   const mode = modes.size ? [...modes][0] : 'full';
   if (expectThursday && mode !== 'read-time') throw new Error('use --expect-thursday-5pm only with --read-time');
+  if (localCode && !LOCAL_CODE_MODES.includes(mode)) throw new Error('use --local-code only with the full check, --call-request-row or --send-suggested-request');
   if (expectThursday) return { mode, expect: 'thursday-5pm' };
+  if (localCode) return { mode, localCode: true };
   return Object.values(ROLE_FLAGS).includes(mode) ? { mode, roles } : { mode };
 }
 
@@ -362,6 +436,8 @@ export function runTimeoutMs(args) {
   if (args && args.mode === 'send-test-card') return RUN_TIMEOUT_MS + SEND_TEST_CARD_EXTRA_MS;
   if (args && args.mode === 'read-time') return RUN_TIMEOUT_MS + READ_TIME_EXTRA_MS + (args.expect ? READ_TIME_EXPECT_EXTRA_MS : 0);
   if (args && args.mode === 'seed-thursday-5pm') return RUN_TIMEOUT_MS + SEED_EXTRA_MS;
+  if (args && args.mode === 'call-request-row') return RUN_TIMEOUT_MS + ROW_EXTRA_MS;
+  if (args && args.mode === 'send-suggested-request') return RUN_TIMEOUT_MS + ROW_EXTRA_MS + SUGGESTED_EXTRA_MS;
   return RUN_TIMEOUT_MS;
 }
 
@@ -1047,6 +1123,228 @@ export function evaluateReadTimeThursday(call, expectedStartUtc) {
   return { ...pass(name), detail: readTimeKind(answer) };
 }
 
+// --- Call request row (--local-code, --call-request-row): pure pieces ---------
+
+// The file name when `url` is exactly one of LOCAL_CODE_FILES in
+// LOCAL_CODE_BASE (with or without a query, like messages.js?v=...), else null.
+export function localCodeFileFor(url) {
+  let parsed;
+  try {
+    parsed = new URL(String(url));
+  } catch {
+    return null;
+  }
+  const base = new URL(LOCAL_CODE_BASE);
+  if (parsed.origin !== base.origin || parsed.username || parsed.password) return null;
+  return LOCAL_CODE_FILES.find((file) => parsed.pathname === base.pathname + file) || null;
+}
+
+// DevTools Fetch patterns: one per file, so no other request is paused.
+export function localCodePatterns() {
+  return LOCAL_CODE_FILES.map((file) => ({ urlPattern: `${LOCAL_CODE_BASE}${file}*`, requestStage: 'Request' }));
+}
+
+// What each local file must contain to count as that file.
+const LOCAL_CODE_SIGNATURES = Object.freeze({
+  'messages.js': '__startersMessages3Booted',
+  'messages-calls.js': 'StartersMessagesCalls',
+  'messages-call-request.js': 'StartersMessagesCallRequest',
+  'call-request-adapter.js': 'StartersCallRequestAdapter',
+});
+
+export function evaluateLocalCodeSources(sources) {
+  const name = CHECKS.localCodeSource;
+  for (const file of LOCAL_CODE_FILES) {
+    const source = sources && sources[file];
+    if (typeof source !== 'string' || !source) return fail(name, `could not read v3/${file}`, { setup: true });
+    if (!source.includes(LOCAL_CODE_SIGNATURES[file])) return fail(name, `v3/${file} does not look like that file`, { setup: true });
+  }
+  return pass(name);
+}
+
+// Which local files a role's page was served. Both roles load messages.js
+// and messages-calls.js; only the Starter also loads the two call request files.
+export function evaluateLocalCodeServed(role, served) {
+  const name = CHECKS.localCodeServed(role);
+  const count = (file) => (served && Number(served[file])) || 0;
+  const wanted = role === 'starter' ? LOCAL_CODE_FILES : ['messages.js', 'messages-calls.js'];
+  const missing = wanted.filter((file) => count(file) === 0);
+  if (missing.length) return fail(name, `the page did not load ${missing.join(', ')} from this checkout`);
+  if (role !== 'starter') {
+    const extra = CALL_REQUEST_FILES.filter((file) => count(file) > 0);
+    if (extra.length) return fail(name, `the Brand's page loaded ${extra.join(', ')}`);
+  }
+  return { ...pass(name), detail: wanted.join(', ') };
+}
+
+// The conversation_id of a read-time POST body, or ''.
+export function readTimeConversationOf(postData) {
+  try {
+    const body = JSON.parse(String(postData || ''));
+    return body && typeof body.conversation_id === 'string' ? body.conversation_id : '';
+  } catch {
+    return '';
+  }
+}
+
+// The call request file a request URL names (any origin), or null.
+export function callRequestFileOf(url) {
+  let parsed;
+  try {
+    parsed = new URL(String(url));
+  } catch {
+    return null;
+  }
+  return CALL_REQUEST_FILES.find((file) => parsed.pathname.endsWith(`/v3/${file}`)) || null;
+}
+
+const MONTH_NAMES = Object.freeze(['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']);
+
+// The label the row shows for a time, worked out here on its own:
+// "Thu, 17 Dec · 5:00 PM" in the Starter's timezone.
+export function rowLabel(iso, timeZone) {
+  const p = zonedParts(Date.parse(iso), timeZone);
+  const hour = p.hour % 12 === 0 ? 12 : p.hour % 12;
+  return `${WEEKDAYS[p.weekday]}, ${p.day} ${MONTH_NAMES[p.month - 1]} · ${hour}:${String(p.minute).padStart(2, '0')} ${p.hour < 12 ? 'AM' : 'PM'}`;
+}
+
+// The picker's date and time inputs for a time, in the Starter's timezone.
+export function pickerValues(iso, timeZone) {
+  const p = zonedParts(Date.parse(iso), timeZone);
+  const two = (n) => String(n).padStart(2, '0');
+  return { date: `${p.year}-${two(p.month)}-${two(p.day)}`, time: `${two(p.hour)}:${two(p.minute)}` };
+}
+
+// The data: page of the row's TalkJS panel.
+export function isPanelFrameUrl(url) {
+  return typeof url === 'string' && url.startsWith('data:text/html') && url.includes(PANEL_MARKER);
+}
+
+export function rowSettled(value) {
+  const row = value && value.row;
+  return Boolean(row && row.installed && row.conversationSelected && (row.surface === 'panel' || row.surface === 'overlay'));
+}
+
+export function evaluateRowShows(value) {
+  const name = CHECKS.rowShows;
+  if (!value || !value.onStaging) return fail(name, 'the page left the staging site');
+  if (!value.apiPresent) return fail(name, 'the page has no call request row (messages-call-request.js did not load)');
+  const row = value.row;
+  if (!row || !row.installed) return fail(name, 'the row did not install');
+  if (!row.conversationSelected) return fail(name, 'the row has no two-person conversation selected');
+  if (row.surface !== 'panel' && row.surface !== 'overlay') return fail(name, `the row is still ${row.surface === 'pending' ? 'waiting for the TalkJS panel' : 'not drawn'}`);
+  return { ...pass(name), detail: row.surface === 'panel' ? 'TalkJS panel' : 'overlay' };
+}
+
+// `visible` is what the row's surface shows: { mode, text }.
+export function rowShowsSuggestion(visible, expectedLabel) {
+  return Boolean(visible && visible.mode === 'suggest' && typeof visible.text === 'string' && expectedLabel && visible.text.includes(expectedLabel));
+}
+
+export function evaluateRowSuggests(visible, expectedLabel) {
+  const name = CHECKS.rowSuggests;
+  if (!expectedLabel) return fail(name, 'not run: no send time for the Starter\'s seed message');
+  if (!visible || typeof visible !== 'object') return fail(name, 'the row could not be read');
+  if (rowShowsSuggestion(visible, expectedLabel)) return pass(name);
+  if (visible.mode === 'sent') return fail(name, 'the row shows Request sent for, not the suggestion');
+  if (visible.mode !== 'suggest') return fail(name, 'the row shows no suggestion');
+  return fail(name, 'the row suggests another time');
+}
+
+export function evaluateRowInTime(value) {
+  const name = CHECKS.rowInTime;
+  const row = value && value.row;
+  const shownAt = row && row.firstShownAt ? Number(row.firstShownAt.suggest) : 0;
+  const mountedAt = value ? Number(value.mountedAt) : 0;
+  if (!(mountedAt > 0)) return fail(name, 'the inbox mount time was not recorded');
+  if (!(shownAt > 0)) return fail(name, 'the suggestion never showed');
+  const seconds = Math.max(0, shownAt - mountedAt) / 1000;
+  if (shownAt - mountedAt > ROW_SUGGEST_LIMIT_MS) return fail(name, `it took ${seconds.toFixed(1)} s`);
+  return { ...pass(name), detail: `${seconds.toFixed(1)} s` };
+}
+
+// { shared, total, quiet }: read-time POSTs for the shared conversation, in
+// all, and during the quiet window after the suggestion showed.
+export function evaluateRowReadTime(counts) {
+  const name = CHECKS.rowReadTime;
+  const shared = Number(counts && counts.shared) || 0;
+  const total = Number(counts && counts.total) || 0;
+  const quiet = Number(counts && counts.quiet) || 0;
+  if (quiet > 0) return fail(name, `${quiet} read-time call(s) with no new message`);
+  if (shared === 0) return fail(name, 'no read-time call for the shared conversation');
+  if (shared > 1) return fail(name, `${shared} read-time calls for the shared conversation`);
+  return { ...pass(name), detail: `${total} on open, ${quiet} after` };
+}
+
+export function pickerSettled(value) {
+  const row = value && value.row;
+  return Boolean(row && row.picker && (row.callTypes !== null || row.callTypesReason));
+}
+
+export function evaluatePicker(value, expected) {
+  const name = CHECKS.rowPicker;
+  const row = value && value.row;
+  const picker = row && row.picker;
+  if (!picker) return fail(name, 'the picker did not open');
+  if (!expected || picker.date !== expected.date || picker.time !== expected.time) return fail(name, 'the picker is not set to the suggested time');
+  if (!picker.sendEnabled) {
+    return fail(name, row.callTypesReason ? `Send is off (${reasonCode(row.callTypesReason)})` : 'Send is off');
+  }
+  return { ...pass(name), detail: (row.callTypes || []).join(',') || 'no call types' };
+}
+
+export function evaluateBrandNoRow(value, requestedFiles) {
+  const name = CHECKS.brandNoRow;
+  if (!value || !value.onStaging) return fail(name, 'the page left the staging site');
+  if ((requestedFiles || []).includes('messages-call-request.js')) return fail(name, 'the Brand\'s page requested messages-call-request.js');
+  if (value.scripts > 0) return fail(name, 'the Brand\'s page has a messages-call-request.js script tag');
+  if (value.apiPresent) return fail(name, 'the Brand\'s page has the call request row code');
+  if (value.layer) return fail(name, 'the Brand\'s page shows a call request row');
+  return pass(name);
+}
+
+export function evaluateBrandNoReadTime(count) {
+  const name = CHECKS.brandNoReadTime;
+  return count === 0 ? pass(name) : fail(name, `${count} read-time call(s) from the Brand's page`);
+}
+
+// What the row reported after the one Send click.
+export function suggestedSendSettled(value) {
+  const row = value && value.row;
+  if (!row) return false;
+  if (row.view && row.view.mode === 'sent' && !row.dialog) return true;
+  return Boolean(row.picker && row.picker.lastResult && row.picker.lastResult !== 'ok');
+}
+
+export function evaluateSuggestedSent(click, value, expectedLabel) {
+  const name = CHECKS.suggestedSent;
+  if (!click || click.ok !== true) return fail(name, `the Send button was not pressed (${reasonCode(click && click.reason)})`);
+  const row = value && value.row;
+  if (!row) return fail(name, 'the row could not be read after Send');
+  if (row.picker && row.picker.lastResult && row.picker.lastResult !== 'ok') return fail(name, `the adapter answered ${reasonCode(row.picker.lastResult)}`);
+  if (!row.view || row.view.mode !== 'sent') return fail(name, 'the row did not switch to Request sent for');
+  if (row.view.label !== expectedLabel) return fail(name, 'the row switched to another time');
+  return pass(name);
+}
+
+export function evaluateSuggestedShows(visible, expectedLabel) {
+  const name = CHECKS.suggestedShows;
+  if (!visible || typeof visible !== 'object') return fail(name, 'the row could not be read');
+  if (visible.mode !== 'sent' || !String(visible.text || '').includes('Request sent for')) return fail(name, 'the row does not show Request sent for');
+  if (!String(visible.text).includes(expectedLabel)) return fail(name, 'the row shows Request sent for another time');
+  return pass(name);
+}
+
+export function evaluateSuggestedCard(read, expectedStartUtc) {
+  const name = CHECKS.suggestedCard;
+  if (!read || typeof read !== 'object') return fail(name, 'listCards returned nothing');
+  if (read.ok !== true) return fail(name, `listCards answered ${reasonCode(read.reason)}`);
+  if (!read.newest) return fail(name, 'no call request card in the conversation');
+  if (read.newest.status !== 'open') return fail(name, 'the newest card is not open');
+  if (Date.parse(read.newest.startUtc) !== Date.parse(expectedStartUtc)) return fail(name, 'the newest card is not at the suggested time');
+  return pass(name);
+}
+
 // Wraps the local adapter so it loads under ADAPTER_KEY as a non-enumerable,
 // read-only window property, and only in the top frame of the staging origin.
 // The adapter's own export check sees `module` and so leaves
@@ -1089,6 +1387,8 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
     inboxCreated: false,
     mountCalls: 0,
     mounted: false,
+    // performance.now() when the main inbox's mount resolved.
+    mountedAt: 0,
     mountFailed: false,
     authorizeCalls: 0,
     authorizedId: null,
@@ -1162,7 +1462,10 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
         throw error;
       }
       if (!main) return result;
-      return observe(result, () => { state.mounted = true; }, () => { state.mountFailed = true; });
+      return observe(result, () => {
+        state.mounted = true;
+        state.mountedAt = win.performance && typeof win.performance.now === 'function' ? win.performance.now() : 0;
+      }, () => { state.mountFailed = true; });
     });
     wrap(inbox, 'select', (original) => function select(conversation) {
       const main = inbox === mainInbox;
@@ -1587,6 +1890,96 @@ export async function pageThursdaySeed(origin, clientOwner, sentKey, input) {
   }
 }
 
+// --call-request-row, in the Starter's page: the row's own id-free snapshot
+// (window.StartersMessagesCallRequest.snapshot()), the overlay row as drawn,
+// and when the probe saw the inbox mount. Read only, top frame of staging only.
+export function pageCallRequestRow(origin, probeKey) {
+  if (window.top !== window || location.origin !== origin) return { onStaging: false };
+  const api = window.StartersMessagesCallRequest;
+  let row = null;
+  try {
+    row = api && typeof api.snapshot === 'function' ? api.snapshot() : null;
+  } catch (error) {
+    row = null;
+  }
+  const overlay = document.querySelector('[data-starters-call-request-row]');
+  const probe = Object.prototype.hasOwnProperty.call(window, probeKey) ? window[probeKey] : null;
+  return {
+    onStaging: true,
+    apiPresent: Boolean(api),
+    row: row ? JSON.parse(JSON.stringify(row)) : null,
+    overlay: overlay ? { mode: overlay.getAttribute('data-starters-call-request-row') || '', text: overlay.textContent || '' } : null,
+    mountedAt: probe && typeof probe.mountedAt === 'number' ? probe.mountedAt : 0,
+  };
+}
+
+// Clicks one control of the row's UI that this page draws (the overlay row
+// and the picker), found inside the row's layer only. With guardKey (the one
+// suggested Send) it refuses a second time in the same page.
+export function pageCallRequestClick(origin, selector, guardKey) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  const layer = document.querySelector('[data-starters-call-request-layer]');
+  const target = layer ? layer.querySelector(selector) : null;
+  if (!target) return { ok: false, reason: 'missing' };
+  if (target.disabled) return { ok: false, reason: 'disabled' };
+  if (guardKey) {
+    if (Object.prototype.hasOwnProperty.call(window, guardKey)) return { ok: false, reason: 'already_sent' };
+    Object.defineProperty(window, guardKey, { value: true, enumerable: false, configurable: false, writable: false });
+  }
+  target.click();
+  return { ok: true };
+}
+
+// --call-request-row, in the Brand's page: is any of the row there?
+export function pageNoCallRequestRow(origin) {
+  if (window.top !== window || location.origin !== origin) return { onStaging: false };
+  let scripts = 0;
+  const tags = document.querySelectorAll('script[src]');
+  for (let i = 0; i < tags.length; i += 1) {
+    if (String(tags[i].src).indexOf('/v3/messages-call-request.js') !== -1) scripts += 1;
+  }
+  return {
+    onStaging: true,
+    apiPresent: typeof window.StartersMessagesCallRequest !== 'undefined',
+    scripts,
+    layer: Boolean(document.querySelector('[data-starters-call-request-layer]')),
+  };
+}
+
+// --send-suggested-request, in the Starter's page: the newest call request
+// card, read through the page's own adapter (the one the row sent with).
+// Returns its status and start only.
+export async function pageNewestCard(origin, conversationId) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  const api = window.StartersCallRequestAdapter;
+  if (!api || typeof api.create !== 'function') return { ok: false, reason: 'adapter_missing' };
+  const result = await api.create({ role: 'starter' }).listCards({ conversationId });
+  if (!result || result.ok !== true) return { ok: false, reason: result && typeof result.reason === 'string' ? result.reason : '' };
+  const newest = Array.isArray(result.cards) && result.cards.length ? result.cards[0] : null;
+  return { ok: true, newest: newest ? { status: String(newest.status || ''), startUtc: String(newest.startUtc || '') } : null };
+}
+
+// Evaluated in the row's TalkJS panel page (an isolated world in that frame):
+// what the panel shows. Fixed source, no arguments.
+export const PANEL_READ_SOURCE = [
+  '(() => {',
+  '  const row = document.getElementById("row");',
+  '  if (!row) return null;',
+  '  const mode = row.classList.contains("sug") ? "suggest" : (row.querySelector("[data-a=\\"change\\"]") ? "sent" : "default");',
+  '  return { mode, text: row.textContent || "" };',
+  '})()',
+].join('\n');
+
+// Clicks the panel's own Send call request button. Fixed source.
+export const PANEL_OPEN_PICKER_SOURCE = [
+  '(() => {',
+  '  const button = document.querySelector("[data-a=\\"open-picker\\"]");',
+  '  if (!button) return false;',
+  '  button.click();',
+  '  return true;',
+  '})()',
+].join('\n');
+
 // --- Chrome and the DevTools Protocol ----------------------------------------
 
 // --sign-in runs the same flags without --headless. Both keep the mock
@@ -1648,6 +2041,7 @@ class CdpConnection {
     this.socket = socket;
     this.nextId = 1;
     this.pending = new Map();
+    this.listeners = new Set();
     this.closed = false;
     socket.addEventListener('message', (event) => this.onMessage(event.data));
     socket.addEventListener('close', () => this.onClose());
@@ -1677,13 +2071,29 @@ class CdpConnection {
     } catch {
       return;
     }
-    if (message.id === undefined) return;
+    if (message.id === undefined) {
+      if (typeof message.method !== 'string') return;
+      for (const listener of this.listeners) {
+        try {
+          listener(message);
+        } catch {
+          // A listener never breaks the connection.
+        }
+      }
+      return;
+    }
     const entry = this.pending.get(message.id);
     if (!entry) return;
     this.pending.delete(message.id);
     clearTimeout(entry.timer);
     if (message.error) entry.reject(new Error(`${entry.method} failed: ${message.error.message || 'unknown error'}`));
     else entry.resolve(message.result || {});
+  }
+
+  // DevTools events ({ method, params, sessionId }). Returns the unsubscribe.
+  onEvent(listener) {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   onClose() {
@@ -2350,6 +2760,255 @@ async function runSeed(cdp, page, role, selectedId, seed, report, sensitive) {
   await settle((value) => evaluateSeedMessage(CHECKS.seedShows('brand'), value, 1, { fromMe: true, sentId: seed.ids.brand, afterIndex: 0 }));
 }
 
+// --- Call request row (--local-code, --call-request-row): in the browser ------
+
+const LOCAL_CODE_HEADERS = Object.freeze([
+  { name: 'Content-Type', value: 'application/javascript; charset=utf-8' },
+  { name: 'Cache-Control', value: 'no-store' },
+  { name: 'Access-Control-Allow-Origin', value: '*' },
+]);
+
+// Turns on, before /messages loads, what the row checks watch in that role's
+// page: with `localCode` ({ sources }) the four local files are served in
+// place of the jsDelivr @main copies (every other paused request is let
+// through unchanged, and only those four URLs are paused at all); with
+// `network`, read-time POSTs and call request file requests are recorded;
+// with `frames`, the page's out-of-process frames (TalkJS, and the panel in
+// it) are attached so the panel can be read. Records stay in this process
+// and are never printed.
+async function instrumentPage(cdp, page, { localCode = null, network = false, frames = false } = {}) {
+  const state = {
+    pageSessionId: page.sessionId,
+    served: {},
+    readTimePosts: [],
+    callRequestRequests: [],
+    frameSessions: new Set(),
+    stop: () => {},
+  };
+  const owned = (sessionId) => sessionId === page.sessionId || state.frameSessions.has(sessionId);
+  state.stop = cdp.onEvent((message) => {
+    const params = message.params || {};
+    if (message.method === 'Fetch.requestPaused' && localCode && message.sessionId === page.sessionId) {
+      const file = localCodeFileFor(params.request && params.request.url);
+      const source = file ? localCode.sources[file] : null;
+      if (source) {
+        state.served[file] = (state.served[file] || 0) + 1;
+        cdp.send('Fetch.fulfillRequest', {
+          requestId: params.requestId,
+          responseCode: 200,
+          responseHeaders: LOCAL_CODE_HEADERS.map((header) => ({ ...header })),
+          body: Buffer.from(source, 'utf8').toString('base64'),
+        }, message.sessionId).catch(() => {});
+      } else {
+        cdp.send('Fetch.continueRequest', { requestId: params.requestId }, message.sessionId).catch(() => {});
+      }
+    } else if (message.method === 'Network.requestWillBeSent' && network && message.sessionId === page.sessionId) {
+      const request = params.request || {};
+      if (request.method === 'POST' && request.url === READ_TIME_URL) {
+        state.readTimePosts.push({ at: Date.now(), conversationId: readTimeConversationOf(request.postData) });
+      }
+      const file = callRequestFileOf(request.url);
+      if (file) state.callRequestRequests.push(file);
+    } else if (message.method === 'Target.attachedToTarget' && frames && owned(message.sessionId)) {
+      const info = params.targetInfo || {};
+      if (info.type === 'iframe' && params.sessionId) {
+        state.frameSessions.add(params.sessionId);
+        cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, params.sessionId).catch(() => {});
+      }
+    } else if (message.method === 'Target.detachedFromTarget' && frames) {
+      state.frameSessions.delete(params.sessionId);
+    }
+  });
+  if (localCode) await cdp.send('Fetch.enable', { patterns: localCodePatterns() }, page.sessionId);
+  if (network) await cdp.send('Network.enable', {}, page.sessionId);
+  if (frames) await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, page.sessionId);
+  return state;
+}
+
+function findFrame(tree, test) {
+  if (!tree) return null;
+  if (tree.frame && test(tree.frame)) return tree.frame;
+  for (const child of tree.childFrames || []) {
+    const found = findFrame(child, test);
+    if (found) return found;
+  }
+  return null;
+}
+
+// The row's panel frame, in the page or any attached frame target.
+async function findPanelFrame(cdp, instrumentation) {
+  for (const sessionId of [instrumentation.pageSessionId, ...instrumentation.frameSessions]) {
+    let tree = null;
+    try {
+      ({ frameTree: tree } = await cdp.send('Page.getFrameTree', {}, sessionId, 5000));
+    } catch {
+      continue;
+    }
+    const frame = findFrame(tree, (candidate) => isPanelFrameUrl(candidate.url));
+    if (frame) return { sessionId, frameId: frame.id };
+  }
+  return null;
+}
+
+// Runs fixed source in an isolated world of the panel frame: it shares the
+// panel's DOM, not its scripts.
+async function evalInPanel(cdp, instrumentation, source) {
+  const frame = await findPanelFrame(cdp, instrumentation);
+  if (!frame) return null;
+  const { executionContextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frame.frameId, worldName: 'staging-messages-e2e' }, frame.sessionId, 5000);
+  const { result, exceptionDetails } = await cdp.send('Runtime.evaluate', {
+    expression: source, contextId: executionContextId, returnByValue: true, silent: true,
+  }, frame.sessionId, 5000);
+  if (exceptionDetails) throw new Error('the panel check threw');
+  return result ? result.value : null;
+}
+
+// What the row's surface shows now: the panel read in its own frame, or the
+// overlay read in the page.
+// `problem` names, with a fixed label, why nothing could be read.
+async function readVisibleRow(cdp, page, instrumentation, surface) {
+  if (surface === 'panel') {
+    try {
+      const frame = await findPanelFrame(cdp, instrumentation);
+      if (!frame) return { visible: null, problem: 'the panel frame was not found' };
+      const visible = await evalInPanel(cdp, instrumentation, PANEL_READ_SOURCE);
+      return { visible, problem: visible ? '' : 'the panel page has no row' };
+    } catch {
+      return { visible: null, problem: 'the panel frame could not be read' };
+    }
+  }
+  const value = await callInPage(cdp, page, pageCallRequestRow, [STAGING_ORIGIN, PROBE_KEY]).catch(() => null);
+  return value && value.overlay ? { visible: value.overlay, problem: '' } : { visible: null, problem: 'the overlay row is not in the page' };
+}
+
+async function pollVisibleRow(cdp, page, instrumentation, surface, isDone, timeoutMs = CHECK_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  let read = null;
+  for (;;) {
+    read = await readVisibleRow(cdp, page, instrumentation, surface);
+    if (isDone(read.visible)) return { value: read.visible, timedOut: false, problem: '' };
+    if (Date.now() >= deadline) return { value: read.visible, timedOut: true, problem: read.problem };
+    await sleep(500);
+  }
+}
+
+// The row's own state, as fixed labels, for a failure reason.
+export function rowStateNote(value) {
+  const row = value && value.row;
+  if (!row) return '';
+  const view = row.view && row.view.mode ? row.view.mode : 'none';
+  const shown = row.shown && row.shown.mode ? row.shown.mode : 'nothing';
+  const read = row.readTime && /^[a-z-]{1,20}$/.test(row.readTime.lastOutcome || '') ? row.readTime.lastOutcome : 'no answer';
+  const readies = Number(row.panelReadies) || 0;
+  return `row state ${view}, ${row.surface || 'no surface'} shows ${shown}, panel loads ${readies}, read-time ${read}`;
+}
+
+const ROW_STARTER_CHECKS = Object.freeze([
+  CHECKS.readTimeSeedFound, CHECKS.rowShows, CHECKS.rowSuggests, CHECKS.rowInTime, CHECKS.rowReadTime, CHECKS.rowPicker,
+]);
+const SUGGESTED_CHECKS = Object.freeze([CHECKS.suggestedSent, CHECKS.suggestedShows, CHECKS.suggestedCard]);
+
+// US-004 e2e 1 and 2 on the Starter's page, and with `suggested` (the run's
+// state for --send-suggested-request) e2e 3: one send through the row.
+async function runCallRequestRow(cdp, page, selectedId, instrumentation, report, { suggested = null } = {}) {
+  const later = suggested ? [...ROW_STARTER_CHECKS, ...SUGGESTED_CHECKS] : [...ROW_STARTER_CHECKS];
+  const done = new Set();
+  const say = (result) => {
+    done.add(result.name);
+    report(result);
+  };
+  const notRun = (reason) => {
+    for (const name of later) if (!done.has(name)) say(fail(name, reason));
+  };
+
+  // The agreed time the shared conversation holds (US-003's seed).
+  const seed = await readSeed(cdp, page, selectedId, ['', ''], evaluateThursdaySeedFound);
+  const seedFound = withWait(evaluateThursdaySeedFound(seed.value), seed.timedOut);
+  say(seedFound);
+  const sentAt = seedFound.ok ? seedSentAt(seed.value) : null;
+
+  const shows = await pollPage(cdp, page, pageCallRequestRow, [STAGING_ORIGIN, PROBE_KEY], rowSettled, { pollMs: 500 });
+  const showsResult = withWait(evaluateRowShows(shows.value), shows.timedOut);
+  say(showsResult);
+  if (!showsResult.ok) return notRun('not run: the row did not show');
+  const surface = shows.value.row.surface;
+  const starterTz = shows.value.row.starterTz;
+  let expected = null;
+  try {
+    expected = sentAt !== null && starterTz ? comingThursday5pmUtc(sentAt, starterTz) : null;
+  } catch {
+    expected = null;
+  }
+  const expectedLabel = expected ? rowLabel(expected, starterTz) : '';
+
+  const visible = await pollVisibleRow(cdp, page, instrumentation, surface, (value) => rowShowsSuggestion(value, expectedLabel));
+  const timing = await callInPage(cdp, page, pageCallRequestRow, [STAGING_ORIGIN, PROBE_KEY]).catch(() => null);
+  let suggests = withWait(evaluateRowSuggests(visible.value, expectedLabel), visible.timedOut);
+  if (!suggests.ok) {
+    const notes = [visible.problem, rowStateNote(timing)].filter(Boolean).join('; ');
+    if (notes) suggests = { ...suggests, reason: `${suggests.reason} (${notes})` };
+  }
+  say(suggests);
+  say(evaluateRowInTime(timing));
+
+  const before = instrumentation.readTimePosts.length;
+  await sleep(ROW_QUIET_MS);
+  const posts = instrumentation.readTimePosts.slice();
+  say(evaluateRowReadTime({
+    shared: posts.filter((post) => post.conversationId === selectedId).length,
+    total: posts.length,
+    quiet: posts.length - before,
+  }));
+
+  if (!suggests.ok) return notRun('not run: the row does not suggest the agreed time');
+  // Open the picker through the row's own button.
+  let opened = false;
+  if (surface === 'panel') opened = await evalInPanel(cdp, instrumentation, PANEL_OPEN_PICKER_SOURCE).catch(() => false);
+  else {
+    const click = await callInPage(cdp, page, pageCallRequestClick, [STAGING_ORIGIN, '[data-starters-call-request-row] [data-a="open-picker"]', '']).catch(() => null);
+    opened = Boolean(click && click.ok);
+  }
+  if (!opened) return notRun('not run: the row\'s Send call request button could not be pressed');
+  const picker = await pollPage(cdp, page, pageCallRequestRow, [STAGING_ORIGIN, PROBE_KEY], pickerSettled, { timeoutMs: PICKER_WAIT_MS, pollMs: 500 });
+  const pickerResult = evaluatePicker(picker.value, pickerValues(expected, starterTz));
+  say(pickerResult);
+
+  if (!suggested) {
+    await callInPage(cdp, page, pageCallRequestClick, [STAGING_ORIGIN, '[data-starters-call-request-dialog] [data-a="close"]', '']).catch(() => null);
+    return undefined;
+  }
+  if (!pickerResult.ok) return notRun('not run: the picker was not ready to send');
+  if (suggested.attempted) return notRun('not run: this run already tried its one send');
+
+  // The run's one send, through the picker's own Send button. Never retried.
+  suggested.attempted = true;
+  let click;
+  try {
+    click = await callInPage(cdp, page, pageCallRequestClick, [STAGING_ORIGIN, '[data-starters-call-request-send]', SUGGESTED_SENT_KEY]);
+  } catch (error) {
+    return notRun(`${errorReason(error)}; a card may still have been sent, so look at the conversation before running again`);
+  }
+  const after = await pollPage(cdp, page, pageCallRequestRow, [STAGING_ORIGIN, PROBE_KEY], suggestedSendSettled, { timeoutMs: SUGGESTED_SEND_TIMEOUT_MS, pollMs: 500 });
+  const sent = evaluateSuggestedSent(click, after.value, expectedLabel);
+  say(sent);
+  if (!sent.ok) return notRun('not run: the suggested request was not sent');
+  const shown = await pollVisibleRow(cdp, page, instrumentation, surface, (value) => Boolean(value && value.mode === 'sent' && String(value.text || '').includes(expectedLabel)));
+  say(withWait(evaluateSuggestedShows(shown.value, expectedLabel), shown.timedOut));
+  const card = await pollPage(cdp, page, pageNewestCard, [STAGING_ORIGIN, selectedId],
+    (value) => Boolean(value && (value.ok !== true ? FINAL_READ_REASONS.includes(value.reason) : value.newest && Date.parse(value.newest.startUtc) === Date.parse(expected))),
+    { pollMs: CARD_POLL_MS });
+  say(withWait(evaluateSuggestedCard(card.value, expected), card.timedOut));
+  return undefined;
+}
+
+// US-004 e2e 4 on the Brand's page: no row, no read-time call.
+async function runBrandNoRow(cdp, page, instrumentation, report) {
+  await sleep(BRAND_WATCH_MS);
+  const value = await callInPage(cdp, page, pageNoCallRequestRow, [STAGING_ORIGIN]);
+  report(evaluateBrandNoRow(value, instrumentation.callRequestRequests));
+  report(evaluateBrandNoReadTime(instrumentation.readTimePosts.length));
+}
+
 // One headless Chrome per role, each on that role's saved profile (`profiles`),
 // and only one open at a time: with two open at once, Chrome's crash handler
 // stayed running after the run. Each role's Chrome opens twice, once to check
@@ -2360,10 +3019,19 @@ async function runSeed(cdp, page, role, selectedId, seed, report, sensitive) {
 // step before it closes. With `seed` (--seed-thursday-5pm only) each role's
 // /messages Chrome runs its seed step: the Starter asks, then the Brand
 // answers.
-async function runSignedIn(chrome, profiles, conversationId, report, sensitive, { card = null, readTime = null, seed = null } = {}) {
+async function runSignedIn(chrome, profiles, conversationId, report, sensitive, { card = null, readTime = null, seed = null, localCode = null, row = null } = {}) {
   const roles = {};
   for (const role of ROLES) {
     const pending = new Set([CHECKS.signedIn(role), CHECKS.inboxMounted(role), CHECKS.authorized(role), CHECKS.selected(role)]);
+    if (localCode) pending.add(CHECKS.localCodeServed(role));
+    if (row && role === 'starter') {
+      for (const name of ROW_STARTER_CHECKS) pending.add(name);
+      if (row.suggested) for (const name of SUGGESTED_CHECKS) pending.add(name);
+    }
+    if (row && role === 'brand') {
+      pending.add(CHECKS.brandNoRow);
+      pending.add(CHECKS.brandNoReadTime);
+    }
     if (card && role === 'starter') pending.add(CHECKS.testCardSent);
     if (card) pending.add(CHECKS.testCardShows(role));
     if (readTime && role === 'starter') {
@@ -2421,10 +3089,15 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       continue;
     }
     let browser = null;
+    let instrumentation = null;
     try {
       browser = await launchChrome(chrome.path, { profileDir: profiles[role] });
       const page = await openPage(browser.cdp);
+      if (localCode || row) {
+        instrumentation = await instrumentPage(browser.cdp, page, { localCode, network: Boolean(row), frames: Boolean(row) && role === 'starter' });
+      }
       const outcome = await checkMessages(browser.cdp, page, role, target, conversationId, reportFor(role), sensitive);
+      if (localCode) reportFor(role)(evaluateLocalCodeServed(role, instrumentation.served));
       roles[role].selectedId = outcome.selectedId;
       if (outcome.skipped) failRest(role, outcome.skipped);
       else if (card && outcome.selectedId) await runTestCard(browser.cdp, page, role, outcome.selectedId, card, reportFor(role), sensitive);
@@ -2435,11 +3108,17 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
         if (outcome.selectedId) await runReadTime(browser.cdp, page, outcome.selectedId, reportFor(role), sensitive, { expectThursday: readTime.expectThursday });
         else failRest(role, 'not run: the shared conversation was not selected');
       }
+      if (row && !outcome.skipped) {
+        if (!outcome.selectedId) failRest(role, 'not run: the shared conversation was not selected');
+        else if (role === 'starter') await runCallRequestRow(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role), { suggested: row.suggested });
+        else await runBrandNoRow(browser.cdp, page, instrumentation, reportFor(role));
+      }
     } catch (error) {
       failRest(role, browser
         ? errorReason(error)
         : `Chrome did not start again: ${await launchFailureReason(profiles[role], error)}`);
     } finally {
+      if (instrumentation) instrumentation.stop();
       await closeChrome(browser);
     }
     failRest(role, 'not run');
@@ -2471,7 +3150,7 @@ async function startChrome(chrome, report, { role = null, profileDir = null, hea
 // readTime (--read-time only, { expectThursday }) it runs the read-time step
 // for the Starter. With seedThursday (--seed-thursday-5pm only) it runs the
 // seed step for each role.
-async function runFull(env, report, sensitive, { sendTestCard = false, readTime = null, seedThursday = false } = {}) {
+async function runFull(env, report, sensitive, { sendTestCard = false, readTime = null, seedThursday = false, localCode = false, row = null } = {}) {
   const conversation = parseConversation(env);
   if (conversation.conversationId) sensitive.add(conversation.conversationId);
   const setup = conversationChecks(conversation);
@@ -2493,6 +3172,14 @@ async function runFull(env, report, sensitive, { sendTestCard = false, readTime 
   const seed = seedThursday
     ? { conversationId: null, attempted: { starter: false, brand: false }, ids: { starter: '', brand: '' }, starterShown: false }
     : null;
+  let local = null;
+  if (localCode) {
+    const sources = {};
+    for (const file of LOCAL_CODE_FILES) sources[file] = await readFile(join(LOCAL_CODE_DIR, file), 'utf8').catch(() => null);
+    setup.push(evaluateLocalCodeSources(sources));
+    local = { sources };
+  }
+  const rowState = row ? { suggested: row.suggested ? { attempted: false } : null } : null;
   for (const result of setup) report(result);
   if (setup.some((result) => !result.ok)) return;
 
@@ -2502,7 +3189,7 @@ async function runFull(env, report, sensitive, { sendTestCard = false, readTime 
   // update it.
   const profiles = {};
   for (const role of ROLES) profiles[role] = sessionFolder(session.dir, role);
-  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, { card, readTime, seed });
+  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, { card, readTime, seed, localCode: local, row: rowState });
 }
 
 async function runSmoke(env, report) {
@@ -2580,8 +3267,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       await runFull(env, report, sensitive, { readTime: { expectThursday: args.expect === 'thursday-5pm' } });
     } else if (args.mode === 'seed-thursday-5pm') {
       await runFull(env, report, sensitive, { seedThursday: true });
+    } else if (args.mode === 'call-request-row') {
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: false } });
+    } else if (args.mode === 'send-suggested-request') {
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: true } });
     } else {
-      await runFull(env, report, sensitive);
+      await runFull(env, report, sensitive, { localCode: args.localCode === true });
     }
   } catch (error) {
     report(fail(CHECKS.run, errorReason(error)));

@@ -1815,3 +1815,300 @@ test('a reconnected inbox opts in again, and a stale mount never does', async ()
   assert.equal(attached.length, 1)
   assert.equal(attached[0].role, 'starter')
 })
+
+/* ------------------------- call request row (US-004) ------------------------ */
+
+const STAGING_HOST = 'the-starters-3-0.webflow.io'
+const MAIN_SRC = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js?v=1.59.732'
+const MAIN_BASE = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/'
+
+function callRequestScripts(loaded) {
+  return loaded.calls.scripts.filter((script) => script.dataset.startersCallRequest === 'true')
+}
+
+// Plays the two call request files arriving: each defines its global, then
+// its tag's onload fires.
+function deliverCallRequest(loaded, install) {
+  loaded.window.StartersCallRequestAdapter = { create() {} }
+  loaded.window.StartersMessagesCallRequest = { install }
+  for (const script of callRequestScripts(loaded)) script.onload()
+}
+
+test('a Starter on the staging site loads the adapter and the row from messages.js\'s own jsDelivr ref, then installs the row after the mount', async () => {
+  const installs = []
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '',
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_SRC,
+  })
+  await settle()
+
+  const scripts = callRequestScripts(loaded)
+  assert.deepEqual(scripts.map((script) => script.src), [
+    MAIN_BASE + 'call-request-adapter.js',
+    MAIN_BASE + 'messages-call-request.js',
+  ])
+  assert.ok(scripts.every((script) => script.async === true))
+  assert.equal(loaded.calls.mounted.length, 1)
+
+  // TalkJS selected a conversation before the row arrived.
+  const selection = { conversation: { id: 'conv_shared' }, others: [{ id: OTHER_ID, name: 'Brand' }] }
+  for (const handler of loaded.calls.conversationSelected) handler(selection)
+
+  deliverCallRequest(loaded, (options) => installs.push(options))
+  await settle()
+
+  assert.equal(installs.length, 1)
+  const options = installs[0]
+  assert.equal(options.container, loaded.container)
+  assert.equal(options.member.id, MY_ID)
+  assert.equal(typeof options.session.createInbox, 'function')
+  assert.equal(typeof options.inbox.mount, 'function')
+  assert.equal(options.selection(), selection)
+  assert.equal(options.isCurrent(), true)
+  assert.deepEqual(loaded.errors, [])
+})
+
+test('the call request files keep the ref messages.js was served from', async () => {
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '',
+    hostname: STAGING_HOST,
+    currentScriptSrc: 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@v1.59.733/v3/messages.js',
+  })
+  await settle()
+  assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
+    'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@v1.59.733/v3/call-request-adapter.js',
+    'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@v1.59.733/v3/messages-call-request.js',
+  ])
+  deliverCallRequest(loaded, () => {})
+  await settle()
+})
+
+test('localhost QA loads the call request files from the page\'s own server', async () => {
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '',
+    hostname: 'localhost',
+    currentScriptSrc: 'http://localhost:8080/v3/messages.js',
+  })
+  await settle()
+  assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
+    'http://localhost:8080/v3/call-request-adapter.js',
+    'http://localhost:8080/v3/messages-call-request.js',
+  ])
+  deliverCallRequest(loaded, () => {})
+  await settle()
+})
+
+test('thestarters.com never requests the call request files, not even for a Starter with STARTERS_DEBUG', async () => {
+  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'hirethestarters.com']) {
+    const loaded = loadMessages({
+      member: withPlans([TALENT_PLAN]),
+      search: '',
+      hostname,
+      currentScriptSrc: 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
+    })
+    loaded.window.STARTERS_DEBUG = true
+    await settle()
+    assert.deepEqual(callRequestScripts(loaded), [], hostname)
+    assert.equal(loaded.calls.mounted.length, 1, hostname)
+  }
+})
+
+test('on thestarters.com a Starter\'s page adds nothing: no file, listener, timer or install, even with the row code already on the page', async () => {
+  const SELECTED = { conversation: { id: 'conv_shared' }, others: [{ id: OTHER_ID, name: 'Brand' }], me: { id: MY_ID } }
+  for (const hostname of ['thestarters.com', 'www.thestarters.com']) {
+    const used = []
+    const runs = {}
+    // A Starter, and a member with no mapped plan (who never gets the row on
+    // any host): on production their pages must do exactly the same things.
+    for (const [label, plans] of [['starter', [TALENT_PLAN]], ['no plan', []]]) {
+      const loaded = loadMessages({
+        member: withPlans(plans),
+        search: '?with=' + OTHER_ID,
+        hostname,
+        currentScriptSrc: 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
+      })
+      loaded.window.STARTERS_DEBUG = true
+      loaded.window.StartersCallRequestAdapter = { create() { used.push('adapter') } }
+      loaded.window.StartersMessagesCallRequest = { install() { used.push('install') } }
+      await settle()
+      for (const handler of loaded.calls.conversationSelected) handler(SELECTED)
+      await settle()
+      runs[label] = {
+        scripts: loaded.calls.scripts.map((script) => script.src),
+        timers: loaded.calls.timers.map((timer) => timer.ms),
+        selectionListeners: loaded.calls.conversationSelected.length,
+        mounted: loaded.calls.mounted.length,
+        selected: loaded.calls.selected.length,
+        errors: loaded.errors,
+      }
+    }
+    assert.deepEqual(runs.starter, runs['no plan'], hostname)
+    assert.equal(runs.starter.selectionListeners, 1, hostname + ': only the identity listener')
+    assert.equal(runs.starter.mounted, 1, hostname)
+    assert.equal(runs.starter.selected, 1, hostname + ': the deep link still opens')
+    assert.deepEqual(used, [], hostname)
+  }
+})
+
+test('only the exact staging host counts: lookalikes and other webflow.io sites load nothing', async () => {
+  for (const hostname of [
+    'the-starters-3-0.webflow.io.evil.example',
+    'notthe-starters-3-0.webflow.io',
+    'other-site.webflow.io',
+    'abc.trycloudflare.com',
+  ]) {
+    const loaded = loadMessages({
+      member: withPlans([TALENT_PLAN]),
+      search: '',
+      hostname,
+      currentScriptSrc: MAIN_SRC,
+    })
+    await settle()
+    assert.deepEqual(callRequestScripts(loaded), [], hostname)
+  }
+})
+
+test('the staging host upper-cased still counts as staging', async () => {
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '',
+    hostname: 'The-Starters-3-0.Webflow.io',
+    currentScriptSrc: MAIN_SRC,
+  })
+  await settle()
+  assert.equal(callRequestScripts(loaded).length, 2)
+  deliverCallRequest(loaded, () => {})
+  await settle()
+})
+
+test('Brands, unmapped and conflicting plans never request the call request files', async () => {
+  for (const plans of [[PAID_BRAND_PLAN], [], [PAID_BRAND_PLAN, TALENT_PLAN]]) {
+    const loaded = loadMessages({
+      member: withPlans(plans),
+      search: '',
+      hostname: STAGING_HOST,
+      currentScriptSrc: MAIN_SRC,
+    })
+    await settle()
+    assert.deepEqual(callRequestScripts(loaded), [])
+    assert.equal(loaded.calls.mounted.length, 1)
+  }
+})
+
+test('messages.js served from anywhere but the repository\'s jsDelivr v3 folder loads nothing', async () => {
+  for (const currentScriptSrc of [
+    undefined,
+    'https://cdn.jsdelivr.net/gh/someone-else/starters-webflow@main/v3/messages.js',
+    'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v2/messages.js',
+    'http://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js',
+    'https://evil.example/gh/the-starters/starters-webflow@main/v3/messages.js',
+    'https://the-starters-3-0.webflow.io/v3/messages.js',
+  ]) {
+    const loaded = loadMessages({
+      member: withPlans([TALENT_PLAN]),
+      search: '',
+      hostname: STAGING_HOST,
+      currentScriptSrc,
+    })
+    await settle()
+    assert.deepEqual(callRequestScripts(loaded), [], String(currentScriptSrc))
+  }
+})
+
+test('a call request file that fails to load leaves the inbox working, with no error and no install', async () => {
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '?with=' + OTHER_ID,
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_SRC,
+  })
+  await settle()
+  const [adapter, row] = callRequestScripts(loaded)
+  loaded.window.StartersCallRequestAdapter = { create() {} }
+  adapter.onload()
+  row.onerror()
+  await settle()
+
+  assert.equal(loaded.calls.mounted.length, 1)
+  assert.equal(loaded.calls.selected.length, 1)
+  assert.equal(loaded.container.children.length, 0)
+  assert.deepEqual(loaded.errors, [])
+  assert.ok(loaded.warnings.some((line) => /call request row did not start/.test(line)))
+})
+
+test('a call request file that never arrives gives up after 15 seconds without touching the inbox', async () => {
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '',
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_SRC,
+  })
+  await settle()
+  const timers = loaded.calls.timers.filter((timer) => timer.ms === 15000)
+  assert.ok(timers.length >= 2)
+  timers.forEach((timer) => timer.fire())
+  await settle()
+
+  assert.equal(loaded.calls.mounted.length, 1)
+  assert.deepEqual(loaded.errors, [])
+  assert.ok(loaded.warnings.some((line) => /call request row did not start/.test(line)))
+  // Late arrivals change nothing.
+  deliverCallRequest(loaded, () => {
+    throw new Error('must not install')
+  })
+  await settle()
+})
+
+test('a row whose install throws leaves the inbox and the deep link working', async () => {
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '?with=' + OTHER_ID,
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_SRC,
+  })
+  await settle()
+  deliverCallRequest(loaded, () => {
+    throw new Error('panel refused')
+  })
+  await settle()
+
+  assert.equal(loaded.calls.mounted.length, 1)
+  assert.equal(loaded.calls.selected.length, 1)
+  assert.deepEqual(loaded.errors, [])
+})
+
+test('a stale mount never installs the call request row', async () => {
+  const installs = []
+  let releaseFirstMount
+  let mountAttempt = 0
+  const firstMount = new Promise((resolve) => {
+    releaseFirstMount = resolve
+  })
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '',
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_SRC,
+    onMount: () => {
+      mountAttempt += 1
+      return mountAttempt === 1 ? firstMount : Promise.resolve()
+    },
+  })
+  await settle(2)
+  deliverCallRequest(loaded, (options) => installs.push(options))
+  const firstLifecycle = loaded.calls.authSessions[0]
+  firstLifecycle.onInvalidate()
+  await firstLifecycle.onReconnect()
+  await settle()
+  releaseFirstMount()
+  await settle()
+
+  // Only the reconnected mount installs, once; the scripts load once.
+  assert.equal(installs.length, 1)
+  assert.equal(installs[0].isCurrent(), true)
+  assert.equal(callRequestScripts(loaded).length, 2)
+})
