@@ -117,9 +117,11 @@ every field name above except these:
 
 ## Can the browser post the card?
 
-Yes. The TalkJS Classic SDK accepts custom data on a message the browser sends,
-with browser conversation synchronization off, in an existing conversation
-that Xano owns. Evidence, gathered on 2026-12-15 without sending anything:
+Yes, by the TalkJS docs and the SDK source. It is not proven live yet (see the
+end of this section). The TalkJS Classic SDK accepts custom data on a message
+the browser sends, with browser conversation synchronization off, in an
+existing conversation that Xano owns. Evidence, gathered on 2026-12-15 without
+sending anything:
 
 1. TalkJS docs,
    [Browser synchronization](https://talkjs.com/docs/Features/Security/Browser_Synchronization/):
@@ -158,11 +160,14 @@ So client mode posts the card through
 `session.getOrCreateConversation(id).sendMessage(text, { custom })` on an older
 SDK. It needs no staging-only Xano helper.
 
-What is not proven yet: a live send. US-002 e2e test 1 is that proof. If it
-shows the message without its custom data, or TalkJS refuses it, client mode
-switches to a staging-only Xano endpoint that posts the card through the TalkJS
-REST API, taking the same body as `send` below. That endpoint would be a
-follow-up for US-003 and US-005, and this section would say so.
+What is not proven yet: a live send. US-002 e2e test 1 is that proof
+(`node scripts/staging-messages-e2e.mjs --send-test-card`, run only with the
+owner's go; see the
+[wiring guide](MESSAGES-CALL-REQUEST-WIRING.md#live-send-check-owner-go-needed)).
+If it shows the message without its custom data, or TalkJS refuses it, client
+mode switches to a staging-only Xano endpoint that posts the card through the
+TalkJS REST API, taking the same body as `send` below. That endpoint would be
+a follow-up for US-003 and US-005, and this section would say so.
 
 ### Custom data from a browser is not trusted
 
@@ -235,6 +240,12 @@ are optional.
 | decline | `talkjs/call-request/decline/v3` | The Brand in the conversation, from the browser |
 | booked | `talkjs/call-request/booked/v3` | JP's booking backend only, once the booking is confirmed. Never the browser. |
 | expire | `talkjs/call-request/expire/v3` | JP's scheduled expiry job only. Never the browser. |
+
+`booked` and `expire` must refuse a member's bearer token, the Starter's and
+the Brand's alike: otherwise a member could mark their own request booked
+without a booking. How JP's backend calls them (an internal Xano function
+instead of a public endpoint, or a server-only key) is JP's choice. The paths
+above only name them.
 
 ### send
 
@@ -446,7 +457,11 @@ the same file.
 
 ### Client mode limits
 
-- Staging site and localhost only.
+- Staging site and localhost only: the exact hosts
+  `the-starters-3-0.webflow.io`, `localhost` and `127.0.0.1`.
+  `window.STARTERS_DEBUG` cannot widen this. The team cuts releases from
+  `main` often, so a release can carry client mode to thestarters.com; there
+  it answers `client_mode_not_allowed` and posts nothing.
 - Writes one thing: a new card with status `open`. It never edits a card, so a
   second send leaves two open cards, and cancel, change and decline write
   nothing.

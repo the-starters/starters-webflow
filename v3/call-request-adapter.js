@@ -423,6 +423,11 @@
 
     /* ---------- client mode: TalkJS ---------- */
 
+    function messagesSessionActive(owner) {
+      const snapshot = owner.debugSnapshot()
+      return Boolean(snapshot && Array.isArray(snapshot.clientOwners) && snapshot.clientOwners.includes(CLIENT_OWNER))
+    }
+
     // The page's active /messages session. Reuses it through the session
     // owner's same-member path and never opens a new one.
     async function pageSession() {
@@ -431,11 +436,13 @@
       const memberstack = win && win.$memberstackDom
       if (!owner || typeof owner.openSession !== 'function' || typeof owner.debugSnapshot !== 'function') return null
       if (!win.Talk || !memberstack || typeof memberstack.getCurrentMember !== 'function') return null
-      const snapshot = owner.debugSnapshot()
-      if (!snapshot || !Array.isArray(snapshot.clientOwners) || !snapshot.clientOwners.includes(CLIENT_OWNER)) return null
+      if (!messagesSessionActive(owner)) return null
       const response = await memberstack.getCurrentMember()
       const member = response && (response.data || response)
       if (!member || !member.id) return null
+      // Checked again after the wait: if the page closed its session
+      // meanwhile, openSession would open a new one.
+      if (!messagesSessionActive(owner)) return null
       return owner.openSession({
         Talk: win.Talk, memberstack, member, me: { id: member.id }, clientOwner: CLIENT_OWNER,
       })
@@ -516,13 +523,29 @@
       }
     }
 
+    // One request and its JSON body, both inside REQUEST_TIMEOUT_MS: a body
+    // that stalls after the headers arrive times out too. Rejects on a
+    // network error or the timeout.
     async function timedFetch(url, init) {
       const controller = deps.AbortController ? new deps.AbortController() : null
-      const timer = controller ? deps.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null
+      let timer = null
+      const timeout = new Promise((resolve, reject) => {
+        timer = deps.setTimeout(() => {
+          if (controller) controller.abort()
+          reject(new Error('timeout'))
+        }, REQUEST_TIMEOUT_MS)
+      })
+      const exchange = (async () => {
+        const response = await deps.fetch(url, controller ? Object.assign({}, init, { signal: controller.signal }) : init)
+        const data = await Promise.resolve()
+          .then(() => response.json())
+          .catch(() => null)
+        return { status: response.status, ok: response.ok === true, data }
+      })()
       try {
-        return await deps.fetch(url, controller ? Object.assign({}, init, { signal: controller.signal }) : init)
+        return await Promise.race([exchange, timeout])
       } finally {
-        if (timer !== null) deps.clearTimeout(timer)
+        deps.clearTimeout(timer)
       }
     }
 
@@ -577,13 +600,12 @@
           return failure('unavailable')
         }
         if (response.status === 401 && attempt === 0) continue
-        const data = await response.json().catch(() => null)
         if (!response.ok) {
-          const reason = serverReason(response.status, data)
+          const reason = serverReason(response.status, response.data)
           warn(action + '-' + reason)
           return failure(reason)
         }
-        const request = requestFromServer(data)
+        const request = requestFromServer(response.data)
         if (!request) {
           warn(action + '-bad-response')
           return failure('unavailable')
@@ -750,6 +772,7 @@
     ENDPOINTS,
     EVENTS,
     REASONS,
+    SERVER_REASONS,
     STATUSES,
     CALL_TYPES,
     CARD_TYPE,

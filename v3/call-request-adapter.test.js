@@ -266,7 +266,17 @@ test('client mode falls back to ConversationBuilder.sendMessage on an older SDK'
 })
 
 test('client mode is refused off the staging site and localhost, even with STARTERS_DEBUG', async () => {
-  for (const hostname of ['www.thestarters.com', 'thestarters.com', 'notthe-starters-3-0.webflow.io', 'other.webflow.io', '']) {
+  const refused = [
+    'www.thestarters.com',
+    'thestarters.com',
+    'notthe-starters-3-0.webflow.io',
+    'other.webflow.io',
+    'the-starters-3-0.webflow.io.example.com',
+    'localhost.example.com',
+    '127.0.0.1.example.com',
+    '',
+  ]
+  for (const hostname of refused) {
     const win = new EventTarget()
     win.STARTERS_DEBUG = true
     const { adapter, talk } = setup({ hostname, window: win })
@@ -340,6 +350,17 @@ test('the default session is the page’s active /messages session, never a new 
   snapshot = { clientOwners: ['messages-profile-v3'] }
   assert.equal((await adapter.send(SEND_INPUT)).reason, 'no_session')
   assert.equal(opened.length, 1)
+
+  // The page closes its session while the adapter waits for Memberstack:
+  // openSession would open a new one, so it is not called.
+  snapshot = { clientOwners: ['messages-v3'] }
+  win.$memberstackDom.getCurrentMember = async () => {
+    snapshot = null
+    return { data: { id: 'mem_sb_starter1' } }
+  }
+  assert.equal((await adapter.send(SEND_INPUT)).reason, 'no_session')
+  assert.equal(opened.length, 1)
+  assert.equal(talk.calls.sends.length, 1)
 })
 
 /* ---------------------------- server mode ---------------------------- */
@@ -479,6 +500,30 @@ test('server mode aborts a request that takes longer than 15 seconds', async () 
   timers[0].fn()
   assert.equal((await pending).reason, 'unavailable')
   assert.equal(aborted, true)
+})
+
+// The test's own timeout turns a regression (a body read outside the
+// request timeout never settles) into a failure instead of a hang.
+test('server mode also times out a response body that stalls after the headers', { timeout: 5000 }, async () => {
+  const timers = []
+  const cleared = []
+  const adapter = create({ mode: 'server', getBearer: async () => 'token' }, {
+    window: null,
+    hostname: STAGING,
+    AbortController,
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
+    clearTimeout: (id) => { cleared.push(id) },
+    now: () => NOW,
+    fetch: async () => ({ ok: true, status: 200, json: () => new Promise(() => {}) }),
+    console: { warn() {} },
+  })
+  const pending = adapter.send(SEND_INPUT)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].ms, 15000)
+  timers[0].fn()
+  assert.equal((await pending).reason, 'unavailable')
+  assert.deepEqual(cleared, [1])
 })
 
 /* ------------------------- book and decline ------------------------- */
@@ -725,23 +770,116 @@ test('as a browser script it sets window.StartersCallRequestAdapter once', () =>
 
 /* ------------------------------ contract ------------------------------ */
 
-test('the contract names every endpoint, event, reason, status and card field the adapter uses', () => {
-  const contract = fs.readFileSync(
-    path.join(__dirname, '..', 'docs', 'wiring', 'MESSAGES-CALL-REQUEST-CONTRACT.md'),
-    'utf8',
-  )
-  const names = [
-    ...Object.values(ENDPOINTS).map((endpoint) => endpoint.slice(1)),
-    'talkjs/call-request/booked/v3',
-    'talkjs/call-request/expire/v3',
-    ...Object.values(EVENTS),
-    ...Object.keys(REASONS),
-    ...Object.values(REASONS),
-    ...api.STATUSES,
-    ...api.CARD_FIELDS,
-    api.XANO_API_BASE,
-    'CALL_REQUEST_MODE',
+const CONTRACT = fs.readFileSync(
+  path.join(__dirname, '..', 'docs', 'wiring', 'MESSAGES-CALL-REQUEST-CONTRACT.md'),
+  'utf8',
+)
+
+// The text under a heading, up to the next heading of the same or a higher
+// level; null when the heading is missing.
+function sectionOf(markdown, heading) {
+  const lines = markdown.split('\n')
+  const start = lines.indexOf(heading)
+  if (start === -1) return null
+  const level = /^#+/.exec(heading)[0].length
+  const end = lines.findIndex((line, index) => index > start && /^#+ /.test(line) && /^#+/.exec(line)[0].length <= level)
+  return lines.slice(start + 1, end === -1 ? undefined : end).join('\n')
+}
+
+// Table rows (separator rows dropped) as trimmed cells.
+function tableRows(text) {
+  return String(text || '').split('\n')
+    .filter((line) => /^\|.*\|$/.test(line) && !/^\|\s*-/.test(line))
+    .map((line) => line.slice(1, -1).split('|').map((cell) => cell.trim()))
+}
+
+// Rows whose first cell is one backticked name (header rows have none).
+function namedRows(text) {
+  return tableRows(text)
+    .map((cells) => ({ match: /^`([^`]+)`$/.exec(cells[0]), cells }))
+    .filter((row) => row.match)
+    .map((row) => ({ name: row.match[1], cells: row.cells }))
+}
+
+const sorted = (list) => [...list].sort()
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+
+// Everything that differs between a contract text and the adapter, in both
+// directions. Empty when they agree.
+function contractMismatches(markdown) {
+  const problems = []
+  const section = (heading) => {
+    const text = sectionOf(markdown, heading)
+    if (text === null) problems.push(`no "${heading}" heading`)
+    return text || ''
+  }
+
+  const fields = namedRows(section('### Custom data fields')).map((row) => row.name)
+  if (!same(fields, [...api.CARD_FIELDS])) problems.push('card fields: ' + fields.join(','))
+  const statuses = namedRows(section('### Statuses')).map((row) => row.name)
+  if (!same(statuses, [...api.STATUSES])) problems.push('statuses: ' + statuses.join(','))
+
+  const reasons = section('## Error reasons')
+  const split = reasons.indexOf('Reasons only the adapter returns:')
+  if (split === -1) problems.push('no adapter-only reasons table')
+  const serverRows = namedRows(reasons.slice(0, split === -1 ? undefined : split))
+  const adapterRows = split === -1 ? [] : namedRows(reasons.slice(split))
+  if (!same(sorted(serverRows.map((row) => row.name)), sorted(api.SERVER_REASONS))) problems.push('server reasons')
+  if (!same(sorted([...serverRows, ...adapterRows].map((row) => row.name)), sorted(Object.keys(REASONS)))) problems.push('reasons')
+  for (const row of [...serverRows, ...adapterRows]) {
+    if (row.cells[row.cells.length - 1] !== REASONS[row.name]) problems.push('UI text for ' + row.name)
+  }
+
+  const paths = {}
+  for (const cells of tableRows(section('### Who may call each endpoint'))) {
+    const match = /^`(talkjs\/[^`]+)`$/.exec(cells[1] || '')
+    if (match) paths[cells[0]] = match[1]
+  }
+  const expected = {
+    ...Object.fromEntries(Object.entries(ENDPOINTS).map(([name, endpoint]) => [name, endpoint.slice(1)])),
+    booked: 'talkjs/call-request/booked/v3',
+    expire: 'talkjs/call-request/expire/v3',
+  }
+  if (!same(sorted(Object.entries(paths).map(String)), sorted(Object.entries(expected).map(String)))) problems.push('endpoints')
+  for (const name of Object.keys(expected)) {
+    if (!markdown.split('\n').includes('### ' + name)) problems.push(`no "### ${name}" section`)
+  }
+
+  const events = markdown.split('\n')
+    .map((line) => /^### `(starters:[a-z-]+)`$/.exec(line))
+    .filter(Boolean)
+    .map((match) => match[1])
+  if (!same(sorted(events), sorted(Object.values(EVENTS)))) problems.push('events')
+
+  for (const name of [api.XANO_API_BASE, 'CALL_REQUEST_MODE', api.CARD_TYPE]) {
+    if (!markdown.includes(name)) problems.push('does not mention ' + name)
+  }
+  return problems
+}
+
+test('the contract and the adapter name the same card fields, statuses, reasons, endpoints and events', () => {
+  assert.deepEqual(contractMismatches(CONTRACT), [])
+})
+
+test('the contract sync check fails on drift in either direction', () => {
+  const drifts = [
+    // A card field renamed in the contract.
+    ['| `closesUtc` |', '| `closesAt` |'],
+    // A reason in the contract that the adapter does not know.
+    ['| `calendar_clash` | 409 |', '| `calendar_full` | 409 | Made up | Made up. |\n| `calendar_clash` | 409 |'],
+    // A reason the adapter knows, missing from the contract.
+    ['| `no_session` |', '| `no_chat` |'],
+    // Changed UI text.
+    ['| This call request is no longer open. |', '| This request has closed. |'],
+    // A status missing.
+    ['| `expired` |', '| `lapsed` |'],
+    // An endpoint path that differs.
+    ['`talkjs/call-request/decline/v3` |', '`talkjs/call-request/refuse/v3` |'],
+    // An event renamed.
+    ['### `starters:call-request-decline`', '### `starters:call-request-refuse`'],
   ]
-  for (const name of names) assert.ok(contract.includes(name), `the contract does not mention ${name}`)
-  for (const field of api.CARD_FIELDS) assert.ok(contract.includes('| `' + field + '` |'), `no table row for ${field}`)
+  for (const [from, to] of drifts) {
+    assert.ok(CONTRACT.includes(from), 'fixture text is in the contract: ' + from)
+    assert.notDeepEqual(contractMismatches(CONTRACT.replace(from, to)), [], 'drift not caught: ' + to)
+  }
 })

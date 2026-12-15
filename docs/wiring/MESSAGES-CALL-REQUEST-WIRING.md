@@ -13,7 +13,12 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
 - The staging check below exists and passes live on staging, signed-in part
   included (18 of 18 on 2026-12-15; see the [Verification log](#verification-log)).
 - The hand-off contract and the call request adapter exist and are unit
-  tested (US-002), but `/messages` does not load the adapter yet.
+  tested (US-002), but `/messages` does not load the adapter yet. The live
+  send check for it (`--send-test-card`) is built and waits for the owner's
+  go.
+- Staging `/messages` loads the Messages scripts from `main` since
+  2026-12-15; thestarters.com still loads releases (see
+  [How staging loads Messages](#how-staging-loads-messages)).
   Nothing else in this guide is built or installed in Webflow yet.
 - The signed-in part of the check needs a saved session for each role. The
   owner makes them once with `--sign-in` (see [Saved sessions](#saved-sessions)).
@@ -29,7 +34,9 @@ prints one line per check. Run it before and after every change to `/messages`.
 It is a Node script with no dependencies. It drives system Google Chrome over
 the Chrome DevTools Protocol. It only ever opens
 `https://the-starters-3-0.webflow.io` and refuses any other host. It never
-reads, stores, or handles a password.
+reads, stores, or handles a password. It sends no message, except in
+`--send-test-card`, which sends one call request card and runs only with the
+owner's go (see [Live send check](#live-send-check-owner-go-needed)).
 
 ### Run it
 
@@ -57,6 +64,10 @@ node scripts/staging-messages-e2e.mjs --forget-sessions brand     # one role onl
 # Switch one role to another account
 node scripts/staging-messages-e2e.mjs --forget-sessions brand
 node scripts/staging-messages-e2e.mjs --sign-in brand
+
+# Owner's go only: the full check, then SENDS ONE call request card
+# (US-002 e2e test 1; see "Live send check" below)
+node scripts/staging-messages-e2e.mjs --send-test-card
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -155,6 +166,7 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--canary-only` | One GET of `/messages`. No sign-in, no browser. For HQ's regression watch. | The three `canary:` checks. |
 | `--smoke` | Opens `/messages` logged out in Chrome, on a throwaway profile, with the probe installed. | `setup: Chrome found`, `setup: Chrome started with DevTools`, `smoke: logged-out /messages lands on /login`, `smoke: login next points back to /messages`, `smoke: test probe installs in the page`. |
 | `--forget-sessions [starter\|brand]` | Deletes that role's saved session folder. No role means both. | `<role>: saved session forgotten`, or `<role>: no saved session`. |
+| `--send-test-card` | Owner's go only. The full check, then sends one call request card as the test Starter and reads it back for both roles. See [Live send check](#live-send-check-owner-go-needed). | All of the full check, plus `setup: call request adapter source`, `starter: test card sent`, `starter: test card shows with call_request custom data`, `brand: test card shows with call_request custom data`. |
 
 ### Output and exit codes
 
@@ -169,7 +181,8 @@ line per role saying which account to sign in with.
 | `2` | Setup missing: no saved session, a session folder inside git, Chrome, or a bad argument. |
 
 Every printed name and reason first has every sensitive value the script holds
-replaced (member ids and conversation ids, raw and URL-encoded), then goes
+replaced (member ids, conversation ids and, in `--send-test-card`, the card's
+`requestId`, raw and URL-encoded), then goes
 through a regex pass for member ids, emails, JWTs and long token-like strings.
 The session folder path is not secret and may be printed. An unexpected crash
 prints one redacted `FAIL run: <reason>` line instead of Node's stack trace and
@@ -183,7 +196,9 @@ profiles, never a saved session.
   console text, network bodies, message text, or what a session folder holds.
 - Read Memberstack anywhere but the staging origin. From the member it keeps
   only the id and each plan's id and status.
-- Type into the TalkJS composer or send a message, DM, or notification.
+- Type into the TalkJS composer or send a message, DM, or notification. The
+  one exception is `--send-test-card`, which sends exactly one call request
+  card through the adapter, never through the composer.
 - Open any host other than `the-starters-3-0.webflow.io`, or touch production.
 - Create Memberstack accounts.
 
@@ -193,16 +208,53 @@ A run does what a member visit does. Each test member's saved Memberstack
 session is used, it gets a TalkJS session token from Xano, and TalkJS marks the
 open conversation read for them. Without `STAGING_MESSAGES_CONVERSATION_ID`,
 the `?with=` link can make Xano provision the two-person conversation between
-the two test members the first time. No message is sent.
+the two test members the first time. No message is sent, except the one card
+`--send-test-card` sends.
 
-### Staging loads `@latest`
+### How staging loads Messages
 
-On 2026-12-14 the staging `/messages` page loaded
-`starters-webflow@latest/v3/messages.js?v=1.59.732` and
-`starters-webflow@latest/v3/messages-calls.js`. The team assumed staging reads
-`@main` (see [Sync Safety](../../README.md#sync-safety)). Until that embed
-changes, a merge to `main` does not reach staging `/messages`. It needs a
-semver tag and an `@latest` purge first.
+Since 2026-12-15 the Webflow "Messages" page head picks the jsDelivr ref by
+host. A small inline script writes the two Messages script tags:
+
+```html
+<script>
+  (function () {
+    var staging = /\.webflow\.io$/.test(window.location.hostname);
+    var base = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@' + (staging ? 'main' : 'latest');
+    document.write('<script defer src="' + base + '/v3/messages-calls.js"><\/script>');
+    document.write('<script defer src="' + base + '/v3/messages.js?v=1.59.732"><\/script>');
+  })();
+</script>
+```
+
+- **Staging** (`*.webflow.io`) loads `starters-webflow@main/v3/messages-calls.js`
+  and `@main/v3/messages.js?v=1.59.732`. A merge to `main` reaches staging
+  `/messages` without a release.
+- **Live** (thestarters.com, with or without `www`) loads the same `@latest`
+  files as before. The switch was published to the staging address only, so
+  the live page still has the old static `@latest` tags. The next live publish,
+  by anyone, carries the switch there, and it loads the same `@latest` files.
+- **Purge after a merge.** jsDelivr caches `@main`. After merging Messages
+  changes to `main`, purge each changed file so staging picks it up, for
+  example
+  `https://purge.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js`.
+  Then rerun the staging check.
+- **Rollback.** The HQ operator keeps a copy of the head code from before the
+  switch (`messages-head-before-staging-switch-2026-12-15.html`). Paste it
+  back into the Messages page head and publish to staging.
+- **New files on Messages.** A later story that loads another file on
+  `/messages` (the adapter, for example) adds it to the switch, so staging
+  and live load it from the same ref as the rest.
+
+**Host gate rule for later stories.** The team cuts releases (`@latest`) from
+`main` often, so anything merged to `main` can reach thestarters.com soon
+after, whatever staging loads. Code that writes as a member before JP's
+backend exists (client mode) must keep itself off thestarters.com: gate it on
+exact hosts, as the adapter's `clientModeAllowed` does
+(`the-starters-3-0.webflow.io`, `localhost`, `127.0.0.1`), never on a pattern,
+and never let `window.STARTERS_DEBUG` unlock it. UI that leads to such a write
+(the Starter row in US-004, the card buttons in US-006) should stay hidden or
+answer the adapter's `client_mode_not_allowed` text on thestarters.com.
 
 ### Verification log
 
@@ -216,6 +268,8 @@ Live runs on staging with the owner, 2026-12-15:
 | Brand session forgotten, then `--sign-in brand` with a paid Brand that has a finished profile | Saved. |
 | Full, twice | 18 passed, 0 failed each time, exit 0. No checker Chrome left running. |
 | After review fixes: `--canary-only`, `--smoke`, full | 3, 5 and 18 passed, exit 0 each. No checker Chrome left running. |
+| Staging switch published (owner's go) | Staging served the switch. Run for each host, it picks `@main` on the staging site and `@latest` on thestarters.com and www.thestarters.com. Full check afterwards: 18 passed, exit 0. The live page was unchanged. |
+| US-002 review, after adding `--send-test-card` (not run): `--canary-only`, full | 3 and 18 passed, exit 0 each. No checker Chrome left running. No message sent. |
 
 ## Hand-off contract and adapter
 
@@ -235,75 +289,78 @@ end makes goes through
   calls JP's endpoints. To connect JP's backend, set it to `'server'` and
   release; see
   [Switching to JP's endpoints](MESSAGES-CALL-REQUEST-CONTRACT.md#switching-to-jps-endpoints).
-- **TalkJS:** a browser-sent message may carry custom data while browser
-  conversation synchronization is off. The evidence is in
-  [Can the browser post the card?](MESSAGES-CALL-REQUEST-CONTRACT.md#can-the-browser-post-the-card)
-  and the live send below is the proof.
+- **Host gate:** client mode checks exact hosts and `STARTERS_DEBUG` cannot
+  unlock it, so a release that carries it to thestarters.com posts nothing
+  there. See the host gate rule under
+  [How staging loads Messages](#how-staging-loads-messages).
+- **TalkJS:** the TalkJS docs and SDK source say a browser-sent message may
+  carry custom data while browser conversation synchronization is off. The
+  evidence is in
+  [Can the browser post the card?](MESSAGES-CALL-REQUEST-CONTRACT.md#can-the-browser-post-the-card).
+  It is not proven live yet; the live send below is the proof.
 - **Tests:** `node --test v3/call-request-adapter.test.js`. They cover server
   mode against a stubbed endpoint, the book and decline events, client mode
   with a stand-in TalkJS session, the mode switch, input checks and error
-  reasons, with no network.
+  reasons, with no network. A test also fails when the contract and the
+  adapter disagree on a card field, status, reason or its text, endpoint or
+  event.
 
 ### Live send check (owner go needed)
 
-This is US-002 e2e test 1: a card sent in client mode shows for both people.
-It sends one real message in the staging TalkJS app, in the conversation
-between the test Starter and the test Brand, and TalkJS may email the test
-Brand about it. Client mode cannot edit or delete it afterwards. Run it only
-with the owner's go.
+This is US-002 e2e test 1: given client mode on staging, when the adapter
+sends a request, a message with `call_request` custom data shows in the
+conversation for both people. One command runs it with the saved sessions:
 
-1. Make the adapter loadable. Either push the branch and use the commit's
-   jsDelivr URL below, or copy the file
-   (`pbcopy < v3/call-request-adapter.js`) and paste it into the console
-   first, then drop the loader part of the call.
-2. In a Chrome window signed in as the test Starter, open
-   `https://the-starters-3-0.webflow.io/messages?conversation=<conversation id>`
-   and wait for the chat to load.
-3. In the DevTools console, run this one call, with `<commit>` set:
+```sh
+node scripts/staging-messages-e2e.mjs --send-test-card
+```
 
-   ```js
-   await (async () => {
-     if (!window.StartersCallRequestAdapter) {
-       await new Promise((resolve, reject) => {
-         const script = document.createElement('script')
-         script.src = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@<commit>/v3/call-request-adapter.js'
-         script.onload = resolve
-         script.onerror = reject
-         document.head.appendChild(script)
-       })
-     }
-     const start = new Date(Date.now() + 3 * 24 * 3600 * 1000)
-     start.setUTCMinutes(0, 0, 0)
-     return StartersCallRequestAdapter.create({ mode: 'client', role: 'starter' }).send({
-       conversationId: new URLSearchParams(location.search).get('conversation'),
-       startUtc: start.toISOString(),
-       starterTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
-       brandTz: 'America/New_York',
-       callTypes: ['free'],
-     })
-   })()
-   ```
+**What it sends.** One real message in the staging TalkJS app, as the test
+Starter, in the conversation between the test Starter and the test Brand
+(`STAGING_MESSAGES_CONVERSATION_ID`, or the `?with=` conversation the full
+check opens). It is an open call request card: a start 3 days ahead on the
+hour, the Starter's timezone from the browser, the Brand's timezone
+`America/New_York`, call types `free`, and the text "Call request" with the
+two times. **TalkJS may email or notify the test Brand about it.** Client mode
+cannot edit or delete the card afterwards; it stays in the conversation. Run
+it only with the owner's go.
 
-   It passes when it returns `ok: true` with `request.type` `call_request` and
-   `request.status` `open`, and a "Call request" message shows in the chat.
-4. In a second Chrome profile signed in as the test Brand, open the same URL.
-   The message shows there too. Load the adapter the same way, then run:
+**How it runs.**
 
-   ```js
-   await StartersCallRequestAdapter.create({ role: 'brand' })
-     .listCards({ conversationId: new URLSearchParams(location.search).get('conversation') })
-   ```
+1. The full check, unchanged: setup, canary, both roles signed in, each
+   role's `/messages` mounted, authorized and on the shared conversation.
+   Setup also reads `v3/call-request-adapter.js` from this checkout
+   (`setup: call request adapter source`).
+2. In the Starter's headless Chrome, still on the shared conversation, the
+   script loads that local adapter file through DevTools, so it needs no
+   push, jsDelivr or release. It loads under a private window key and leaves
+   any `window.StartersCallRequestAdapter` the page has alone. Then it calls
+   `create({ mode: 'client', role: 'starter' }).send(...)` once
+   (`starter: test card sent`). The send is never retried, and the page
+   refuses a second one.
+3. Still in the Starter's page, `listCards` must show that card as the newest
+   call request card, with the same `requestId`, type `call_request` and
+   status `open` (`starter: test card shows with call_request custom data`).
+4. The Brand's Chrome opens the same conversation, loads the adapter the same
+   way and runs the same `listCards` check
+   (`brand: test card shows with call_request custom data`).
 
-   It passes when `cards[0]` has the same `requestId`, `type`
-   `call_request` and `status` `open`. Run the same `listCards` call in the
-   Starter's window: same answer.
-5. Record the result in the [Verification log](#verification-log), with no
-   ids or message text.
+It uses the saved sessions with the same rules as the full run: headless,
+one Chrome at a time, a clean close, and it never deletes or rewrites a saved
+session. It only opens the staging site; the page step refuses any other
+origin and the adapter refuses client mode off the staging site. It prints
+`PASS`/`FAIL` lines only, through the same redaction, and never prints a
+`requestId`, conversation id, member id or message text. The exit codes are
+the full run's. The whole run stops after 8 minutes.
 
-If step 3 answers `no_session`, the chat had not finished loading; wait and
-run it again. If TalkJS refuses the message, or the Brand's `listCards` finds
-it without the card, client mode needs the staging-only Xano fallback the
-contract describes.
+If `starter: test card sent` fails with a timeout, the card may still have
+been sent: look at the conversation before running again. `no_session` means
+the chat had not finished loading. If TalkJS refuses the message, or
+`listCards` finds the message without the card's custom data, client mode
+needs the staging-only Xano fallback the contract describes.
+
+Record the result in the [Verification log](#verification-log), with no ids
+or message text.
 
 ## Xano endpoint: agreed call time
 

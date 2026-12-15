@@ -5349,7 +5349,12 @@ node --test v3/starter-review-form.test.js
 ### Messages call entry
 
 Load `v3/messages-calls.js` immediately before `v3/messages.js`, both deferred
-from the repository's jsDelivr `@latest/v3/` path in the Messages page head.
+from the repository's jsDelivr `v3/` path in the Messages page head. Since
+2026-12-15 a small inline switch there picks the ref by host: `@main` on
+`*.webflow.io` and `@latest` on thestarters.com, so a merge to `main` reaches
+staging after a jsDelivr `@main` purge, without a release. The switch, the
+purge and the rollback copy are in the
+[Messages call request wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#how-staging-loads-messages).
 Preserve the existing redirects and mobile styles.
 The adapter binds the native `[booking-button-wrapper]` and its authored button,
 then removes the unconditional chooser trigger. Keep the page-head fail-closed

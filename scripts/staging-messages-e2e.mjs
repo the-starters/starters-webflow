@@ -8,6 +8,7 @@
 //   node scripts/staging-messages-e2e.mjs --canary-only
 //   node scripts/staging-messages-e2e.mjs --smoke
 //   node scripts/staging-messages-e2e.mjs --forget-sessions [starter|brand]
+//   node scripts/staging-messages-e2e.mjs --send-test-card  # owner's go only
 //
 // No passwords. `--sign-in [starter|brand]` opens a visible Chrome window on
 // staging /login, a person signs in through Memberstack by hand, and the
@@ -22,8 +23,11 @@
 // Output is one `PASS <check>` or `FAIL <check>: <reason>` line per check, then
 // a SUMMARY line. It never prints member ids, emails, names, plan ids, tokens,
 // conversation ids, page console text, network bodies, message text or what a
-// session folder holds. It never types into the TalkJS composer and never
-// sends a message.
+// session folder holds. It never types into the TalkJS composer, and it sends
+// no message except in --send-test-card: that mode runs the full check, then
+// posts exactly one call request card as the test Starter through the local
+// v3/call-request-adapter.js (US-002 e2e test 1) and reads it back for both
+// roles. Run it only with the owner's go.
 //
 // Exit codes: 0 every check passed, 1 a check failed, 2 setup missing (no
 // saved session, Chrome, or a bad argument). Guide:
@@ -76,6 +80,24 @@ export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9_:.|~-]{1,1024}$/;
 export const MESSAGES_CLIENT_OWNER = 'messages-v3';
 export const PROBE_KEY = '__startersMessagesE2E';
 
+// --send-test-card. The adapter comes from this checkout, never from jsDelivr,
+// and loads under a private window key, so the page's own
+// window.StartersCallRequestAdapter (if any) is neither used nor replaced.
+export const ADAPTER_PATH = fileURLToPath(new URL('../v3/call-request-adapter.js', import.meta.url));
+export const ADAPTER_KEY = '__startersCallRequestAdapterE2E';
+// Set in the page before the one send, so a second call there refuses.
+export const TEST_CARD_SENT_KEY = '__startersCallRequestTestCardSent';
+export const TEST_CARD_BRAND_TZ = 'America/New_York';
+export const TEST_CARD_CALL_TYPES = Object.freeze(['free']);
+export const TEST_CARD_DAYS_AHEAD = 3;
+// The adapter's requestId shape (REQUEST_ID_PATTERN in v3/call-request-adapter.js).
+export const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+// listCards answers that end the wait for the card; others are retried.
+const FINAL_READ_REASONS = Object.freeze(['not_allowed', 'invalid', 'off_staging', 'adapter_missing']);
+const SEND_TIMEOUT_MS = 30000;
+const CARD_POLL_MS = 1000;
+const SEND_TEST_CARD_EXTRA_MS = 2 * 60 * 1000;
+
 export const CHECK_TIMEOUT_MS = 30000;
 const POLL_MS = 250;
 const EVAL_TIMEOUT_MS = 10000;
@@ -120,17 +142,22 @@ export const CHECKS = Object.freeze({
   smokeLogin: 'smoke: logged-out /messages lands on /login',
   smokeNext: 'smoke: login next points back to /messages',
   smokeProbe: 'smoke: test probe installs in the page',
+  adapterSource: 'setup: call request adapter source',
+  testCardSent: 'starter: test card sent',
+  testCardShows: (role) => `${role}: test card shows with call_request custom data`,
   run: 'run',
 });
 
 const USAGE = [
-  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand]]',
+  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card]',
   '  (no flag)                          check /messages for the test Starter and Brand with their saved sessions',
   '  --sign-in [starter|brand]          open Chrome so a person signs in by hand, then save that session',
   '                                     (no role: Starter, then Brand)',
   '  --canary-only                      GET /messages only: 200 and no error page text (no browser, no sign-in)',
   '  --smoke                            open /messages logged out in Chrome and expect /login?next=/messages',
   '  --forget-sessions [starter|brand]  delete that role\'s saved session (no role: both)',
+  '  --send-test-card                   the full check, then SEND ONE call request card as the test Starter',
+  '                                     and read it back for both roles (owner\'s go only; TalkJS may email the Brand)',
   'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
   `Saved sessions live in ${SESSION_DIR_ENV} (default ~/${DEFAULT_SESSION_SUBDIR}), never inside git.`,
   'Exit codes: 0 all checks passed, 1 a check failed, 2 setup missing.',
@@ -231,6 +258,8 @@ export function parseArgs(argv) {
     const flag = Object.keys(ROLE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
     if (arg === '--canary-only') modes.add('canary');
     else if (arg === '--smoke') modes.add('smoke');
+    // Exact flag only: it sends a message, so no other spelling selects it.
+    else if (arg === '--send-test-card') modes.add('send-test-card');
     else if (flag) {
       if (modes.has(ROLE_FLAGS[flag])) throw new Error(`use ${flag} once`);
       modes.add(ROLE_FLAGS[flag]);
@@ -246,7 +275,7 @@ export function parseArgs(argv) {
     // Echo only flag-shaped arguments: a value typed by mistake may be a secret.
     else throw new Error(/^--?[A-Za-z][A-Za-z-]{0,40}$/.test(arg) ? `unknown argument ${arg}` : 'unknown argument');
   }
-  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in and --forget-sessions');
+  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions and --send-test-card');
   const mode = modes.size ? [...modes][0] : 'full';
   return Object.values(ROLE_FLAGS).includes(mode) ? { mode, roles } : { mode };
 }
@@ -254,6 +283,7 @@ export function parseArgs(argv) {
 // The process watchdog: --sign-in waits for a person, the other modes do not.
 export function runTimeoutMs(args) {
   if (args && args.mode === 'sign-in') return args.roles.length * (SIGN_IN_TIMEOUT_MS + SIGN_IN_OVERHEAD_MS);
+  if (args && args.mode === 'send-test-card') return RUN_TIMEOUT_MS + SEND_TEST_CARD_EXTRA_MS;
   return RUN_TIMEOUT_MS;
 }
 
@@ -693,6 +723,78 @@ export function evaluateSharedConversation(starterSelectedId, brandSelectedId) {
     : fail(name, 'the Starter and the Brand selected different conversations');
 }
 
+// --- Test card (--send-test-card): pure pieces -------------------------------
+
+// The test card's start: TEST_CARD_DAYS_AHEAD days from now, on the hour (UTC).
+export function testCardStartUtc(nowMs) {
+  const start = new Date(nowMs + TEST_CARD_DAYS_AHEAD * 24 * 3600 * 1000);
+  start.setUTCMinutes(0, 0, 0);
+  return start.toISOString();
+}
+
+// The local adapter file was read and looks like the adapter.
+export function evaluateAdapterSource(source) {
+  const name = CHECKS.adapterSource;
+  if (typeof source !== 'string' || !source) return fail(name, 'could not read v3/call-request-adapter.js', { setup: true });
+  if (!source.includes('StartersCallRequestAdapter') || !source.includes('const CALL_REQUEST_MODE = ')) {
+    return fail(name, 'v3/call-request-adapter.js does not look like the call request adapter', { setup: true });
+  }
+  return pass(name);
+}
+
+// An adapter reason code is printed only when it has the shape of one.
+const reasonCode = (value) => (typeof value === 'string' && /^[a-z][a-z_]{0,40}$/.test(value) ? value : 'an unknown reason');
+
+// What the Starter's page answered for the one send. Fixed reasons only.
+export function evaluateTestCardSent(sent) {
+  const name = CHECKS.testCardSent;
+  if (!sent || typeof sent !== 'object') return fail(name, 'the page returned nothing');
+  if (sent.ok !== true) return fail(name, `the adapter answered ${reasonCode(sent.reason)}`);
+  if (typeof sent.requestId !== 'string' || !REQUEST_ID_PATTERN.test(sent.requestId)) return fail(name, 'the adapter returned no valid requestId');
+  if (sent.type !== 'call_request') return fail(name, 'the sent card is not type call_request');
+  if (sent.status !== 'open') return fail(name, 'the sent card is not status open');
+  return pass(name);
+}
+
+// Done once the newest card is the one sent, or listCards gave a final answer.
+export function testCardReadSettled(read, requestId) {
+  if (!read || typeof read !== 'object') return false;
+  if (read.ok !== true) return FINAL_READ_REASONS.includes(read.reason);
+  return Boolean(requestId && read.newest && read.newest.requestId === requestId);
+}
+
+// A role's listCards: the newest call request card is the one the Starter
+// sent, type call_request, status open. Ids are compared, never printed.
+export function evaluateTestCardSeen(role, read, requestId) {
+  const name = CHECKS.testCardShows(role);
+  if (!read || typeof read !== 'object') return fail(name, 'listCards returned nothing');
+  if (read.ok !== true) return fail(name, `listCards answered ${reasonCode(read.reason)}`);
+  if (!read.newest) return fail(name, 'no call request card in the conversation');
+  if (!requestId || read.newest.requestId !== requestId) return fail(name, 'the newest card is not the one the Starter sent');
+  if (read.newest.type !== 'call_request') return fail(name, 'the newest card is not type call_request');
+  if (read.newest.status !== 'open') return fail(name, 'the newest card is not status open');
+  return pass(name);
+}
+
+// Wraps the local adapter so it loads under ADAPTER_KEY as a non-enumerable,
+// read-only window property, and only in the top frame of the staging origin.
+// The adapter's own export check sees `module` and so leaves
+// window.StartersCallRequestAdapter alone. Evaluates to true once loaded.
+export function adapterInjectionSource(adapterSource, origin = STAGING_ORIGIN, key = ADAPTER_KEY) {
+  return [
+    '(function () {',
+    `  if (window.top !== window || location.origin !== ${JSON.stringify(origin)}) return false;`,
+    `  if (Object.prototype.hasOwnProperty.call(window, ${JSON.stringify(key)})) return true;`,
+    '  var module = { exports: {} };',
+    String(adapterSource),
+    '  ;var api = module.exports;',
+    '  if (!api || typeof api.create !== "function") return false;',
+    `  Object.defineProperty(window, ${JSON.stringify(key)}, { value: api, enumerable: false, configurable: false, writable: false });`,
+    '  return true;',
+    '})()',
+  ].join('\n');
+}
+
 // --- Functions that run inside the page --------------------------------------
 // Serialized with Function.prototype.toString, so each one must be
 // self-contained: no references to anything in this module.
@@ -958,6 +1060,64 @@ export async function pageCurrentMember(origin) {
 
 export function pageLocation() {
   return location.href;
+}
+
+// --send-test-card, in the Starter's page: one send through the injected
+// local adapter in client mode, as the Starter. Refuses off the staging
+// origin, outside the top frame, and a second time in the same page. Returns
+// only what the checks need, never the message text.
+export async function pageSendTestCard(origin, key, sentKey, input) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  const adapter = Object.prototype.hasOwnProperty.call(window, key) ? window[key] : null;
+  if (!adapter || typeof adapter.create !== 'function') return { ok: false, reason: 'adapter_missing' };
+  if (Object.prototype.hasOwnProperty.call(window, sentKey)) return { ok: false, reason: 'already_sent' };
+  Object.defineProperty(window, sentKey, { value: true, enumerable: false, configurable: false, writable: false });
+  let starterTz = '';
+  try {
+    starterTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch (error) {
+    starterTz = '';
+  }
+  let result = null;
+  try {
+    result = await adapter.create({ mode: 'client', role: 'starter' }).send({
+      conversationId: input.conversationId,
+      startUtc: input.startUtc,
+      starterTz,
+      brandTz: input.brandTz,
+      callTypes: Array.from(input.callTypes),
+    });
+  } catch (error) {
+    return { ok: false, reason: 'threw' };
+  }
+  const request = result && result.request;
+  const field = (value) => (typeof value === 'string' ? value : '');
+  return {
+    ok: Boolean(result && result.ok === true),
+    reason: field(result && result.reason),
+    requestId: field(request && request.requestId),
+    type: field(request && request.type),
+    status: field(request && request.status),
+  };
+}
+
+// --send-test-card, in either role's page: the newest call request card in
+// the conversation, read through the injected adapter's listCards. Read only.
+// Returns the card's requestId, type and status, never its text.
+export async function pageListTestCards(origin, key, conversationId, role) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  const adapter = Object.prototype.hasOwnProperty.call(window, key) ? window[key] : null;
+  if (!adapter || typeof adapter.create !== 'function') return { ok: false, reason: 'adapter_missing' };
+  const result = await adapter.create({ mode: 'client', role }).listCards({ conversationId });
+  if (!result || result.ok !== true) return { ok: false, reason: result && typeof result.reason === 'string' ? result.reason : '' };
+  const cards = Array.isArray(result.cards) ? result.cards : [];
+  const newest = cards.length ? cards[0] : null;
+  const field = (value) => (typeof value === 'string' ? value : '');
+  return {
+    ok: true,
+    count: cards.length,
+    newest: newest ? { requestId: field(newest.requestId), type: field(newest.type), status: field(newest.status) } : null,
+  };
 }
 
 // --- Chrome and the DevTools Protocol ----------------------------------------
@@ -1329,7 +1489,7 @@ async function callInPage(cdp, page, fn, args = [], timeoutMs = EVAL_TIMEOUT_MS)
 
 // Polls a page function until isDone(value) or the timeout. Errors while the
 // page navigates are expected and retried.
-async function pollPage(cdp, page, fn, args, isDone, { timeoutMs = CHECK_TIMEOUT_MS, onValue = () => {} } = {}) {
+async function pollPage(cdp, page, fn, args, isDone, { timeoutMs = CHECK_TIMEOUT_MS, pollMs = POLL_MS, onValue = () => {} } = {}) {
   const deadline = Date.now() + timeoutMs;
   let value = null;
   for (;;) {
@@ -1341,7 +1501,7 @@ async function pollPage(cdp, page, fn, args, isDone, { timeoutMs = CHECK_TIMEOUT
       // Navigation in progress or context replaced; try again.
     }
     if (Date.now() >= deadline) return { value, timedOut: true };
-    await sleep(POLL_MS);
+    await sleep(pollMs);
   }
 }
 
@@ -1513,18 +1673,88 @@ async function checkMessages(cdp, page, role, target, expectedConversationId, re
   return { selectedId: selectedResult.ok ? selected.value.probe.selectedId : null };
 }
 
+// --- Test card (--send-test-card): in the browser ---------------------------
+// US-002 e2e test 1: a card sent in client mode shows for both people. Runs
+// only with the explicit flag, after a role's /messages checks pass, in that
+// role's Chrome while it still shows the shared conversation. `card` is the
+// run's state: { adapterSource, startUtc, conversationId, requestId,
+// sendAttempted }.
+
+// Loads the local adapter source into the page through DevTools (not
+// jsDelivr), under ADAPTER_KEY.
+async function injectAdapter(cdp, page, adapterSource) {
+  const { result, exceptionDetails } = await cdp.send('Runtime.evaluate', {
+    expression: adapterInjectionSource(adapterSource),
+    returnByValue: true,
+    silent: true,
+  }, page.sessionId, EVAL_TIMEOUT_MS);
+  if (exceptionDetails || !result || result.value !== true) throw new Error('the local call request adapter did not load in the page');
+}
+
+// The run's one send. Never retried: a timeout may still have sent the card.
+async function sendTestCard(cdp, page, card, report, sensitive) {
+  if (card.sendAttempted) {
+    report(fail(CHECKS.testCardSent, 'not run: this run already tried its one send'));
+    return;
+  }
+  card.sendAttempted = true;
+  let sent;
+  try {
+    sent = await callInPage(cdp, page, pageSendTestCard, [STAGING_ORIGIN, ADAPTER_KEY, TEST_CARD_SENT_KEY, {
+      conversationId: card.conversationId,
+      startUtc: card.startUtc,
+      brandTz: TEST_CARD_BRAND_TZ,
+      callTypes: [...TEST_CARD_CALL_TYPES],
+    }], SEND_TIMEOUT_MS);
+  } catch (error) {
+    report(fail(CHECKS.testCardSent, `${errorReason(error)}; a card may still have been sent, so look at the conversation before running again`));
+    return;
+  }
+  if (sent && typeof sent.requestId === 'string' && sent.requestId) sensitive.add(sent.requestId);
+  const result = evaluateTestCardSent(sent);
+  report(result);
+  if (result.ok) card.requestId = sent.requestId;
+}
+
+async function runTestCard(cdp, page, role, selectedId, card, report, sensitive) {
+  const shows = CHECKS.testCardShows(role);
+  if (role === 'starter') {
+    card.conversationId = selectedId;
+    await injectAdapter(cdp, page, card.adapterSource);
+    await sendTestCard(cdp, page, card, report, sensitive);
+    if (!card.requestId) {
+      report(fail(shows, 'not run: the test card was not sent'));
+      return;
+    }
+  } else {
+    if (!card.requestId) {
+      report(fail(shows, 'not run: the Starter did not send the test card'));
+      return;
+    }
+    if (selectedId !== card.conversationId) {
+      report(fail(shows, 'not run: the Brand selected a different conversation than the Starter'));
+      return;
+    }
+    await injectAdapter(cdp, page, card.adapterSource);
+  }
+  const read = await pollPage(cdp, page, pageListTestCards, [STAGING_ORIGIN, ADAPTER_KEY, card.conversationId, role],
+    (value) => testCardReadSettled(value, card.requestId), { pollMs: CARD_POLL_MS });
+  report(withWait(evaluateTestCardSeen(role, read.value, card.requestId), read.timedOut));
+}
+
 // One headless Chrome per role, each on that role's saved profile (`profiles`),
 // and only one open at a time: with two open at once, Chrome's crash handler
 // stayed running after the run. Each role's Chrome opens twice, once to check
 // the saved session and once for /messages, and is closed cleanly each time.
-async function runSignedIn(chrome, profiles, conversationId, report, sensitive) {
+// With `card` (--send-test-card only) each role's /messages Chrome also runs
+// the test card step before it closes.
+async function runSignedIn(chrome, profiles, conversationId, report, sensitive, card = null) {
   const roles = {};
   for (const role of ROLES) {
-    roles[role] = {
-      memberId: null,
-      selectedId: null,
-      pending: new Set([CHECKS.signedIn(role), CHECKS.inboxMounted(role), CHECKS.authorized(role), CHECKS.selected(role)]),
-    };
+    const pending = new Set([CHECKS.signedIn(role), CHECKS.inboxMounted(role), CHECKS.authorized(role), CHECKS.selected(role)]);
+    if (card && role === 'starter') pending.add(CHECKS.testCardSent);
+    if (card) pending.add(CHECKS.testCardShows(role));
+    roles[role] = { memberId: null, selectedId: null, pending };
   }
   const reportFor = (role) => (result) => {
     roles[role].pending.delete(result.name);
@@ -1573,6 +1803,8 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive) 
       const outcome = await checkMessages(browser.cdp, page, role, target, conversationId, reportFor(role), sensitive);
       roles[role].selectedId = outcome.selectedId;
       if (outcome.skipped) failRest(role, outcome.skipped);
+      else if (card && outcome.selectedId) await runTestCard(browser.cdp, page, role, outcome.selectedId, card, reportFor(role), sensitive);
+      else if (card) failRest(role, 'not run: the shared conversation was not selected');
     } catch (error) {
       failRest(role, browser
         ? errorReason(error)
@@ -1604,7 +1836,9 @@ async function startChrome(chrome, report, { role = null, profileDir = null, hea
   }
 }
 
-async function runFull(env, report, sensitive) {
+// The full check. With sendTestCard (--send-test-card only) it also reads the
+// local adapter during setup and runs the test card step for each role.
+async function runFull(env, report, sensitive, { sendTestCard = false } = {}) {
   const conversation = parseConversation(env);
   if (conversation.conversationId) sensitive.add(conversation.conversationId);
   const setup = conversationChecks(conversation);
@@ -1617,6 +1851,12 @@ async function runFull(env, report, sensitive) {
   }
   const chrome = resolveChromePath(env);
   setup.push(await chromeCheck(chrome));
+  let card = null;
+  if (sendTestCard) {
+    const adapterSource = await readFile(ADAPTER_PATH, 'utf8').catch(() => null);
+    setup.push(evaluateAdapterSource(adapterSource));
+    card = { adapterSource, startUtc: testCardStartUtc(Date.now()), conversationId: null, requestId: null, sendAttempted: false };
+  }
   for (const result of setup) report(result);
   if (setup.some((result) => !result.ok)) return;
 
@@ -1626,7 +1866,7 @@ async function runFull(env, report, sensitive) {
   // update it.
   const profiles = {};
   for (const role of ROLES) profiles[role] = sessionFolder(session.dir, role);
-  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive);
+  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, card);
 }
 
 async function runSmoke(env, report) {
@@ -1698,6 +1938,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       await runSignIn(env, args.roles, report, sensitive);
     } else if (args.mode === 'forget') {
       await runForget(env, args.roles, report);
+    } else if (args.mode === 'send-test-card') {
+      await runFull(env, report, sensitive, { sendTestCard: true });
     } else {
       await runFull(env, report, sensitive);
     }
