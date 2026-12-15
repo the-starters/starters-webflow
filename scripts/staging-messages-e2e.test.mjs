@@ -24,6 +24,7 @@ import {
   SESSION_MARKER,
   SIGN_IN_TIMEOUT_MS,
   STAGING_ORIGIN,
+  TAB_MISSING_READS,
   THROWAWAY_PREFIX,
   authorizeSettled,
   checkSessionDir,
@@ -54,6 +55,7 @@ import {
   isTalkJsHost,
   isThrowawayProfileDir,
   main,
+  makeWindowWatch,
   memberFitsRole,
   messagesUrlFor,
   nextPointsToMessages,
@@ -76,6 +78,7 @@ import {
   signInPrompt,
   stagingUrl,
   throwawayFoldersOf,
+  waitForSignIn,
   withWait,
 } from './staging-messages-e2e.mjs';
 
@@ -563,9 +566,126 @@ test('a full run fails a saved session that restores nobody or the wrong account
   assert.equal(formatLine(evaluateSavedMember('brand', null)), 'FAIL brand: signed in: saved session expired (run --sign-in brand)');
   assert.equal(
     formatLine(evaluateSavedMember('brand', memberWith(plan('brand-free')))),
-    'FAIL brand: signed in: the saved account is not a paid Brand member (run --forget-sessions, then --sign-in)',
+    'FAIL brand: signed in: the saved account is not a paid Brand member (run --forget-sessions brand, then --sign-in brand)',
+  );
+  assert.equal(
+    formatLine(evaluateSavedMember('starter', memberWith(plan('brand-paid')))),
+    'FAIL starter: signed in: the saved account is not a Talent member (run --forget-sessions starter, then --sign-in starter)',
   );
   assert.equal(evaluateSavedMember('starter', { id: 'not-a-member-id', planConnections: [plan('talent')] }).ok, false);
+});
+
+// --- Sign-in window ----------------------------------------------------------
+
+test('sign-in window watch: only hard evidence counts as closed', () => {
+  assert.equal(TAB_MISSING_READS, 2);
+  const watch = makeWindowWatch('sign-in-tab');
+  // Failed or slow reads prove nothing, however many there are.
+  for (let read = 0; read < 10; read += 1) assert.equal(watch({ targetIds: null }), false);
+  assert.equal(watch({ targetIds: ['other-tab'] }), false);
+  // A failed read between two misses neither counts nor resets.
+  assert.equal(watch({ targetIds: null }), false);
+  assert.equal(watch({ targetIds: ['other-tab'] }), true);
+
+  // The tab seen again starts the count over.
+  const back = makeWindowWatch('sign-in-tab');
+  assert.equal(back({ targetIds: [] }), false);
+  assert.equal(back({ targetIds: ['sign-in-tab'] }), false);
+  assert.equal(back({ targetIds: [] }), false);
+  assert.equal(back({ targetIds: [] }), true);
+
+  assert.equal(makeWindowWatch('sign-in-tab')({ exited: true }), true);
+  assert.equal(makeWindowWatch('sign-in-tab')({ connectionClosed: true, targetIds: ['sign-in-tab'] }), true);
+  assert.equal(makeWindowWatch('sign-in-tab')(), false);
+});
+
+// A fake headed Chrome for waitForSignIn. Poll n follows steps[n] (the last
+// step repeats):
+//   targets: 'open' (the sign-in tab is listed, the default), 'missing' (only
+//            another tab is), or 'error' (Target.getTargets fails or times out)
+//   member:  who getCurrentMember() reports on staging (default nobody)
+//   exited / connectionClosed: Chrome quit / DevTools dropped before the poll
+// A poll ends when the page is read, so polls() counts page reads.
+function fakeSignInWindow(steps) {
+  let poll = 0;
+  const current = () => steps[Math.min(poll, steps.length - 1)];
+  const child = {
+    pid: 4242,
+    signalCode: null,
+    get exitCode() {
+      return current().exited ? 0 : null;
+    },
+  };
+  const cdp = {
+    targetReads: 0,
+    get closed() {
+      return Boolean(current().connectionClosed);
+    },
+    async send(method) {
+      const step = current();
+      if (method === 'Target.getTargets') {
+        cdp.targetReads += 1;
+        if (step.targets === 'error') throw new Error('Target.getTargets timed out');
+        const targetInfos = [{ targetId: 'other-tab', type: 'page' }];
+        if (step.targets !== 'missing') targetInfos.push({ targetId: 'sign-in-tab', type: 'page' });
+        return { targetInfos };
+      }
+      if (method === 'Runtime.evaluate') return { result: { objectId: 'window-1' } };
+      if (method === 'Runtime.callFunctionOn') {
+        poll += 1;
+        if (step.targets === 'missing') throw new Error('Runtime.callFunctionOn failed: No session with given id');
+        return { result: { value: { onStaging: true, ready: true, member: step.member || null } } };
+      }
+      return {};
+    },
+  };
+  return { browser: { child, cdp }, page: { targetId: 'sign-in-tab', sessionId: 'session-1' }, polls: () => poll, cdp };
+}
+
+const FAST_WAIT = { pollMs: 0, timeoutMs: 60000 };
+
+test('waitForSignIn: failed or slow DevTools reads never end a sign-in in progress', async () => {
+  const signedIn = memberWith(plan('talent'));
+  const fake = fakeSignInWindow([{ targets: 'error' }, { targets: 'error' }, { targets: 'error' }, { targets: 'error', member: signedIn }]);
+  const sensitive = new Set();
+  assert.deepEqual(await waitForSignIn(fake.browser, fake.page, sensitive, FAST_WAIT), { member: signedIn });
+  assert.equal(fake.polls(), 4);
+  // The member id is held for redaction.
+  assert.equal(sensitive.has(STARTER_ID), true);
+});
+
+test('waitForSignIn: a tab missing from one read and then back keeps waiting', async () => {
+  const signedIn = memberWith(plan('brand-paid'));
+  const fake = fakeSignInWindow([
+    { targets: 'missing' },
+    { targets: 'open' },
+    { targets: 'missing' },
+    { targets: 'error' },
+    { targets: 'open', member: signedIn },
+  ]);
+  assert.deepEqual(await waitForSignIn(fake.browser, fake.page, new Set(), FAST_WAIT), { member: signedIn });
+});
+
+test('waitForSignIn: closed only when Chrome quits, DevTools drops, or the tab is gone from two good reads', async () => {
+  const signedIn = memberWith(plan('talent'));
+  const gone = fakeSignInWindow([{ targets: 'missing' }, { targets: 'error' }, { targets: 'missing' }, { member: signedIn }]);
+  assert.deepEqual(await waitForSignIn(gone.browser, gone.page, new Set(), FAST_WAIT), { closed: true });
+  assert.equal(gone.polls(), 2);
+
+  const quit = fakeSignInWindow([{}, { exited: true }, { member: signedIn }]);
+  assert.deepEqual(await waitForSignIn(quit.browser, quit.page, new Set(), FAST_WAIT), { closed: true });
+  assert.equal(quit.polls(), 1);
+
+  const dropped = fakeSignInWindow([{ connectionClosed: true, member: signedIn }]);
+  assert.deepEqual(await waitForSignIn(dropped.browser, dropped.page, new Set(), FAST_WAIT), { closed: true });
+  assert.equal(dropped.cdp.targetReads, 0);
+});
+
+test('waitForSignIn: times out when nobody signs in, even if every read fails', async () => {
+  for (const targets of ['open', 'error']) {
+    const fake = fakeSignInWindow([{ targets }]);
+    assert.deepEqual(await waitForSignIn(fake.browser, fake.page, new Set(), { pollMs: 1, timeoutMs: 20 }), { timedOut: true }, targets);
+  }
 });
 
 // --- Redaction and output ----------------------------------------------------
@@ -672,7 +792,7 @@ test('parseArgs picks one mode', () => {
   assert.deepEqual(parseArgs(['--canary-only']), { mode: 'canary' });
   assert.deepEqual(parseArgs(['--smoke']), { mode: 'smoke' });
   assert.deepEqual(parseArgs(['--help']), { mode: 'help' });
-  assert.deepEqual(parseArgs(['--forget-sessions']), { mode: 'forget' });
+  assert.deepEqual(parseArgs(['--forget-sessions']), { mode: 'forget', roles: ['starter', 'brand'] });
   assert.throws(() => parseArgs(['--smoke', '--canary-only']), /only one/);
   assert.throws(() => parseArgs(['--sign-in', '--smoke']), /only one/);
   assert.throws(() => parseArgs(['--forget-sessions', '--sign-in']), /only one/);
@@ -695,6 +815,23 @@ test('parseArgs: --sign-in takes an optional role and defaults to Starter then B
   assert.throws(() => parseArgs(['--sign-in', 'hunter2']), (error) => error.message === 'unknown argument');
   // A role without --sign-in is not an argument.
   assert.throws(() => parseArgs(['starter']), (error) => error.message === 'unknown argument');
+});
+
+test('parseArgs: --forget-sessions takes an optional role and defaults to both', () => {
+  assert.deepEqual(parseArgs(['--forget-sessions']), { mode: 'forget', roles: ['starter', 'brand'] });
+  assert.deepEqual(parseArgs(['--forget-sessions', 'starter']), { mode: 'forget', roles: ['starter'] });
+  assert.deepEqual(parseArgs(['--forget-sessions', 'brand']), { mode: 'forget', roles: ['brand'] });
+  assert.deepEqual(parseArgs(['--forget-sessions=brand']), { mode: 'forget', roles: ['brand'] });
+  assert.throws(() => parseArgs(['--forget-sessions', 'starter', '--forget-sessions', 'brand']), /use --forget-sessions once/);
+  assert.throws(() => parseArgs(['--forget-sessions', 'brand', '--sign-in', 'brand']), /only one/);
+  // A bad role is refused without being echoed.
+  assert.throws(() => parseArgs(['--forget-sessions=hunter2']), (error) => error.message === '--forget-sessions takes starter or brand');
+  assert.throws(() => parseArgs(['--forget-sessions=']), (error) => error.message === '--forget-sessions takes starter or brand');
+  assert.throws(() => parseArgs(['--forget-sessions', 'hunter2']), (error) => error.message === 'unknown argument');
+  // Only exact flags count: a longer flag is unknown.
+  assert.throws(() => parseArgs(['--forget-sessionsx']), /unknown argument --forget-sessionsx/);
+  // The other modes carry no roles.
+  assert.deepEqual(parseArgs(['--smoke']), { mode: 'smoke' });
 });
 
 test('the watchdog gives --sign-in time for a person; other runs keep 6 minutes', () => {
@@ -1319,7 +1456,7 @@ test('main with no saved sessions exits 2 with one setup failure per role and cr
 test('main refuses a session folder inside a git work tree and creates nothing there', async (t) => {
   const root = await tempDir(t);
   await mkdir(join(root, 'repo', '.git'), { recursive: true });
-  for (const argv of [[], ['--sign-in'], ['--forget-sessions']]) {
+  for (const argv of [[], ['--sign-in'], ['--forget-sessions'], ['--forget-sessions', 'brand']]) {
     const { code, lines } = await runMain(argv, { [SESSION_DIR_ENV]: join(root, 'repo', 'sessions'), CHROME_PATH: NO_CHROME });
     assert.equal(code, EXIT_CODES.setup, argv.join(' '));
     assert.match(lines[0], /^FAIL setup: session folder: .* is inside a git work tree/, argv.join(' '));
@@ -1388,6 +1525,42 @@ test('main --forget-sessions leaves a folder it did not make and exits 2', async
     'SUMMARY 1 passed, 1 failed',
   ]);
   assert.deepEqual(await readdir(join(sessionDir, 'brand')), ['notes.txt']);
+});
+
+test('main --forget-sessions <role> deletes only that role\'s saved session', async (t) => {
+  const sessionDir = await tempDir(t);
+  for (const role of ROLES) await fakeSavedSession(sessionDir, role);
+
+  const brand = await runMain(['--forget-sessions', 'brand'], { [SESSION_DIR_ENV]: sessionDir });
+  assert.equal(brand.code, EXIT_CODES.passed);
+  assert.deepEqual(brand.lines, ['PASS brand: saved session forgotten', 'SUMMARY 1 passed, 0 failed']);
+  assert.deepEqual(await readdir(sessionDir), ['starter']);
+  assert.deepEqual((await readdir(join(sessionDir, 'starter'))).sort(), ['Local State', SESSION_MARKER].sort());
+
+  const again = await runMain(['--forget-sessions=brand'], { [SESSION_DIR_ENV]: sessionDir });
+  assert.equal(again.code, EXIT_CODES.passed);
+  assert.deepEqual(again.lines, ['PASS brand: no saved session', 'SUMMARY 1 passed, 0 failed']);
+  assert.deepEqual(await readdir(sessionDir), ['starter']);
+
+  const starter = await runMain(['--forget-sessions', 'starter'], { [SESSION_DIR_ENV]: sessionDir });
+  assert.equal(starter.code, EXIT_CODES.passed);
+  assert.deepEqual(starter.lines, ['PASS starter: saved session forgotten', 'SUMMARY 1 passed, 0 failed']);
+  assert.deepEqual(await readdir(sessionDir), []);
+});
+
+test('main --forget-sessions <role> leaves that role\'s unmarked folder and the other role alone', async (t) => {
+  const sessionDir = await tempDir(t);
+  await fakeSavedSession(sessionDir, 'starter');
+  await mkdir(join(sessionDir, 'brand'));
+  await writeFile(join(sessionDir, 'brand', 'notes.txt'), 'keep me');
+  const { code, lines } = await runMain(['--forget-sessions', 'brand'], { [SESSION_DIR_ENV]: sessionDir });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.deepEqual(lines, [
+    'FAIL brand: saved session forgotten: the folder was not made by --sign-in, so it is left alone',
+    'SUMMARY 0 passed, 1 failed',
+  ]);
+  assert.deepEqual(await readdir(join(sessionDir, 'brand')), ['notes.txt']);
+  assert.deepEqual((await readdir(join(sessionDir, 'starter'))).sort(), ['Local State', SESSION_MARKER].sort());
 });
 
 test('main rejects unknown arguments with exit 2', async () => {

@@ -7,7 +7,7 @@
 //   node scripts/staging-messages-e2e.mjs               # the full check
 //   node scripts/staging-messages-e2e.mjs --canary-only
 //   node scripts/staging-messages-e2e.mjs --smoke
-//   node scripts/staging-messages-e2e.mjs --forget-sessions
+//   node scripts/staging-messages-e2e.mjs --forget-sessions [starter|brand]
 //
 // No passwords. `--sign-in [starter|brand]` opens a visible Chrome window on
 // staging /login, a person signs in through Memberstack by hand, and the
@@ -124,13 +124,14 @@ export const CHECKS = Object.freeze({
 });
 
 const USAGE = [
-  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions]',
-  '  (no flag)                  check /messages for the test Starter and Brand with their saved sessions',
-  '  --sign-in [starter|brand]  open Chrome so a person signs in by hand, then save that session',
-  '                             (no role: Starter, then Brand)',
-  '  --canary-only              GET /messages only: 200 and no error page text (no browser, no sign-in)',
-  '  --smoke                    open /messages logged out in Chrome and expect /login?next=/messages',
-  '  --forget-sessions          delete both saved sessions',
+  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand]]',
+  '  (no flag)                          check /messages for the test Starter and Brand with their saved sessions',
+  '  --sign-in [starter|brand]          open Chrome so a person signs in by hand, then save that session',
+  '                                     (no role: Starter, then Brand)',
+  '  --canary-only                      GET /messages only: 200 and no error page text (no browser, no sign-in)',
+  '  --smoke                            open /messages logged out in Chrome and expect /login?next=/messages',
+  '  --forget-sessions [starter|brand]  delete that role\'s saved session (no role: both)',
+  'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
   `Saved sessions live in ${SESSION_DIR_ENV} (default ~/${DEFAULT_SESSION_SUBDIR}), never inside git.`,
   'Exit codes: 0 all checks passed, 1 a check failed, 2 setup missing.',
 ].join('\n');
@@ -218,32 +219,36 @@ export function errorReason(error) {
 
 // --- Arguments and environment -----------------------------------------------
 
+// Flags that take an optional role (`--flag`, `--flag <role>` or
+// `--flag=<role>`) and the mode each one selects. No role means both.
+const ROLE_FLAGS = Object.freeze({ '--sign-in': 'sign-in', '--forget-sessions': 'forget' });
+
 export function parseArgs(argv) {
   const modes = new Set();
-  let signInRoles = null;
+  let roles = null;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
+    const flag = Object.keys(ROLE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
     if (arg === '--canary-only') modes.add('canary');
     else if (arg === '--smoke') modes.add('smoke');
-    else if (arg === '--forget-sessions') modes.add('forget');
-    else if (arg === '--sign-in' || arg.startsWith('--sign-in=')) {
-      if (signInRoles) throw new Error('use --sign-in once');
-      modes.add('sign-in');
-      let role = arg === '--sign-in' ? null : arg.slice('--sign-in='.length);
+    else if (flag) {
+      if (modes.has(ROLE_FLAGS[flag])) throw new Error(`use ${flag} once`);
+      modes.add(ROLE_FLAGS[flag]);
+      let role = arg === flag ? null : arg.slice(flag.length + 1);
       if (role === null && ROLES.includes(argv[index + 1])) {
         role = argv[index + 1];
         index += 1;
       }
       // The value is never echoed: it may be something typed by mistake.
-      if (role !== null && !ROLES.includes(role)) throw new Error('--sign-in takes starter or brand');
-      signInRoles = role === null ? [...ROLES] : [role];
+      if (role !== null && !ROLES.includes(role)) throw new Error(`${flag} takes starter or brand`);
+      roles = role === null ? [...ROLES] : [role];
     } else if (arg === '--help' || arg === '-h') return { mode: 'help' };
     // Echo only flag-shaped arguments: a value typed by mistake may be a secret.
     else throw new Error(/^--?[A-Za-z][A-Za-z-]{0,40}$/.test(arg) ? `unknown argument ${arg}` : 'unknown argument');
   }
   if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in and --forget-sessions');
   const mode = modes.size ? [...modes][0] : 'full';
-  return mode === 'sign-in' ? { mode, roles: signInRoles } : { mode };
+  return Object.values(ROLE_FLAGS).includes(mode) ? { mode, roles } : { mode };
 }
 
 // The process watchdog: --sign-in waits for a person, the other modes do not.
@@ -470,7 +475,7 @@ export function evaluateSavedMember(role, member) {
   const name = CHECKS.signedIn(role);
   if (!member) return fail(name, `saved session expired (run --sign-in ${role})`);
   if (!memberFitsRole(role, member)) {
-    return fail(name, `the saved account is not a ${ROLE_PLAN_LABELS[role]} member (run --forget-sessions, then --sign-in)`);
+    return fail(name, `the saved account is not a ${ROLE_PLAN_LABELS[role]} member (run --forget-sessions ${role}, then --sign-in ${role})`);
   }
   if (typeof member.id !== 'string' || !MEMBER_ID_PATTERN.test(member.id)) return fail(name, 'getCurrentMember() returned no valid member id');
   return pass(name);
@@ -1264,13 +1269,34 @@ async function openPage(cdp) {
   return { targetId, sessionId };
 }
 
-async function pageOpen(cdp, page) {
+// The ids of every target Chrome has open, or null when the read failed or
+// timed out. A failed read says nothing about whether the window is open.
+async function readTargetIds(cdp) {
   try {
     const { targetInfos = [] } = await cdp.send('Target.getTargets', {}, undefined, 5000);
-    return targetInfos.some((info) => info.targetId === page.targetId);
+    return targetInfos.map((info) => info && info.targetId);
   } catch {
-    return false;
+    return null;
   }
+}
+
+// How many successful target reads in a row must miss the sign-in tab before
+// --sign-in counts the window as closed.
+export const TAB_MISSING_READS = 2;
+
+// --sign-in ends the wait as "window closed" only on hard evidence: Chrome
+// exited, the DevTools connection closed, or the sign-in tab was missing from
+// TAB_MISSING_READS successful target reads in a row. A slow or failed read
+// (targetIds null) neither counts as missing nor resets the count, so one bad
+// DevTools call can never throw away a sign-in in progress.
+export function makeWindowWatch(targetId) {
+  let misses = 0;
+  return ({ exited = false, connectionClosed = false, targetIds = null } = {}) => {
+    if (exited || connectionClosed) return true;
+    if (!Array.isArray(targetIds)) return false;
+    misses = targetIds.includes(targetId) ? 0 : misses + 1;
+    return misses >= TAB_MISSING_READS;
+  };
 }
 
 async function navigate(cdp, page, pathOrUrl) {
@@ -1352,21 +1378,26 @@ async function checkSavedSignIn(cdp, page, role, sensitive) {
 }
 
 // --sign-in: waits for a person to sign in by hand in the visible window.
-// Reads the page only while it is on the staging origin.
-async function waitForSignIn(browser, page, sensitive) {
-  const deadline = Date.now() + SIGN_IN_TIMEOUT_MS;
+// Reads the page only while it is on the staging origin. Returns { member },
+// { closed: true } (see makeWindowWatch) or { timedOut: true }. The options
+// exist for the unit tests.
+export async function waitForSignIn(browser, page, sensitive, { timeoutMs = SIGN_IN_TIMEOUT_MS, pollMs = SIGN_IN_POLL_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
   const hold = holdMemberId(sensitive);
+  const windowClosed = makeWindowWatch(page.targetId);
   for (;;) {
-    if (hasExited(browser.child) || browser.cdp.closed || !(await pageOpen(browser.cdp, page))) return { closed: true };
+    const gone = hasExited(browser.child) || browser.cdp.closed;
+    const targetIds = gone ? null : await readTargetIds(browser.cdp);
+    if (windowClosed({ exited: hasExited(browser.child), connectionClosed: browser.cdp.closed, targetIds })) return { closed: true };
     try {
       const value = await callInPage(browser.cdp, page, pageCurrentMember, [STAGING_ORIGIN]);
       hold(value);
       if (value && value.onStaging && value.member) return { member: value.member };
     } catch {
-      // Navigating, or a page that is mid-login; try again.
+      // Navigating, a page that is mid-login, or a slow DevTools call; try again.
     }
     if (Date.now() >= deadline) return { timedOut: true };
-    await sleep(SIGN_IN_POLL_MS);
+    await sleep(pollMs);
   }
 }
 
@@ -1436,13 +1467,15 @@ async function runSignIn(env, roles, report, sensitive) {
   }
 }
 
-async function runForget(env, report) {
+// --forget-sessions [starter|brand]: deletes the named role's saved session,
+// or both, through deleteSavedSession (marked folders only).
+async function runForget(env, roles, report) {
   const session = checkSessionDir(env);
   if (!session.result.ok) {
     report(session.result);
     return;
   }
-  for (const role of ROLES) {
+  for (const role of roles) {
     const outcome = await deleteSavedSession(session.dir, role);
     if (outcome === 'deleted') report(pass(CHECKS.forgotten(role)));
     else if (outcome === 'none') report(pass(CHECKS.nothingToForget(role)));
@@ -1664,7 +1697,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     } else if (args.mode === 'sign-in') {
       await runSignIn(env, args.roles, report, sensitive);
     } else if (args.mode === 'forget') {
-      await runForget(env, report);
+      await runForget(env, args.roles, report);
     } else {
       await runFull(env, report, sensitive);
     }

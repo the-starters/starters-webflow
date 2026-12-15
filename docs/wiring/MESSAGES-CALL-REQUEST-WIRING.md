@@ -10,8 +10,9 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
 
 ## Status
 
-- The staging check below exists and runs. Nothing else in this guide is built
-  or installed in Webflow yet.
+- The staging check below exists and passes live on staging, signed-in part
+  included (18 of 18 on 2026-12-15; see the [Verification log](#verification-log)).
+  Nothing else in this guide is built or installed in Webflow yet.
 - The signed-in part of the check needs a saved session for each role. The
   owner makes them once with `--sign-in` (see [Saved sessions](#saved-sessions)).
 - Sections marked "Filled in by" are placeholders for later stories.
@@ -47,8 +48,13 @@ node scripts/staging-messages-e2e.mjs --canary-only
 # Smoke: proves the browser driver works on this machine, logged out
 node scripts/staging-messages-e2e.mjs --smoke
 
-# Delete both saved sessions
-node scripts/staging-messages-e2e.mjs --forget-sessions
+# Delete saved sessions
+node scripts/staging-messages-e2e.mjs --forget-sessions           # both
+node scripts/staging-messages-e2e.mjs --forget-sessions brand     # one role only
+
+# Switch one role to another account
+node scripts/staging-messages-e2e.mjs --forget-sessions brand
+node scripts/staging-messages-e2e.mjs --sign-in brand
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -70,13 +76,19 @@ script keeps each role's Chrome profile.
 - `--sign-in` opens a visible Chrome window on staging `/login` and prints
   which account to use. Sign in through Memberstack as usual. The script waits
   up to 10 minutes per role, then closes Chrome and prints
-  `PASS <role>: signed in and session saved`. If the window is closed or 10
-  minutes pass, that role fails, a folder made by that run is removed, and the
-  next role does not start.
+  `PASS <role>: signed in and session saved`. If you close the window or quit
+  Chrome, or 10 minutes pass, that role fails, a folder made by that run is
+  removed, and the next role does not start. The window only counts as closed
+  when Chrome quits, its DevTools connection drops, or the sign-in tab is gone
+  on two reads in a row. A slow or failed read never ends the wait.
 - Sign in as a **Talent** Starter and a **paid Brand**. The `/messages` route
   guard only admits `talent` and `brand-paid` members. Any other account fails
   with `FAIL <role>: signed-in account is not a ...` and that role's saved
   profile is deleted, so the next try starts clean.
+- The Brand must also have **finished its brand profile**. A paid Brand
+  without one is sent from `/messages` to `/complete-profile`. `--sign-in`
+  still saves it, but the full run fails the Brand checks with
+  `the page is on /complete-profile, not /messages`.
 - Each role has its own folder, `<session dir>/starter` and
   `<session dir>/brand`, with mode `0700`. They stay on this Mac. The script
   refuses a session folder inside a git work tree, so a session can never be
@@ -86,10 +98,12 @@ script keeps each role's Chrome profile.
 - How long a session lasts is up to Memberstack and is not known. When one
   expires, the full run prints
   `FAIL <role>: signed in: saved session expired (run --sign-in <role>)`.
-- `--sign-in` reuses a folder it made before. To switch accounts, run
-  `--forget-sessions` first.
-- `--forget-sessions` deletes both saved folders and nothing else. It only
-  deletes a folder that `--sign-in` made.
+- `--sign-in` reuses a folder it made before, so a session that is still
+  valid passes without typing anything. To switch a role to another account,
+  run `--forget-sessions <role>`, then `--sign-in <role>`.
+- `--forget-sessions brand` (or `starter`) deletes that role's saved folder.
+  With no role it deletes both. It only deletes a folder that `--sign-in`
+  made, and nothing else.
 - Quit any Chrome that has a saved session open before a run. The script
   refuses a session another Chrome is using.
 
@@ -138,12 +152,13 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--sign-in [starter\|brand]` | Opens a visible Chrome window per role for a person to sign in by hand, then saves that role's session. No role means Starter, then Brand. Stops at the first failure. | `setup: session folder`, `setup: Chrome found`, `setup: <role> Chrome started with DevTools`, `<role>: signed in and session saved`. |
 | `--canary-only` | One GET of `/messages`. No sign-in, no browser. For HQ's regression watch. | The three `canary:` checks. |
 | `--smoke` | Opens `/messages` logged out in Chrome, on a throwaway profile, with the probe installed. | `setup: Chrome found`, `setup: Chrome started with DevTools`, `smoke: logged-out /messages lands on /login`, `smoke: login next points back to /messages`, `smoke: test probe installs in the page`. |
-| `--forget-sessions` | Deletes both saved session folders. | `<role>: saved session forgotten`, or `<role>: no saved session`. |
+| `--forget-sessions [starter\|brand]` | Deletes that role's saved session folder. No role means both. | `<role>: saved session forgotten`, or `<role>: no saved session`. |
 
 ### Output and exit codes
 
 Each check prints exactly `PASS <check>` or `FAIL <check>: <short reason>`,
-then one `SUMMARY <n> passed, <m> failed` line.
+then one `SUMMARY <n> passed, <m> failed` line. `--sign-in` also prints one
+line per role saying which account to sign in with.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -189,20 +204,16 @@ semver tag and an `@latest` purge first.
 
 ### Verification log
 
-| Date | Run | Result |
-| --- | --- | --- |
-| 2026-12-14 | `--canary-only` | 3 passed, exit 0. |
-| 2026-12-14 | `--smoke` | 5 passed, exit 0. |
-| 2026-12-14 | Full, no credentials | Two setup failures naming only the env vars, exit 2. |
-| 2026-12-14 | Full, through `hq secrets exec --only ...` | Did not start: `Secret not found` for `STAGING_STARTER_EMAIL`. |
-| 2026-12-14 | `curl -sS .../messages` | 200, no "Page not found", no "Application error", `talkjs-container` present. |
-| 2026-12-15 | Passwords removed; sign-in-once build: `--canary-only` | 3 passed, exit 0. |
-| 2026-12-15 | `--smoke` | 5 passed, exit 0. |
-| 2026-12-15 | Full, `STAGING_SESSION_DIR` an empty temp folder | `not signed in yet` setup failure for each role, exit 2. |
-| 2026-12-15 | Full, `STAGING_SESSION_DIR` inside this repo | `setup: session folder` refused (inside a git work tree), exit 2. |
-| 2026-12-15 | Full, two never-signed-in profiles marked as sessions | Both Chromes started; each role `saved session expired (run --sign-in <role>)`; the rest `not run`; profiles kept, exit 1. |
-| 2026-12-15 | `--forget-sessions` on an empty folder, then on the two profiles above | 2 passed each time, exit 0; the profiles were deleted. |
-| 2026-12-15 | `--sign-in` | Not run yet. It needs the owner at the Chrome window. |
+Live runs on staging with the owner, 2026-12-15:
+
+| Run | Result |
+| --- | --- |
+| `--sign-in starter` | First try: the window was closed after about 7 minutes with no sign-in, so the role failed. Second try: `PASS starter: signed in and session saved`. |
+| `--sign-in brand` | `PASS brand: signed in and session saved`. |
+| Full | 14 passed, 4 failed. That Brand had not finished its brand profile, so `/messages` sent it to `/complete-profile`: `brand: TalkJS inbox mounted` failed with `the page is on /complete-profile, not /messages`, and the two Brand checks after it and the cross-role check failed because of it. |
+| Brand session forgotten, then `--sign-in brand` with a paid Brand that has a finished profile | Saved. |
+| Full, twice | 18 passed, 0 failed each time, exit 0. No checker Chrome left running. |
+| After review fixes: `--canary-only`, `--smoke`, full | 3, 5 and 18 passed, exit 0 each. No checker Chrome left running. |
 
 ## Hand-off contract and adapter
 
