@@ -9,7 +9,8 @@
 //   node scripts/staging-messages-e2e.mjs --smoke
 //   node scripts/staging-messages-e2e.mjs --forget-sessions [starter|brand]
 //   node scripts/staging-messages-e2e.mjs --send-test-card  # owner's go only
-//   node scripts/staging-messages-e2e.mjs --read-time
+//   node scripts/staging-messages-e2e.mjs --read-time [--expect-thursday-5pm]
+//   node scripts/staging-messages-e2e.mjs --seed-thursday-5pm  # owner's go only
 //
 // No passwords. `--sign-in [starter|brand]` opens a visible Chrome window on
 // staging /login, a person signs in through Memberstack by hand, and the
@@ -33,7 +34,13 @@
 // calls the US-003 Xano endpoint talkjs/call-request/read-time/v3 three
 // times: the shared conversation (200 with a valid status), the same again
 // (cached), and a made-up conversation id (403). It sends no message, but
-// the first call may make one OpenAI call on Xano's side.
+// the first call may make one OpenAI call on Xano's side. With
+// --expect-thursday-5pm it also wants the first answer to be agreed for the
+// coming Thursday 17:00 in the Starter's timezone (see comingThursday5pmUtc).
+// --seed-thursday-5pm (owner's go only, once) runs the full check, then sends
+// the two owner-approved chat messages that set that time up: one as the test
+// Starter, then the reply as the test Brand, each through its own page's
+// TalkJS session, and reads each back.
 //
 // Exit codes: 0 every check passed, 1 a check failed, 2 setup missing (no
 // saved session, Chrome, or a bad argument). Guide:
@@ -115,6 +122,28 @@ export const MADE_UP_CONVERSATION_PREFIX = 'e2e_no_such_conversation_';
 const READ_TIME_PAGE_TIMEOUT_MS = 90000;
 const READ_TIME_FETCH_TIMEOUT_MS = 30000;
 const READ_TIME_EXTRA_MS = 2 * 60 * 1000;
+const READ_TIME_EXPECT_EXTRA_MS = 60 * 1000;
+
+// --seed-thursday-5pm. The owner approved exactly these two chat messages,
+// once, in the shared staging test conversation (2026-12-15): the Starter
+// asks, the Brand accepts. Nothing else is ever sent by this mode.
+export const SEED_MESSAGES = Object.freeze({
+  starter: 'Does Thursday at 5pm work for a call?',
+  brand: 'Yes, Thursday 5pm works for me.',
+});
+// Set in a page before its one send, so a second call there refuses.
+export const SEED_SENT_KEY = '__startersThursdaySeedSent';
+// The coming Thursday 17:00 (Date#getDay: 0 is Sunday).
+export const SEED_WEEKDAY = 4;
+export const SEED_HOUR = 17;
+const SEED_SEND_TIMEOUT_MS = 30000;
+// The page's own wait for TalkJS messages; below EVAL_TIMEOUT_MS so a
+// polled read always answers.
+const SEED_READ_TIMEOUT_MS = 8000;
+const SEED_POLL_MS = 1000;
+const SEED_EXTRA_MS = 3 * 60 * 1000;
+// Page answers that end a wait for a seed message; others are retried.
+const FINAL_SEED_READ_REASONS = Object.freeze(['not_allowed', 'off_staging']);
 
 export const CHECK_TIMEOUT_MS = 30000;
 const POLL_MS = 250;
@@ -166,11 +195,16 @@ export const CHECKS = Object.freeze({
   readTimeShared: 'starter: read-time answers 200 with a valid status for the shared conversation',
   readTimeCached: 'starter: read-time answers again from the cache',
   readTimeForeign: 'starter: read-time refuses a made-up conversation with 403',
+  readTimeSeedFound: 'starter: the Thursday seed messages are in the conversation',
+  readTimeThursday: 'starter: read-time answers agreed for the coming Thursday 5pm',
+  seedSent: (role) => `${role}: Thursday seed message sent`,
+  seedShows: (role) => `${role}: Thursday seed message shows in the conversation`,
+  seedStarterSeen: 'brand: the Starter\'s Thursday seed message shows for the Brand',
   run: 'run',
 });
 
 const USAGE = [
-  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time]',
+  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time [--expect-thursday-5pm] | --seed-thursday-5pm]',
   '  (no flag)                          check /messages for the test Starter and Brand with their saved sessions',
   '  --sign-in [starter|brand]          open Chrome so a person signs in by hand, then save that session',
   '                                     (no role: Starter, then Brand)',
@@ -181,6 +215,10 @@ const USAGE = [
   '                                     and read it back for both roles (owner\'s go only; TalkJS may email the Brand)',
   '  --read-time                        the full check, then call the Xano read-time endpoint from the Starter\'s page:',
   '                                     shared conversation (200), again (cached), made-up conversation (403)',
+  '  --read-time --expect-thursday-5pm  the same, and the first answer must be agreed for the coming Thursday 17:00',
+  '                                     in the Starter\'s timezone (run it right after --seed-thursday-5pm)',
+  '  --seed-thursday-5pm                the full check, then SENDS TWO chat messages: the Starter asks for Thursday',
+  '                                     at 5pm, the Brand accepts (owner\'s go only, once; TalkJS may notify both)',
   'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
   `Saved sessions live in ${SESSION_DIR_ENV} (default ~/${DEFAULT_SESSION_SUBDIR}), never inside git.`,
   'Exit codes: 0 all checks passed, 1 a check failed, 2 setup missing.',
@@ -281,6 +319,7 @@ const ROLE_FLAGS = Object.freeze({ '--sign-in': 'sign-in', '--forget-sessions': 
 export function parseArgs(argv) {
   const modes = new Set();
   let roles = null;
+  let expectThursday = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const flag = Object.keys(ROLE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
@@ -288,7 +327,13 @@ export function parseArgs(argv) {
     else if (arg === '--smoke') modes.add('smoke');
     // Exact flag only: it sends a message, so no other spelling selects it.
     else if (arg === '--send-test-card') modes.add('send-test-card');
+    // Exact flag only: it sends two chat messages.
+    else if (arg === '--seed-thursday-5pm') modes.add('seed-thursday-5pm');
     else if (arg === '--read-time') modes.add('read-time');
+    else if (arg === '--expect-thursday-5pm') {
+      if (expectThursday) throw new Error('use --expect-thursday-5pm once');
+      expectThursday = true;
+    }
     else if (flag) {
       if (modes.has(ROLE_FLAGS[flag])) throw new Error(`use ${flag} once`);
       modes.add(ROLE_FLAGS[flag]);
@@ -304,8 +349,10 @@ export function parseArgs(argv) {
     // Echo only flag-shaped arguments: a value typed by mistake may be a secret.
     else throw new Error(/^--?[A-Za-z][A-Za-z-]{0,40}$/.test(arg) ? `unknown argument ${arg}` : 'unknown argument');
   }
-  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions, --send-test-card and --read-time');
+  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions, --send-test-card, --read-time and --seed-thursday-5pm');
   const mode = modes.size ? [...modes][0] : 'full';
+  if (expectThursday && mode !== 'read-time') throw new Error('use --expect-thursday-5pm only with --read-time');
+  if (expectThursday) return { mode, expect: 'thursday-5pm' };
   return Object.values(ROLE_FLAGS).includes(mode) ? { mode, roles } : { mode };
 }
 
@@ -313,7 +360,8 @@ export function parseArgs(argv) {
 export function runTimeoutMs(args) {
   if (args && args.mode === 'sign-in') return args.roles.length * (SIGN_IN_TIMEOUT_MS + SIGN_IN_OVERHEAD_MS);
   if (args && args.mode === 'send-test-card') return RUN_TIMEOUT_MS + SEND_TEST_CARD_EXTRA_MS;
-  if (args && args.mode === 'read-time') return RUN_TIMEOUT_MS + READ_TIME_EXTRA_MS;
+  if (args && args.mode === 'read-time') return RUN_TIMEOUT_MS + READ_TIME_EXTRA_MS + (args.expect ? READ_TIME_EXPECT_EXTRA_MS : 0);
+  if (args && args.mode === 'seed-thursday-5pm') return RUN_TIMEOUT_MS + SEED_EXTRA_MS;
   return RUN_TIMEOUT_MS;
 }
 
@@ -855,6 +903,7 @@ export function evaluateReadTimeCached(first, again) {
     return fail(name, code ? `not cached (the endpoint answered ${code})` : 'not cached');
   }
   if (first && first.answer && first.answer.status !== again.answer.status) return fail(name, 'the cached status differs from the first answer');
+  if (first && first.answer && (first.answer.startUtc || '') !== (again.answer.startUtc || '')) return fail(name, 'the cached start time differs from the first answer');
   return { ...pass(name), detail: readTimeKind(again.answer) };
 }
 
@@ -864,6 +913,138 @@ export function evaluateReadTimeForeign(call) {
   const name = CHECKS.readTimeForeign;
   if (!call || call.status !== 403) return fail(name, httpReason(call));
   return pass(name);
+}
+
+// --- Thursday 5pm (--seed-thursday-5pm, --expect-thursday-5pm): pure pieces --
+
+const WEEKDAYS = Object.freeze(['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']);
+
+// The wall clock at `ms` in `timeZone`: date, time and weekday (0 Sunday).
+// Throws a RangeError for a timezone Intl does not know.
+export function zonedParts(ms, timeZone) {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone, hourCycle: 'h23', weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: 'numeric', second: 'numeric',
+  });
+  const out = {};
+  for (const part of formatter.formatToParts(new Date(ms))) out[part.type] = part.value;
+  return {
+    year: Number(out.year),
+    month: Number(out.month),
+    day: Number(out.day),
+    hour: Number(out.hour) % 24,
+    minute: Number(out.minute),
+    second: Number(out.second),
+    weekday: WEEKDAYS.indexOf(out.weekday),
+  };
+}
+
+// The UTC ms of a wall-clock time in `timeZone`. Each pass moves the guess by
+// the difference between the wall clock it shows and the one wanted, so an
+// offset change (DST) between the first guess and the answer is followed.
+export function zonedWallToUtcMs({ year, month, day, hour, minute }, timeZone) {
+  const wanted = Date.UTC(year, month - 1, day, hour, minute);
+  let guess = wanted;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const shown = zonedParts(guess, timeZone);
+    const diff = Date.UTC(shown.year, shown.month - 1, shown.day, shown.hour, shown.minute, shown.second) - wanted;
+    if (diff === 0) break;
+    guess -= diff;
+  }
+  return guess;
+}
+
+// The rule --expect-thursday-5pm checks, from when the Starter's seed message
+// was sent, read in the Starter's timezone: 17:00 on the coming Thursday.
+// Sent Friday to Wednesday: the first Thursday after. Sent on a Thursday
+// before 17:00: that same Thursday. Sent on a Thursday at 17:00 or later:
+// the Thursday a week later. Returns an ISO time in UTC.
+export function comingThursday5pmUtc(sentAtMs, timeZone) {
+  const sent = zonedParts(sentAtMs, timeZone);
+  let days = (SEED_WEEKDAY - sent.weekday + 7) % 7;
+  if (days === 0 && sent.hour * 60 + sent.minute >= SEED_HOUR * 60) days = 7;
+  const date = new Date(Date.UTC(sent.year, sent.month - 1, sent.day + days));
+  const ms = zonedWallToUtcMs({
+    year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate(), hour: SEED_HOUR, minute: 0,
+  }, timeZone);
+  return new Date(ms).toISOString();
+}
+
+// What a seed send answered. Fixed reasons only.
+export function evaluateSeedSent(role, sent) {
+  const name = CHECKS.seedSent(role);
+  if (!sent || typeof sent !== 'object') return fail(name, 'the page returned nothing');
+  if (sent.ok !== true) {
+    if (sent.reason === 'already_seeded') return fail(name, 'not sent: the conversation already has this seed message, and the owner approved one seed');
+    return fail(name, `the page answered ${reasonCode(sent.reason)}`);
+  }
+  return pass(name);
+}
+
+// One seed message as a role's page reads it. `index` 0 is the Starter's
+// message and 1 the Brand's. `fromMe`: this page's member sent the newest
+// copy. `sentId`: this run's send returned that id, so it must be the very
+// message. `afterIndex`: it must be newer than that other seed message.
+export function evaluateSeedMessage(name, read, index, { fromMe, sentId = '', afterIndex = null } = {}) {
+  if (!read || typeof read !== 'object') return fail(name, 'the page returned nothing');
+  if (read.ok !== true) return fail(name, `the page answered ${reasonCode(read.reason)}`);
+  const found = Array.isArray(read.found) ? read.found : [];
+  const entry = found[index];
+  if (!entry || !entry.count) return fail(name, 'the message is not in the conversation');
+  if (entry.fromMe !== fromMe) return fail(name, fromMe ? 'the message shows as sent by the other person' : 'the message shows as sent by this person');
+  if (sentId && entry.idSeen !== true) return fail(name, 'the message this run sent is not in the conversation');
+  if (afterIndex !== null) {
+    const earlier = found[afterIndex];
+    if (!earlier || !earlier.count) return fail(name, 'the message it answers is not in the conversation');
+    if (!(entry.createdAt > earlier.createdAt)) return fail(name, 'the message is not newer than the message it answers');
+  }
+  return pass(name);
+}
+
+// A polled seed read is done once `evaluate(read)` passes or the page gave a
+// final answer.
+export function seedReadSettled(read, evaluate) {
+  if (!read || typeof read !== 'object') return false;
+  if (read.ok !== true) return FINAL_SEED_READ_REASONS.includes(read.reason);
+  return evaluate(read).ok;
+}
+
+// --expect-thursday-5pm, in the Starter's page: the Starter's seed message
+// from the Starter, the Brand's reply from the other person, after it.
+export function evaluateThursdaySeedFound(read) {
+  const name = CHECKS.readTimeSeedFound;
+  const asked = evaluateSeedMessage(name, read, 0, { fromMe: true });
+  if (!asked.ok) return fail(name, `the Starter's message: ${asked.reason}`);
+  const answered = evaluateSeedMessage(name, read, 1, { fromMe: false, afterIndex: 0 });
+  if (!answered.ok) return fail(name, `the Brand's reply: ${answered.reason}`);
+  return pass(name);
+}
+
+// When the Starter's seed message was sent, from a passing read.
+export function seedSentAt(read) {
+  const entry = read && Array.isArray(read.found) ? read.found[0] : null;
+  return entry && Number.isFinite(entry.createdAt) && entry.createdAt > 0 ? entry.createdAt : null;
+}
+
+// --expect-thursday-5pm: the first answer is agreed and starts at the
+// expected time. A miss says by how many hours, never the chat.
+export function evaluateReadTimeThursday(call, expectedStartUtc) {
+  const name = CHECKS.readTimeThursday;
+  if (!expectedStartUtc) return fail(name, 'not run: no send time for the Starter\'s seed message');
+  if (!call || call.status !== 200) return fail(name, httpReason(call));
+  const problem = readTimeAnswerProblem(call.answer);
+  if (problem) return fail(name, problem);
+  const answer = call.answer;
+  if (answer.status !== 'agreed') return fail(name, `the endpoint answered ${readTimeKind(answer)}, not agreed`);
+  const got = Date.parse(answer.startUtc || '');
+  const want = Date.parse(expectedStartUtc);
+  if (got !== want) {
+    const hours = Math.round(((got - want) / 3600000) * 4) / 4;
+    return fail(name, Number.isFinite(hours)
+      ? `the start time is ${hours > 0 ? '+' : ''}${hours} h from the coming Thursday 17:00 in the Starter's timezone`
+      : 'the answer has no start time to compare');
+  }
+  return { ...pass(name), detail: readTimeKind(answer) };
 }
 
 // Wraps the local adapter so it loads under ADAPTER_KEY as a non-enumerable,
@@ -1216,7 +1397,10 @@ export async function pageListTestCards(origin, key, conversationId, role) {
 // off the staging origin, outside the top frame, and any other endpoint URL.
 // Returns per call the HTTP status and the answer's shape only: never the
 // bearer, the quote or the model's reason text. A reason that has the shape
-// of a reason code (cap_reached, ai_error, ...) comes back as reasonCode.
+// of a reason code (cap_reached, ai_error, ...) comes back as reasonCode, and
+// a start time with the ISO UTC shape as startUtc. Also returns the page's
+// timezone, sent as starter_tz. A request with brandTzFromPage sends that
+// timezone as brand_tz too.
 export async function pageReadTime(origin, endpoint, expectedEndpoint, requests, fetchTimeoutMs) {
   if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
   if (endpoint !== expectedEndpoint) return { ok: false, reason: 'wrong_endpoint' };
@@ -1243,7 +1427,7 @@ export async function pageReadTime(origin, endpoint, expectedEndpoint, requests,
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bearer },
-        body: JSON.stringify({ conversation_id: request.conversationId, starter_tz: starterTz, brand_tz: request.brandTz }),
+        body: JSON.stringify({ conversation_id: request.conversationId, starter_tz: starterTz, brand_tz: request.brandTzFromPage ? starterTz : request.brandTz }),
         signal: AbortSignal.timeout(fetchTimeoutMs),
       });
       status = response.status;
@@ -1258,10 +1442,12 @@ export async function pageReadTime(origin, endpoint, expectedEndpoint, requests,
     let answer = null;
     if (body && typeof body === 'object' && !Array.isArray(body)) {
       const startUtc = typeof body.start_utc === 'string' ? body.start_utc : '';
+      const startUtcValid = Boolean(startUtc) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(startUtc) && !Number.isNaN(Date.parse(startUtc));
       answer = {
         status: typeof body.status === 'string' ? body.status : '',
         hasStartUtc: body.start_utc !== null && body.start_utc !== undefined && body.start_utc !== '',
-        startUtcValid: Boolean(startUtc) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(startUtc) && !Number.isNaN(Date.parse(startUtc)),
+        startUtcValid,
+        startUtc: startUtcValid ? startUtc : '',
         hasTimezone: typeof body.timezone === 'string' && body.timezone.length > 0,
         cached: body.cached === true,
         reasonCode: typeof body.reason === 'string' && /^[a-z][a-z_]{0,40}$/.test(body.reason) ? body.reason : '',
@@ -1269,7 +1455,126 @@ export async function pageReadTime(origin, endpoint, expectedEndpoint, requests,
     }
     calls.push({ status, answer });
   }
-  return { ok: true, calls };
+  return { ok: true, starterTz, calls };
+}
+
+// --seed-thursday-5pm and --expect-thursday-5pm, in either role's /messages
+// page. Uses the page's own TalkJS session through the session owner's
+// same-member path, exactly as v3/call-request-adapter.js does in client
+// mode, so it never opens a second session. Refuses off the staging origin
+// and outside the top frame.
+//   action 'read': for each of input.texts, the newest message with exactly
+//     that text: how many there are, whether this page's member sent it,
+//     when, and whether input.ids[i] (an id this run sent) is among them.
+//   action 'send': sends input.text once as this page's member. Refuses a
+//     second time in the same page and, before sending, when the
+//     conversation already has any of input.guardTexts. Never retried.
+// Never returns message text; the only id it returns is the sent message's.
+export async function pageThursdaySeed(origin, clientOwner, sentKey, input) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  const sending = input.action === 'send';
+  if (sending && Object.prototype.hasOwnProperty.call(window, sentKey)) return { ok: false, reason: 'already_sent' };
+  const owner = window.StartersTalkJsSessionOwner;
+  const memberstack = window.$memberstackDom;
+  if (!owner || typeof owner.openSession !== 'function' || typeof owner.debugSnapshot !== 'function') return { ok: false, reason: 'no_session' };
+  if (!window.Talk || !memberstack || typeof memberstack.getCurrentMember !== 'function') return { ok: false, reason: 'no_session' };
+  const active = () => {
+    try {
+      const snapshot = owner.debugSnapshot();
+      return Boolean(snapshot && Array.isArray(snapshot.clientOwners) && snapshot.clientOwners.indexOf(clientOwner) !== -1);
+    } catch (error) {
+      return false;
+    }
+  };
+  if (!active()) return { ok: false, reason: 'no_session' };
+  let talk = null;
+  let memberId = '';
+  try {
+    const response = await memberstack.getCurrentMember();
+    const member = response && (response.data || response);
+    memberId = member && typeof member.id === 'string' ? member.id : '';
+    // Checked again after the wait: if the page closed its session meanwhile,
+    // openSession would open a new one.
+    if (!memberId || !active()) return { ok: false, reason: 'no_session' };
+    talk = await owner.openSession({ Talk: window.Talk, memberstack, member, me: { id: memberId }, clientOwner });
+  } catch (error) {
+    return { ok: false, reason: 'no_session' };
+  }
+  if (!talk || typeof talk.conversation !== 'function') return { ok: false, reason: 'no_session' };
+
+  const textOf = (message) => {
+    if (!message) return '';
+    if (typeof message.plaintext === 'string') return message.plaintext.trim();
+    if (typeof message.text === 'string') return message.text.trim();
+    return '';
+  };
+  const read = await new Promise((resolve) => {
+    let done = false;
+    let subscription = null;
+    const stop = () => {
+      if (subscription && typeof subscription.unsubscribe === 'function') {
+        try {
+          subscription.unsubscribe();
+        } catch (error) {
+          // Already stopped.
+        }
+      }
+    };
+    const timer = setTimeout(() => finish({ ok: false, reason: 'unavailable' }), input.timeoutMs);
+    function finish(value) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      stop();
+      resolve(value);
+    }
+    try {
+      subscription = talk.conversation(input.conversationId).subscribeMessages((snapshot) => {
+        if (snapshot === undefined) return;
+        if (snapshot === null) return finish({ ok: false, reason: 'not_allowed' });
+        finish({ ok: true, list: Array.isArray(snapshot) ? snapshot : [] });
+      });
+      if (done) stop();
+    } catch (error) {
+      finish({ ok: false, reason: 'unavailable' });
+    }
+  });
+  if (!read.ok) return read;
+
+  if (!sending) {
+    const texts = Array.isArray(input.texts) ? input.texts : [];
+    const ids = Array.isArray(input.ids) ? input.ids : [];
+    const found = [];
+    for (let i = 0; i < texts.length; i += 1) {
+      const id = typeof ids[i] === 'string' ? ids[i] : '';
+      let count = 0;
+      let newest = null;
+      let idSeen = false;
+      for (let j = 0; j < read.list.length; j += 1) {
+        const message = read.list[j];
+        if (textOf(message) !== texts[i]) continue;
+        count += 1;
+        const at = message && typeof message.createdAt === 'number' ? message.createdAt : 0;
+        if (!newest || at > newest.at) newest = { at, fromMe: Boolean(message.sender && message.sender.id === memberId) };
+        if (id && message.id === id) idSeen = true;
+      }
+      found.push({ count, fromMe: newest ? newest.fromMe : false, createdAt: newest ? newest.at : 0, idSeen });
+    }
+    return { ok: true, found };
+  }
+
+  const guards = Array.isArray(input.guardTexts) ? input.guardTexts : [];
+  for (let j = 0; j < read.list.length; j += 1) {
+    if (guards.indexOf(textOf(read.list[j])) !== -1) return { ok: false, reason: 'already_seeded' };
+  }
+  if (typeof input.text !== 'string' || !input.text) return { ok: false, reason: 'invalid' };
+  Object.defineProperty(window, sentKey, { value: true, enumerable: false, configurable: false, writable: false });
+  try {
+    const ref = await talk.conversation(input.conversationId).send({ text: input.text });
+    return { ok: true, messageId: ref && typeof ref.id === 'string' ? ref.id : '' };
+  } catch (error) {
+    return { ok: false, reason: 'send_failed' };
+  }
 }
 
 // --- Chrome and the DevTools Protocol ----------------------------------------
@@ -1898,12 +2203,38 @@ async function runTestCard(cdp, page, role, selectedId, card, report, sensitive)
 // US-003: the Starter's page calls the Xano read-time endpoint with its own
 // bearer, while it still shows the shared conversation. Sends no message.
 
-async function runReadTime(cdp, page, selectedId, report, sensitive) {
+// Reads the two seed messages in a role's page until `evaluate` passes, the
+// page gives a final answer, or the wait runs out.
+function readSeed(cdp, page, conversationId, ids, evaluate) {
+  return pollPage(cdp, page, pageThursdaySeed, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, SEED_SENT_KEY, {
+    action: 'read',
+    conversationId,
+    texts: [SEED_MESSAGES.starter, SEED_MESSAGES.brand],
+    ids,
+    timeoutMs: SEED_READ_TIMEOUT_MS,
+  }], (value) => seedReadSettled(value, evaluate), { pollMs: SEED_POLL_MS });
+}
+
+// With expectThursday (--expect-thursday-5pm) it first reads when the
+// Starter's seed message was sent, and sends the page's timezone as both
+// people's: both test members' pages run in Chrome on this machine, so that
+// is the Brand's real timezone here, and "Thursday 5pm" in the reply means
+// the same clock time as in the question.
+async function runReadTime(cdp, page, selectedId, report, sensitive, { expectThursday = false } = {}) {
+  const names = [CHECKS.readTimeShared, CHECKS.readTimeCached, CHECKS.readTimeForeign];
+  if (expectThursday) names.push(CHECKS.readTimeThursday);
+  let sentAt = null;
+  if (expectThursday) {
+    const seed = await readSeed(cdp, page, selectedId, ['', ''], evaluateThursdaySeedFound);
+    const found = withWait(evaluateThursdaySeedFound(seed.value), seed.timedOut);
+    report(found);
+    if (found.ok) sentAt = seedSentAt(seed.value);
+  }
   const madeUpId = madeUpConversationId();
   sensitive.add(madeUpId);
   const requests = [
-    { conversationId: selectedId, brandTz: READ_TIME_BRAND_TZ },
-    { conversationId: selectedId, brandTz: READ_TIME_BRAND_TZ },
+    { conversationId: selectedId, brandTz: READ_TIME_BRAND_TZ, brandTzFromPage: expectThursday },
+    { conversationId: selectedId, brandTz: READ_TIME_BRAND_TZ, brandTzFromPage: expectThursday },
     { conversationId: madeUpId, brandTz: READ_TIME_BRAND_TZ },
   ];
   let read;
@@ -1912,18 +2243,101 @@ async function runReadTime(cdp, page, selectedId, report, sensitive) {
       [STAGING_ORIGIN, READ_TIME_URL, READ_TIME_URL, requests, READ_TIME_FETCH_TIMEOUT_MS], READ_TIME_PAGE_TIMEOUT_MS);
   } catch (error) {
     const reason = errorReason(error);
-    for (const name of [CHECKS.readTimeShared, CHECKS.readTimeCached, CHECKS.readTimeForeign]) report(fail(name, reason));
+    for (const name of names) report(fail(name, reason));
     return;
   }
   if (!read || read.ok !== true || !Array.isArray(read.calls) || read.calls.length !== requests.length) {
     const reason = `not run: the page answered ${reasonCode(read && read.reason)}`;
-    for (const name of [CHECKS.readTimeShared, CHECKS.readTimeCached, CHECKS.readTimeForeign]) report(fail(name, reason));
+    for (const name of names) report(fail(name, reason));
     return;
   }
   const [shared, again, foreign] = read.calls;
   report(evaluateReadTimeShared(shared));
   report(evaluateReadTimeCached(shared, again));
   report(evaluateReadTimeForeign(foreign));
+  if (!expectThursday) return;
+  let expected = null;
+  if (sentAt !== null && typeof read.starterTz === 'string' && read.starterTz) {
+    try {
+      expected = comingThursday5pmUtc(sentAt, read.starterTz);
+    } catch {
+      expected = null;
+    }
+  }
+  report(evaluateReadTimeThursday(shared, expected));
+}
+
+// --- Thursday seed (--seed-thursday-5pm): in the browser ----------------------
+// The owner-approved live scenario: the Starter asks "Does Thursday at 5pm
+// work for a call?" and the Brand answers "Yes, Thursday 5pm works for me.",
+// each through its own /messages page's TalkJS session, after that role's
+// /messages checks pass. `seed` is the run's state: { conversationId,
+// attempted: { starter, brand }, ids: { starter, brand }, starterShown }.
+
+// One role's one send. Never retried: a timeout may still have sent it.
+async function sendSeed(cdp, page, role, seed, guardTexts, report, sensitive) {
+  const name = CHECKS.seedSent(role);
+  if (seed.attempted[role]) {
+    report(fail(name, 'not run: this run already tried this send'));
+    return false;
+  }
+  seed.attempted[role] = true;
+  let sent;
+  try {
+    sent = await callInPage(cdp, page, pageThursdaySeed, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, SEED_SENT_KEY, {
+      action: 'send',
+      conversationId: seed.conversationId,
+      text: SEED_MESSAGES[role],
+      guardTexts,
+      timeoutMs: SEED_READ_TIMEOUT_MS,
+    }], SEED_SEND_TIMEOUT_MS);
+  } catch (error) {
+    report(fail(name, `${errorReason(error)}; the message may still have been sent, so look at the conversation before running again`));
+    return false;
+  }
+  if (sent && typeof sent.messageId === 'string' && sent.messageId) sensitive.add(sent.messageId);
+  const result = evaluateSeedSent(role, sent);
+  report(result);
+  if (result.ok) seed.ids[role] = typeof sent.messageId === 'string' ? sent.messageId : '';
+  return result.ok;
+}
+
+async function runSeed(cdp, page, role, selectedId, seed, report, sensitive) {
+  const read = (evaluate) => readSeed(cdp, page, seed.conversationId, [seed.ids.starter, seed.ids.brand], evaluate);
+  const settle = async (evaluate) => {
+    const polled = await read(evaluate);
+    const result = withWait(evaluate(polled.value), polled.timedOut);
+    report(result);
+    return result.ok;
+  };
+
+  if (role === 'starter') {
+    seed.conversationId = selectedId;
+    // Refuses when either seed message is already there: one seed only.
+    if (!await sendSeed(cdp, page, 'starter', seed, [SEED_MESSAGES.starter, SEED_MESSAGES.brand], report, sensitive)) {
+      report(fail(CHECKS.seedShows('starter'), 'not run: the Starter\'s message was not sent'));
+      return;
+    }
+    seed.starterShown = await settle((value) => evaluateSeedMessage(CHECKS.seedShows('starter'), value, 0, { fromMe: true, sentId: seed.ids.starter }));
+    return;
+  }
+
+  const brandNames = [CHECKS.seedStarterSeen, CHECKS.seedSent('brand'), CHECKS.seedShows('brand')];
+  const notRun = (reason) => {
+    for (const name of brandNames) report(fail(name, reason));
+  };
+  if (!seed.starterShown) return notRun('not run: the Starter\'s message was not sent and read back');
+  if (selectedId !== seed.conversationId) return notRun('not run: the Brand selected a different conversation than the Starter');
+  // The Brand answers only a question it can see.
+  if (!await settle((value) => evaluateSeedMessage(CHECKS.seedStarterSeen, value, 0, { fromMe: false, sentId: seed.ids.starter }))) {
+    for (const name of brandNames.slice(1)) report(fail(name, 'not run: the Brand cannot see the Starter\'s message'));
+    return;
+  }
+  if (!await sendSeed(cdp, page, 'brand', seed, [SEED_MESSAGES.brand], report, sensitive)) {
+    report(fail(CHECKS.seedShows('brand'), 'not run: the Brand\'s reply was not sent'));
+    return;
+  }
+  await settle((value) => evaluateSeedMessage(CHECKS.seedShows('brand'), value, 1, { fromMe: true, sentId: seed.ids.brand, afterIndex: 0 }));
 }
 
 // One headless Chrome per role, each on that role's saved profile (`profiles`),
@@ -1931,9 +2345,12 @@ async function runReadTime(cdp, page, selectedId, report, sensitive) {
 // stayed running after the run. Each role's Chrome opens twice, once to check
 // the saved session and once for /messages, and is closed cleanly each time.
 // With `card` (--send-test-card only) each role's /messages Chrome also runs
-// the test card step before it closes. With `readTime` (--read-time only) the
-// Starter's /messages Chrome also runs the read-time step before it closes.
-async function runSignedIn(chrome, profiles, conversationId, report, sensitive, card = null, readTime = false) {
+// the test card step before it closes. With `readTime` (--read-time only,
+// { expectThursday }) the Starter's /messages Chrome also runs the read-time
+// step before it closes. With `seed` (--seed-thursday-5pm only) each role's
+// /messages Chrome runs its seed step: the Starter asks, then the Brand
+// answers.
+async function runSignedIn(chrome, profiles, conversationId, report, sensitive, { card = null, readTime = null, seed = null } = {}) {
   const roles = {};
   for (const role of ROLES) {
     const pending = new Set([CHECKS.signedIn(role), CHECKS.inboxMounted(role), CHECKS.authorized(role), CHECKS.selected(role)]);
@@ -1941,6 +2358,15 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
     if (card) pending.add(CHECKS.testCardShows(role));
     if (readTime && role === 'starter') {
       for (const name of [CHECKS.readTimeShared, CHECKS.readTimeCached, CHECKS.readTimeForeign]) pending.add(name);
+      if (readTime.expectThursday) {
+        pending.add(CHECKS.readTimeSeedFound);
+        pending.add(CHECKS.readTimeThursday);
+      }
+    }
+    if (seed && role === 'brand') pending.add(CHECKS.seedStarterSeen);
+    if (seed) {
+      pending.add(CHECKS.seedSent(role));
+      pending.add(CHECKS.seedShows(role));
     }
     roles[role] = { memberId: null, selectedId: null, pending };
   }
@@ -1993,8 +2419,10 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       if (outcome.skipped) failRest(role, outcome.skipped);
       else if (card && outcome.selectedId) await runTestCard(browser.cdp, page, role, outcome.selectedId, card, reportFor(role), sensitive);
       else if (card) failRest(role, 'not run: the shared conversation was not selected');
+      else if (seed && outcome.selectedId) await runSeed(browser.cdp, page, role, outcome.selectedId, seed, reportFor(role), sensitive);
+      else if (seed) failRest(role, 'not run: the shared conversation was not selected');
       if (readTime && role === 'starter' && !outcome.skipped) {
-        if (outcome.selectedId) await runReadTime(browser.cdp, page, outcome.selectedId, reportFor(role), sensitive);
+        if (outcome.selectedId) await runReadTime(browser.cdp, page, outcome.selectedId, reportFor(role), sensitive, { expectThursday: readTime.expectThursday });
         else failRest(role, 'not run: the shared conversation was not selected');
       }
     } catch (error) {
@@ -2030,8 +2458,10 @@ async function startChrome(chrome, report, { role = null, profileDir = null, hea
 
 // The full check. With sendTestCard (--send-test-card only) it also reads the
 // local adapter during setup and runs the test card step for each role. With
-// readTime (--read-time only) it runs the read-time step for the Starter.
-async function runFull(env, report, sensitive, { sendTestCard = false, readTime = false } = {}) {
+// readTime (--read-time only, { expectThursday }) it runs the read-time step
+// for the Starter. With seedThursday (--seed-thursday-5pm only) it runs the
+// seed step for each role.
+async function runFull(env, report, sensitive, { sendTestCard = false, readTime = null, seedThursday = false } = {}) {
   const conversation = parseConversation(env);
   if (conversation.conversationId) sensitive.add(conversation.conversationId);
   const setup = conversationChecks(conversation);
@@ -2050,6 +2480,9 @@ async function runFull(env, report, sensitive, { sendTestCard = false, readTime 
     setup.push(evaluateAdapterSource(adapterSource));
     card = { adapterSource, startUtc: testCardStartUtc(Date.now()), conversationId: null, requestId: null, sendAttempted: false };
   }
+  const seed = seedThursday
+    ? { conversationId: null, attempted: { starter: false, brand: false }, ids: { starter: '', brand: '' }, starterShown: false }
+    : null;
   for (const result of setup) report(result);
   if (setup.some((result) => !result.ok)) return;
 
@@ -2059,7 +2492,7 @@ async function runFull(env, report, sensitive, { sendTestCard = false, readTime 
   // update it.
   const profiles = {};
   for (const role of ROLES) profiles[role] = sessionFolder(session.dir, role);
-  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, card, readTime);
+  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, { card, readTime, seed });
 }
 
 async function runSmoke(env, report) {
@@ -2134,7 +2567,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     } else if (args.mode === 'send-test-card') {
       await runFull(env, report, sensitive, { sendTestCard: true });
     } else if (args.mode === 'read-time') {
-      await runFull(env, report, sensitive, { readTime: true });
+      await runFull(env, report, sensitive, { readTime: { expectThursday: args.expect === 'thursday-5pm' } });
+    } else if (args.mode === 'seed-thursday-5pm') {
+      await runFull(env, report, sensitive, { seedThursday: true });
     } else {
       await runFull(env, report, sensitive);
     }

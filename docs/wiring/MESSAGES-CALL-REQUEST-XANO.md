@@ -21,7 +21,9 @@ writes nothing but its own table.
   and under 3 s.
 - No page calls it yet. US-004 (the Starter row) does, through the contract.
 - The "Thursday 5pm" live scenario (a real staging chat where the Brand
-  accepts a time) needs a staging message and waits for the owner's go.
+  accepts a time) is owner-approved, once: `--seed-thursday-5pm` sends the
+  two messages and `--read-time --expect-thursday-5pm` checks the answer. See
+  [Thursday 5pm live scenario](MESSAGES-CALL-REQUEST-WIRING.md#thursday-5pm-live-scenario-owner-approved-once).
 
 ## Where it lives
 
@@ -113,7 +115,9 @@ The OpenAI project budget (below) is the hard stop behind it.
 `talkjs/call-request/read-time-eval/v3` is for the 26-chat accuracy test
 only. It takes the test chat itself (`messages`, newest first, each
 `{from: starter|brand, text, sent_at}`), `starter_tz`, `brand_tz`, `now` (the
-test's frozen clock) and an optional `daily_cap_override`. It needs the eval
+test's frozen clock) and an optional `daily_cap_override`, which can only
+lower the 2,000 cap for that call (0 proves `cap_reached`; a higher value is
+ignored, so the eval key cannot lift the shared cap). It needs the eval
 key: Xano stores only its sha256 and refuses any other key with 403. The
 plain key is `CALL_TIME_EVAL_KEY` in HQ secrets (company the-starters); read
 it only through `hq secrets exec`, never paste it.
@@ -161,7 +165,16 @@ node --test scripts/staging-messages-e2e.test.mjs
 # the shared conversation (200, valid status), again (cached), a made-up id (403).
 # Sends no message; the first call may make one OpenAI call.
 node scripts/staging-messages-e2e.mjs --read-time
+
+# Owner-approved, once: send the two Thursday 5pm chat messages, then check
+# the first read is agreed for the coming Thursday 17:00 in the Starter's
+# timezone and the second is cached. One OpenAI call.
+node scripts/staging-messages-e2e.mjs --seed-thursday-5pm
+node scripts/staging-messages-e2e.mjs --read-time --expect-thursday-5pm
 ```
+
+The date rule and every line these two print are in
+[Thursday 5pm live scenario](MESSAGES-CALL-REQUEST-WIRING.md#thursday-5pm-live-scenario-owner-approved-once).
 
 From HQ, in `companies/the-starters/projects/onboarding-v2-setup-gate/call-request-button/staging-test`:
 
@@ -181,7 +194,7 @@ The `--read-time` lines are:
 | Check | Passes when |
 | --- | --- |
 | `starter: read-time answers 200 with a valid status for the shared conversation` | 200, status `agreed`, `proposed` or `none`; a start time and timezone only with a time. The line ends with the kind, for example `(none)` or `(agreed, cached)`. |
-| `starter: read-time answers again from the cache` | The same call again answers 200 with `cached: true` and the same status. |
+| `starter: read-time answers again from the cache` | The same call again answers 200 with `cached: true`, the same status and the same start time. |
 | `starter: read-time refuses a made-up conversation with 403` | A random id with a valid shape gets 403. |
 
 The step runs in the Starter's headless `/messages` page, with the page's own
@@ -199,6 +212,7 @@ Xano bearer (`window.getXanoAuthToken`), so the browser sends the staging
 | `--read-time` | 21 of 21, exit 0. The shared conversation answered `none`: it has no chat message the reader keeps (the US-002 test card is skipped), so `last_message_id` is `none`. The second call came back cached and the made-up id got 403. `call_time_read` gained exactly one endpoint row with `called_openai`; the cached call added none. |
 | No bearer | 401. |
 | Earlier, while building | One accidental OpenAI call from the eval endpoint: a zero cap override was read as no override (Xano's loose `0 == null`). Fixed with `is_null`; the cap check then passed. |
+| Review | `daily_cap_override` above 2,000 used to replace the cap, so the eval key could lift the shared daily cap. The eval endpoint now uses it only when it is lower than 2,000. `run-endpoint.mjs --checks` afterwards: 5 of 5, no OpenAI call. |
 
 ## Rollback
 
@@ -215,5 +229,9 @@ them.
   out an hour different from the staging test's `zonedToUtc`.
 - A chat with no messages still costs one OpenAI read (then it is cached), as
   in the staging test.
+- The cache keys on message ids, so an edit to the newest message keeps the
+  saved answer until the next new message.
+- The cache is per conversation, not per caller: if the Brand ever called it,
+  it would get the Starter's saved answer (same `start_utc`).
 - The kill switch path was checked off (unset); turning it on was not tried,
   because that needs a Xano environment variable change by the owner.

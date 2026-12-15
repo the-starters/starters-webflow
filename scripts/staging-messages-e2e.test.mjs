@@ -30,12 +30,24 @@ import {
   MADE_UP_CONVERSATION_PREFIX,
   READ_TIME_BRAND_TZ,
   READ_TIME_URL,
+  SEED_MESSAGES,
+  SEED_SENT_KEY,
+  comingThursday5pmUtc,
   evaluateReadTimeCached,
   evaluateReadTimeForeign,
   evaluateReadTimeShared,
+  evaluateReadTimeThursday,
+  evaluateSeedMessage,
+  evaluateSeedSent,
+  evaluateThursdaySeedFound,
   madeUpConversationId,
   pageReadTime,
+  pageThursdaySeed,
   readTimeAnswerProblem,
+  seedReadSettled,
+  seedSentAt,
+  zonedParts,
+  zonedWallToUtcMs,
   testCardReadSettled,
   testCardStartUtc,
   EXIT_CODES,
@@ -1996,7 +2008,8 @@ test('pageReadTime posts with the page bearer and returns only the answer shape'
   // No quote, reason text or bearer comes back to Node.
   const text = JSON.stringify(result);
   for (const secret of [BEARER, 'Thursday 5pm works', 'The Brand accepted', 'not authorized']) assert.equal(text.includes(secret), false, secret);
-  assert.deepEqual(result.calls[0], { status: 200, answer: { status: 'agreed', hasStartUtc: true, startUtcValid: true, hasTimezone: true, cached: false, reasonCode: '' } });
+  assert.deepEqual(result.calls[0], { status: 200, answer: { status: 'agreed', hasStartUtc: true, startUtcValid: true, startUtc: '2026-12-17T09:00:00.000Z', hasTimezone: true, cached: false, reasonCode: '' } });
+  assert.equal(result.starterTz, Intl.DateTimeFormat().resolvedOptions().timeZone);
   assert.equal(result.calls[1].answer.cached, true);
   assert.equal(result.calls[2].status, 403);
 
@@ -2054,4 +2067,379 @@ test('main --read-time stops at setup without sessions and makes no session fold
     'SUMMARY 1 passed, 3 failed',
   ]);
   assert.deepEqual(await readdir(sessionDir), []);
+});
+
+test('pageReadTime sends the page timezone as brand_tz only when asked', async () => {
+  const page = readTimePage({ replies: [{ status: 200, body: { status: 'none', start_utc: null, timezone: '', quote: '', reason: 'ai_unavailable', cached: false } }] });
+  const pageTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  await page.run(STAGING_ORIGIN, READ_TIME_URL, READ_TIME_URL, [
+    { conversationId: CONVERSATION_ID, brandTz: READ_TIME_BRAND_TZ, brandTzFromPage: true },
+    { conversationId: CONVERSATION_ID, brandTz: READ_TIME_BRAND_TZ },
+  ], 30000);
+  assert.equal(JSON.parse(page.requests[0].init.body).brand_tz, pageTz);
+  assert.equal(JSON.parse(page.requests[1].init.body).brand_tz, READ_TIME_BRAND_TZ);
+});
+
+test('read-time cache: the cached answer must carry the first answer\'s start time', () => {
+  const first = { status: 200, answer: agreed({ startUtc: '2026-12-17T13:00:00.000Z' }) };
+  assert.equal(evaluateReadTimeCached(first, { status: 200, answer: agreed({ cached: true, startUtc: '2026-12-17T13:00:00.000Z' }) }).ok, true);
+  assert.equal(
+    evaluateReadTimeCached(first, { status: 200, answer: agreed({ cached: true, startUtc: '2026-12-24T13:00:00.000Z' }) }).reason,
+    'the cached start time differs from the first answer',
+  );
+});
+
+// --- Thursday 5pm (--seed-thursday-5pm, --read-time --expect-thursday-5pm) --
+// None of these sends anything: the pages are vm sandboxes with a stand-in
+// TalkJS session, and main() stops at setup before any browser starts.
+
+test('parseArgs: --seed-thursday-5pm is its own mode, by its exact flag only', () => {
+  assert.deepEqual(parseArgs(['--seed-thursday-5pm']), { mode: 'seed-thursday-5pm' });
+  assert.deepEqual(parseArgs([]), { mode: 'full' });
+  for (const other of ['--read-time', '--send-test-card', '--canary-only', '--smoke', '--sign-in']) {
+    assert.throws(() => parseArgs(['--seed-thursday-5pm', other]), /only one/, other);
+  }
+  assert.throws(() => parseArgs(['--seed-thursday-5pm=yes']), (error) => error.message === 'unknown argument');
+  assert.throws(() => parseArgs(['--seed-thursday-5pms']), (error) => error.message === 'unknown argument');
+  assert.throws(() => parseArgs(['--seed-thursday']), /unknown argument --seed-thursday/);
+  assert.throws(() => parseArgs(['--seed-thursday-5pm', 'starter']), (error) => error.message === 'unknown argument');
+  assert.equal(runTimeoutMs({ mode: 'seed-thursday-5pm' }), 9 * 60 * 1000);
+});
+
+test('parseArgs: --expect-thursday-5pm only goes with --read-time', () => {
+  assert.deepEqual(parseArgs(['--read-time', '--expect-thursday-5pm']), { mode: 'read-time', expect: 'thursday-5pm' });
+  assert.deepEqual(parseArgs(['--expect-thursday-5pm', '--read-time']), { mode: 'read-time', expect: 'thursday-5pm' });
+  // Without the expectation, --read-time is unchanged.
+  assert.deepEqual(parseArgs(['--read-time']), { mode: 'read-time' });
+  for (const argv of [['--expect-thursday-5pm'], ['--seed-thursday-5pm', '--expect-thursday-5pm'], ['--send-test-card', '--expect-thursday-5pm']]) {
+    assert.throws(() => parseArgs(argv), /only with --read-time/, argv.join(' '));
+  }
+  assert.throws(() => parseArgs(['--read-time', '--expect-thursday-5pm', '--expect-thursday-5pm']), /once/);
+  assert.throws(() => parseArgs(['--read-time', '--expect-thursday-5pm=yes']), (error) => error.message === 'unknown argument');
+  assert.equal(runTimeoutMs({ mode: 'read-time', expect: 'thursday-5pm' }), 9 * 60 * 1000);
+  assert.equal(runTimeoutMs({ mode: 'read-time' }), 8 * 60 * 1000);
+});
+
+test('zonedParts reads the wall clock and weekday in a timezone', () => {
+  assert.deepEqual(zonedParts(Date.parse('2026-12-15T18:00:00.000Z'), 'Asia/Dubai'),
+    { year: 2026, month: 12, day: 15, hour: 22, minute: 0, second: 0, weekday: 2 });
+  // Midnight is hour 0 of the next day, never hour 24.
+  assert.deepEqual(zonedParts(Date.parse('2026-12-15T20:00:00.000Z'), 'Asia/Dubai'),
+    { year: 2026, month: 12, day: 16, hour: 0, minute: 0, second: 0, weekday: 3 });
+  assert.throws(() => zonedParts(0, 'Mars/Olympus'), RangeError);
+});
+
+test('zonedWallToUtcMs turns a wall clock in a timezone into UTC, across DST', () => {
+  assert.equal(zonedWallToUtcMs({ year: 2026, month: 12, day: 17, hour: 17, minute: 0 }, 'Asia/Manila'), Date.parse('2026-12-17T09:00:00.000Z'));
+  assert.equal(zonedWallToUtcMs({ year: 2027, month: 3, day: 11, hour: 17, minute: 0 }, 'America/New_York'), Date.parse('2027-03-11T22:00:00.000Z'));
+  assert.equal(zonedWallToUtcMs({ year: 2027, month: 3, day: 18, hour: 17, minute: 0 }, 'America/New_York'), Date.parse('2027-03-18T21:00:00.000Z'));
+  assert.equal(zonedWallToUtcMs({ year: 2027, month: 4, day: 8, hour: 17, minute: 0 }, 'Australia/Sydney'), Date.parse('2027-04-08T07:00:00.000Z'));
+  assert.equal(zonedWallToUtcMs({ year: 2027, month: 1, day: 7, hour: 17, minute: 0 }, 'UTC'), Date.parse('2027-01-07T17:00:00.000Z'));
+});
+
+test('the coming Thursday 5pm: from the send time, in the Starter\'s timezone', () => {
+  const at = (iso) => Date.parse(iso);
+  const cases = [
+    // Tuesday 22:00 in Dubai: that week's Thursday.
+    [at('2026-12-15T18:00:00.000Z'), 'Asia/Dubai', '2026-12-17T13:00:00.000Z'],
+    // Thursday before 17:00: that same day.
+    [at('2026-12-17T08:59:00.000Z'), 'Asia/Manila', '2026-12-17T09:00:00.000Z'],
+    // Thursday at 17:00 or later: a week later.
+    [at('2026-12-17T09:00:00.000Z'), 'Asia/Manila', '2026-12-24T09:00:00.000Z'],
+    [at('2026-12-17T15:00:00.000Z'), 'Asia/Manila', '2026-12-24T09:00:00.000Z'],
+    // Friday: the next week's Thursday.
+    [at('2026-12-18T15:00:00.000Z'), 'America/New_York', '2026-12-24T22:00:00.000Z'],
+    // Sunday.
+    [at('2026-12-20T12:00:00.000Z'), 'UTC', '2026-12-24T17:00:00.000Z'],
+    // One instant, two answers: Thursday 18:00 in Manila but Thursday 05:00 in New York.
+    [at('2026-12-17T10:00:00.000Z'), 'Asia/Manila', '2026-12-24T09:00:00.000Z'],
+    [at('2026-12-17T10:00:00.000Z'), 'America/New_York', '2026-12-17T22:00:00.000Z'],
+    // New year: Friday in Tokyo is still Thursday in UTC.
+    [at('2026-12-31T15:30:00.000Z'), 'Asia/Tokyo', '2027-01-07T08:00:00.000Z'],
+    [at('2026-12-31T15:30:00.000Z'), 'UTC', '2026-12-31T17:00:00.000Z'],
+    [at('2026-12-31T18:00:00.000Z'), 'UTC', '2027-01-07T17:00:00.000Z'],
+    // DST starts in New York (Sunday 2027-03-14) between the send and the Thursday.
+    [at('2027-03-09T17:00:00.000Z'), 'America/New_York', '2027-03-11T22:00:00.000Z'],
+    [at('2027-03-12T17:00:00.000Z'), 'America/New_York', '2027-03-18T21:00:00.000Z'],
+    // DST ends in Sydney (Sunday 2027-04-04) between the send and the Thursday.
+    [at('2027-04-01T23:00:00.000Z'), 'Australia/Sydney', '2027-04-08T07:00:00.000Z'],
+  ];
+  for (const [sentAt, timeZone, expected] of cases) {
+    assert.equal(comingThursday5pmUtc(sentAt, timeZone), expected, `${new Date(sentAt).toISOString()} ${timeZone}`);
+    const local = zonedParts(Date.parse(expected), timeZone);
+    assert.deepEqual([local.weekday, local.hour, local.minute], [4, 17, 0], expected);
+  }
+  assert.throws(() => comingThursday5pmUtc(at('2026-12-15T18:00:00.000Z'), 'Mars/Olympus'), RangeError);
+});
+
+test('the seed send check: fixed reasons, and a second seed is refused by name', () => {
+  assert.deepEqual(evaluateSeedSent('starter', { ok: true, messageId: 'msg_fixture' }), pass(CHECKS.seedSent('starter')));
+  assert.equal(CHECKS.seedSent('brand'), 'brand: Thursday seed message sent');
+  const cases = [
+    [null, 'the page returned nothing'],
+    [{ ok: false, reason: 'already_seeded' }, 'not sent: the conversation already has this seed message, and the owner approved one seed'],
+    [{ ok: false, reason: 'no_session' }, 'the page answered no_session'],
+    [{ ok: false, reason: 'already_sent' }, 'the page answered already_sent'],
+    [{ ok: false, reason: `${STARTER_ID} said no` }, 'the page answered an unknown reason'],
+  ];
+  for (const [value, reason] of cases) {
+    assert.deepEqual(evaluateSeedSent('brand', value), fail(CHECKS.seedSent('brand'), reason), JSON.stringify(value));
+  }
+});
+
+const seedFound = (starter = {}, brand = {}) => ({
+  ok: true,
+  found: [
+    { count: 1, fromMe: true, createdAt: 1000, idSeen: true, ...starter },
+    { count: 1, fromMe: false, createdAt: 2000, idSeen: false, ...brand },
+  ],
+});
+
+test('a seed message check wants it there, from the right person, the very one sent, and in order', () => {
+  const name = 'check';
+  assert.deepEqual(evaluateSeedMessage(name, seedFound(), 0, { fromMe: true, sentId: 'msg_1' }), pass(name));
+  // No id from the send (an older SDK): the text and the sender are enough.
+  assert.deepEqual(evaluateSeedMessage(name, seedFound({ idSeen: false }), 0, { fromMe: true }), pass(name));
+  assert.deepEqual(evaluateSeedMessage(name, seedFound(), 1, { fromMe: false, afterIndex: 0 }), pass(name));
+  const cases = [
+    [null, 0, { fromMe: true }, 'the page returned nothing'],
+    [{ ok: false, reason: 'not_allowed' }, 0, { fromMe: true }, 'the page answered not_allowed'],
+    [seedFound({ count: 0 }), 0, { fromMe: true }, 'the message is not in the conversation'],
+    [{ ok: true, found: [] }, 1, { fromMe: false }, 'the message is not in the conversation'],
+    [seedFound(), 0, { fromMe: false }, 'the message shows as sent by this person'],
+    [seedFound(), 1, { fromMe: true }, 'the message shows as sent by the other person'],
+    [seedFound({ idSeen: false }), 0, { fromMe: true, sentId: 'msg_1' }, 'the message this run sent is not in the conversation'],
+    [seedFound({}, { createdAt: 1000 }), 1, { fromMe: false, afterIndex: 0 }, 'the message is not newer than the message it answers'],
+    [seedFound({ count: 0 }), 1, { fromMe: false, afterIndex: 0 }, 'the message it answers is not in the conversation'],
+  ];
+  for (const [read, index, options, reason] of cases) {
+    assert.deepEqual(evaluateSeedMessage(name, read, index, options), fail(name, reason), reason);
+  }
+});
+
+test('a seed read keeps polling until the check passes or the page gives a final answer', () => {
+  const starterShows = (read) => evaluateSeedMessage('check', read, 0, { fromMe: true });
+  assert.equal(seedReadSettled(seedFound(), starterShows), true);
+  assert.equal(seedReadSettled(seedFound({ count: 0 }), starterShows), false);
+  for (const reason of ['not_allowed', 'off_staging']) assert.equal(seedReadSettled({ ok: false, reason }, starterShows), true, reason);
+  for (const reason of ['no_session', 'unavailable']) assert.equal(seedReadSettled({ ok: false, reason }, starterShows), false, reason);
+  assert.equal(seedReadSettled(null, starterShows), false);
+});
+
+test('--expect-thursday-5pm finds the Starter\'s question and the Brand\'s later reply', () => {
+  assert.deepEqual(evaluateThursdaySeedFound(seedFound()), pass(CHECKS.readTimeSeedFound));
+  assert.equal(seedSentAt(seedFound()), 1000);
+  assert.equal(seedSentAt(seedFound({ createdAt: 0 })), null);
+  assert.equal(seedSentAt(null), null);
+  assert.equal(evaluateThursdaySeedFound(seedFound({ fromMe: false })).reason, 'the Starter\'s message: the message shows as sent by the other person');
+  assert.equal(evaluateThursdaySeedFound(seedFound({}, { count: 0 })).reason, 'the Brand\'s reply: the message is not in the conversation');
+  assert.equal(evaluateThursdaySeedFound(seedFound({}, { fromMe: true })).reason, 'the Brand\'s reply: the message shows as sent by this person');
+  assert.equal(evaluateThursdaySeedFound(seedFound({ createdAt: 3000 })).reason, 'the Brand\'s reply: the message is not newer than the message it answers');
+  assert.equal(evaluateThursdaySeedFound({ ok: false, reason: 'no_session' }).reason, 'the Starter\'s message: the page answered no_session');
+});
+
+test('--expect-thursday-5pm: the first answer must be agreed at the coming Thursday 17:00', () => {
+  const expected = '2026-12-17T13:00:00.000Z';
+  const call = (overrides) => ({ status: 200, answer: agreed({ startUtc: expected, ...overrides }) });
+  assert.equal(formatLine(evaluateReadTimeThursday(call(), expected)), `PASS ${CHECKS.readTimeThursday} (agreed)`);
+  // Xano's .000Z and a plain Z are the same time.
+  assert.equal(evaluateReadTimeThursday(call({ startUtc: '2026-12-17T13:00:00Z' }), expected).ok, true);
+  const cases = [
+    [call({ startUtc: '2026-12-17T14:00:00.000Z' }), expected, 'the start time is +1 h from the coming Thursday 17:00 in the Starter\'s timezone'],
+    [call({ startUtc: '2026-12-17T12:30:00.000Z' }), expected, 'the start time is -0.5 h from the coming Thursday 17:00 in the Starter\'s timezone'],
+    [call({ startUtc: '2026-12-24T13:00:00.000Z' }), expected, 'the start time is +168 h from the coming Thursday 17:00 in the Starter\'s timezone'],
+    [call({ startUtc: undefined }), expected, 'the answer has no start time to compare'],
+    [call({ status: 'proposed' }), expected, 'the endpoint answered proposed, not agreed'],
+    [{ status: 200, answer: answer({ reasonCode: 'ai_unavailable' }) }, expected, 'the endpoint answered none, ai_unavailable, not agreed'],
+    [{ status: 403, answer: null }, expected, 'got HTTP 403'],
+    [call(), null, 'not run: no send time for the Starter\'s seed message'],
+  ];
+  for (const [value, want, reason] of cases) {
+    assert.deepEqual(evaluateReadTimeThursday(value, want), fail(CHECKS.readTimeThursday, reason), reason);
+  }
+});
+
+// A shared stand-in conversation, and a /messages page per member on it: the
+// session owner, Memberstack and a TalkJS session whose subscribeMessages
+// answers "loading" first, then the messages newest first.
+function seedConversation() {
+  const messages = [];
+  let clock = Date.parse('2026-12-15T18:00:00.000Z');
+  return {
+    messages,
+    add(conversationId, senderId, text) {
+      clock += 60000;
+      const message = { id: `msg_${messages.length + 1}`, type: 'UserMessage', conversationId, sender: { id: senderId }, plaintext: text, createdAt: clock, custom: {} };
+      messages.unshift(message);
+      return message;
+    },
+  };
+}
+
+function seedPage(store, memberId, { origin = STAGING_ORIGIN, inFrame = false, clientOwners = [MESSAGES_CLIENT_OWNER], allowed = true, sendFails = false, memberstack = true } = {}) {
+  const opened = [];
+  const sends = [];
+  const session = {
+    conversation(id) {
+      return {
+        async send(params) {
+          sends.push(params);
+          if (sendFails) throw new Error('refused');
+          return { id: store.add(id, memberId, params.text).id };
+        },
+        subscribeMessages(callback) {
+          setTimeout(() => callback(undefined), 0);
+          setTimeout(() => callback(allowed ? store.messages.filter((message) => message.conversationId === id) : null), 1);
+          return { unsubscribe() {} };
+        },
+      };
+    },
+  };
+  const sandbox = {
+    setTimeout,
+    clearTimeout,
+    location: { origin },
+    Talk: {},
+    StartersTalkJsSessionOwner: {
+      debugSnapshot: () => ({ clientOwners }),
+      openSession: async (options) => {
+        opened.push({ clientOwner: options.clientOwner, me: options.me.id });
+        return session;
+      },
+    },
+  };
+  if (memberstack) sandbox.$memberstackDom = { getCurrentMember: async () => ({ data: { id: memberId } }) };
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  const run = vm.runInContext(`(${pageThursdaySeed.toString()})`, sandbox);
+  return { sandbox, opened, sends, run: async (input) => plain(await run(STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, SEED_SENT_KEY, input)) };
+}
+
+const BOTH_SEED_TEXTS = [SEED_MESSAGES.starter, SEED_MESSAGES.brand];
+const seedReadInput = (ids = ['', '']) => ({ action: 'read', conversationId: CONVERSATION_ID, texts: BOTH_SEED_TEXTS, ids, timeoutMs: 1000 });
+const seedSendInput = (role) => ({
+  action: 'send',
+  conversationId: CONVERSATION_ID,
+  text: SEED_MESSAGES[role],
+  guardTexts: role === 'starter' ? BOTH_SEED_TEXTS : [SEED_MESSAGES.brand],
+  timeoutMs: 1000,
+});
+
+test('the owner-approved seed is exactly two messages: the Starter asks, the Brand accepts', () => {
+  assert.deepEqual({ ...SEED_MESSAGES }, {
+    starter: 'Does Thursday at 5pm work for a call?',
+    brand: 'Yes, Thursday 5pm works for me.',
+  });
+});
+
+test('Thursday seed: each role sends once through its own page session and reads it back without text', async () => {
+  const store = seedConversation();
+  const starter = seedPage(store, STARTER_ID);
+  const asked = await starter.run(seedSendInput('starter'));
+  assert.deepEqual(evaluateSeedSent('starter', asked), pass(CHECKS.seedSent('starter')));
+  assert.deepEqual(Object.keys(asked).sort(), ['messageId', 'ok']);
+  assert.equal(store.messages.length, 1);
+  assert.deepEqual(
+    [store.messages[0].conversationId, store.messages[0].sender.id, store.messages[0].plaintext],
+    [CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter],
+  );
+  // Plain text only, through the page's own /messages session.
+  assert.deepEqual(plain(starter.sends), [{ text: SEED_MESSAGES.starter }]);
+  assert.deepEqual(starter.opened, [{ clientOwner: MESSAGES_CLIENT_OWNER, me: STARTER_ID }]);
+  // One send per page: a second call refuses and sends nothing.
+  assert.equal((await starter.run(seedSendInput('starter'))).reason, 'already_sent');
+  assert.equal(store.messages.length, 1);
+
+  const starterRead = await starter.run(seedReadInput([asked.messageId, '']));
+  assert.deepEqual(evaluateSeedMessage(CHECKS.seedShows('starter'), starterRead, 0, { fromMe: true, sentId: asked.messageId }), pass(CHECKS.seedShows('starter')));
+  for (const text of BOTH_SEED_TEXTS) assert.equal(JSON.stringify(starterRead).includes(text), false);
+
+  const brand = seedPage(store, BRAND_ID);
+  const seen = await brand.run(seedReadInput([asked.messageId, '']));
+  assert.deepEqual(evaluateSeedMessage(CHECKS.seedStarterSeen, seen, 0, { fromMe: false, sentId: asked.messageId }), pass(CHECKS.seedStarterSeen));
+  const answered = await brand.run(seedSendInput('brand'));
+  assert.deepEqual(evaluateSeedSent('brand', answered), pass(CHECKS.seedSent('brand')));
+  assert.equal(store.messages.length, 2);
+  assert.deepEqual([store.messages[0].sender.id, store.messages[0].plaintext], [BRAND_ID, SEED_MESSAGES.brand]);
+  const brandRead = await brand.run(seedReadInput([asked.messageId, answered.messageId]));
+  assert.deepEqual(
+    evaluateSeedMessage(CHECKS.seedShows('brand'), brandRead, 1, { fromMe: true, sentId: answered.messageId, afterIndex: 0 }),
+    pass(CHECKS.seedShows('brand')),
+  );
+
+  // Later, --read-time --expect-thursday-5pm in a fresh Starter page.
+  const later = await seedPage(store, STARTER_ID).run(seedReadInput());
+  assert.deepEqual(evaluateThursdaySeedFound(later), pass(CHECKS.readTimeSeedFound));
+  assert.equal(seedSentAt(later), store.messages[1].createdAt);
+  // Sent Tuesday 22:01 in Dubai: Thursday 17:00 in Dubai.
+  assert.equal(comingThursday5pmUtc(seedSentAt(later), 'Asia/Dubai'), '2026-12-17T13:00:00.000Z');
+});
+
+test('Thursday seed: a conversation that already has a seed message refuses another, before any send', async () => {
+  const store = seedConversation();
+  store.add(CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter);
+  const starter = seedPage(store, STARTER_ID);
+  assert.deepEqual(await starter.run(seedSendInput('starter')), { ok: false, reason: 'already_seeded' });
+  assert.equal(Object.prototype.hasOwnProperty.call(starter.sandbox, SEED_SENT_KEY), false);
+  assert.deepEqual(starter.sends, []);
+
+  // The Starter's guard covers the Brand's reply too.
+  const replied = seedConversation();
+  replied.add(CONVERSATION_ID, BRAND_ID, `  ${SEED_MESSAGES.brand}  `);
+  assert.equal((await seedPage(replied, STARTER_ID).run(seedSendInput('starter'))).reason, 'already_seeded');
+
+  // The Brand answers once: its guard is its own reply.
+  store.add(CONVERSATION_ID, BRAND_ID, SEED_MESSAGES.brand);
+  const brand = seedPage(store, BRAND_ID);
+  assert.equal((await brand.run(seedSendInput('brand'))).reason, 'already_seeded');
+  assert.deepEqual(brand.sends, []);
+  assert.equal(store.messages.length, 2);
+});
+
+test('Thursday seed: nothing is read or sent off staging, in a frame, without the page session, or when TalkJS refuses', async () => {
+  const cases = [
+    [{ origin: 'https://www.thestarters.com' }, 'off_staging'],
+    [{ inFrame: true }, 'off_staging'],
+    [{ clientOwners: [] }, 'no_session'],
+    [{ memberstack: false }, 'no_session'],
+    [{ allowed: false }, 'not_allowed'],
+  ];
+  for (const [options, reason] of cases) {
+    const store = seedConversation();
+    const page = seedPage(store, STARTER_ID, options);
+    assert.deepEqual(await page.run(seedSendInput('starter')), { ok: false, reason }, reason);
+    assert.deepEqual(await page.run(seedReadInput()), { ok: false, reason }, reason);
+    assert.deepEqual(page.sends, [], reason);
+    assert.equal(Object.prototype.hasOwnProperty.call(page.sandbox, SEED_SENT_KEY), false, reason);
+    if (reason !== 'no_session' && reason !== 'off_staging') assert.equal(page.opened.length, 2, reason);
+    else assert.equal(page.opened.length, 0, reason);
+  }
+  // A send TalkJS rejects still uses up the page's one send.
+  const page = seedPage(seedConversation(), STARTER_ID, { sendFails: true });
+  assert.deepEqual(await page.run(seedSendInput('starter')), { ok: false, reason: 'send_failed' });
+  assert.equal((await page.run(seedSendInput('starter'))).reason, 'already_sent');
+  assert.equal(page.sends.length, 1);
+});
+
+test('main --seed-thursday-5pm and --read-time --expect-thursday-5pm stop at setup without sessions', async (t) => {
+  for (const argv of [['--seed-thursday-5pm'], ['--read-time', '--expect-thursday-5pm']]) {
+    const sessionDir = await tempDir(t);
+    const { code, lines } = await runMain(argv, { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+    assert.equal(code, EXIT_CODES.setup, argv.join(' '));
+    assert.deepEqual(lines, [
+      'PASS setup: session folder',
+      'FAIL setup: starter session: not signed in yet (run --sign-in starter)',
+      'FAIL setup: brand session: not signed in yet (run --sign-in brand)',
+      'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
+      'SUMMARY 1 passed, 3 failed',
+    ], argv.join(' '));
+    assert.deepEqual(await readdir(sessionDir), []);
+
+    for (const role of ROLES) await fakeSavedSession(sessionDir, role);
+    const withSessions = await runMain(argv, { [SESSION_DIR_ENV]: sessionDir, [CONVERSATION_ENV]: CONVERSATION_ID, CHROME_PATH: NO_CHROME });
+    assert.equal(withSessions.code, EXIT_CODES.setup, argv.join(' '));
+    const printed = withSessions.lines.join('\n');
+    for (const value of [CONVERSATION_ID, ...BOTH_SEED_TEXTS]) assert.equal(printed.includes(value), false, value);
+  }
 });
