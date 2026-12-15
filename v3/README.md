@@ -150,6 +150,14 @@ Google-click "login with your email" message. It hides Memberstack's
 classifiers, and adds a `[data-starters-login-error-copy]` alert with a real
 `/forgot-password` link. The banner stays visible until the next form submit or
 `[data-ms-auth-provider]` click. Other messages are not changed.
+When the Google-click message appears, focus moves once to the empty email field,
+or to the password field if the email is filled, unless a form field already has
+focus.
+
+Below each `[data-ms-auth-provider="google"]` button inside a
+`[data-ms-form="login"]` form, the router inserts a
+`[data-starters-google-login-hint]` line and links it with `aria-describedby`.
+It skips a button that already has `aria-describedby`.
 
 The V3 protected-route guard sends logged-out visitors to
 `/login?next=<encoded current path and query>`. For an exact Calls notification
