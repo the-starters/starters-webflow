@@ -139,6 +139,14 @@ import {
   evaluateRowReadTime,
   evaluateRowShows,
   evaluateRowSuggests,
+  evaluateRowExpected,
+  evaluateRowFilesQuery,
+  evaluateRowSent,
+  evaluateRowSentControls,
+  expectedRowState,
+  messagesScriptOf,
+  pageRowConversation,
+  rowShowsSent,
   evaluateSuggestedCard,
   evaluateSuggestedSent,
   evaluateSuggestedShows,
@@ -2802,11 +2810,16 @@ function rowPage({ origin = STAGING_ORIGIN, inFrame = false, api = null, adapter
 
 test('pageCallRequestRow returns the row\'s own snapshot, the overlay as drawn and the mount time, on staging only', () => {
   const snapshot = rowValue().row;
-  const overlay = { getAttribute: () => 'suggest', textContent: 'Thu, 17 Dec · 5:00 PMSend call request×' };
+  const button = (name) => ({ getAttribute: (attribute) => (attribute === 'data-a' ? name : null) });
+  const overlay = {
+    getAttribute: () => 'suggest',
+    textContent: 'Thu, 17 Dec · 5:00 PMSend call request×',
+    querySelectorAll: (selector) => (selector === '[data-a]' ? [button('open-picker'), button('dismiss')] : []),
+  };
   const page = rowPage({ api: { snapshot: () => snapshot }, elements: { '[data-starters-call-request-row]': overlay } });
   const value = plain(page.fn(pageCallRequestRow)(STAGING_ORIGIN, PROBE_KEY));
   assert.deepEqual(value.row, plain(snapshot));
-  assert.deepEqual(value.overlay, { mode: 'suggest', text: overlay.textContent });
+  assert.deepEqual(value.overlay, { mode: 'suggest', text: overlay.textContent, controls: ['open-picker', 'dismiss'] });
   assert.equal(value.mountedAt, 1234);
   assert.equal(value.apiPresent, true);
   const empty = plain(rowPage().fn(pageCallRequestRow)(STAGING_ORIGIN, PROBE_KEY));
@@ -2869,19 +2882,273 @@ test('the panel sources read the row\'s mode and text, and press only Send call 
       querySelector: (selector) => (selector === '[data-a="open-picker"]' ? button : null),
     },
   });
-  const row = (classes, hasChange, text) => ({
+  const row = (classes, controls, text) => ({
     classList: { contains: (name) => classes.includes(name) },
-    querySelector: (selector) => (selector === '[data-a="change"]' && hasChange ? {} : null),
+    querySelector: (selector) => (selector === '[data-a="change"]' && controls.includes('change') ? {} : null),
+    querySelectorAll: (selector) => (selector === '[data-a]' ? controls.map((name) => ({ getAttribute: (attribute) => (attribute === 'data-a' ? name : null) })) : []),
     textContent: text,
   });
-  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row', 'sug'], false, 'Thu'))), { mode: 'suggest', text: 'Thu' });
-  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row'], true, 'Request sent for Thu'))), { mode: 'sent', text: 'Request sent for Thu' });
-  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row'], false, 'Send call request'))), { mode: 'default', text: 'Send call request' });
+  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row', 'sug'], ['open-picker', 'dismiss'], 'Thu'))), { mode: 'suggest', text: 'Thu', controls: ['open-picker', 'dismiss'] });
+  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row'], ['change', 'cancel'], 'Request sent for Thu'))), { mode: 'sent', text: 'Request sent for Thu', controls: ['change', 'cancel'] });
+  assert.deepEqual(plain(run(PANEL_READ_SOURCE, row(['crt-row'], ['open-picker'], 'Send call request'))), { mode: 'default', text: 'Send call request', controls: ['open-picker'] });
   assert.equal(run(PANEL_READ_SOURCE, null), null);
   let pressed = 0;
   assert.equal(run(PANEL_OPEN_PICKER_SOURCE, null, { click: () => { pressed += 1; } }), true);
   assert.equal(pressed, 1);
   assert.equal(run(PANEL_OPEN_PICKER_SOURCE, null, null), false);
+});
+
+// --- The row files' query, and the row state the conversation calls for ------
+
+test('the row files query check: both files carry the messages.js tag\'s query, printed as yes or no only', () => {
+  const tag = '?v=1.59.732&s=1765822000000';
+  assert.deepEqual(messagesScriptOf(`${LOCAL_CODE_BASE}messages.js${tag}`), { file: 'messages.js', query: tag });
+  assert.deepEqual(messagesScriptOf(`${LOCAL_CODE_BASE}call-request-adapter.js${tag}`), { file: 'call-request-adapter.js', query: tag });
+  assert.deepEqual(messagesScriptOf('http://localhost:8080/v3/messages-call-request.js'), { file: 'messages-call-request.js', query: '' });
+  for (const url of [`${LOCAL_CODE_BASE}messages-calls.js${tag}`, `${LOCAL_CODE_BASE}talkjs-auth-session.js?v=1`, 'https://cdn.talkjs.com/talk.js', 'not a url']) {
+    assert.equal(messagesScriptOf(url), null, url);
+  }
+
+  const request = (file, query) => ({ file, query });
+  const both = (query) => [request('messages-call-request.js', query), request('call-request-adapter.js', query)];
+  const marker = evaluateRowFilesQuery([request('messages.js', tag), ...both(tag)]);
+  assert.deepEqual(marker, { ...pass(CHECKS.rowQuery), detail: 'yes, refresh marker included' });
+  assert.equal(evaluateRowFilesQuery([request('messages.js', '?v=1.59.732'), ...both('?v=1.59.732')]).detail, 'yes, the tag has no refresh marker');
+  // The latest messages.js before each file is the one that loaded it.
+  assert.equal(evaluateRowFilesQuery([request('messages.js', '?v=1'), request('messages.js', tag), ...both(tag)]).ok, true);
+
+  const cases = [
+    [[request('messages.js', tag), ...both('')], 'messages-call-request.js did not carry the page tag\'s query'],
+    [[request('messages.js', tag), request('messages-call-request.js', tag), request('call-request-adapter.js', '?v=1.59.732')], 'call-request-adapter.js did not carry the page tag\'s query'],
+    [[request('messages.js', ''), ...both('')], 'the messages.js tag has no query'],
+    [[...both(tag)], 'messages-call-request.js was requested before messages.js'],
+    [[request('messages.js', tag), request('messages-call-request.js', tag)], 'the page did not request call-request-adapter.js'],
+    [[request('messages.js', tag)], 'the page did not request messages-call-request.js, call-request-adapter.js'],
+    [[], 'the page did not request messages-call-request.js, call-request-adapter.js'],
+    [undefined, 'the page did not request messages-call-request.js, call-request-adapter.js'],
+  ];
+  for (const [requests, reason] of cases) {
+    const result = evaluateRowFilesQuery(requests);
+    assert.deepEqual(result, fail(CHECKS.rowQuery, reason), reason);
+    // Never a URL or a query in what is printed.
+    assert.equal(formatLine(result).includes('?'), false, reason);
+  }
+  assert.equal(formatLine(marker).includes('?'), false);
+});
+
+const adapterModule = createRequire(import.meta.url)('../v3/call-request-adapter.js');
+const ROW_TZ = 'Europe/Berlin';
+// The agreed time: Thursday 17 December 2026, 17:00 in Berlin.
+const AGREED = '2026-12-17T16:00:00.000Z';
+const OTHER_TIME = '2026-12-18T09:00:00.000Z';
+const ROW_NOW = Date.parse('2026-12-15T20:00:00.000Z');
+const minutes = (iso, delta) => new Date(Date.parse(iso) + delta * 60000).toISOString();
+
+// A conversation as TalkJS lists it, newest first, built from steps in time
+// order: the seed question and reply, other chat messages, and call request
+// cards (custom data written by the adapter itself).
+function rowConversation(steps) {
+  let clock = Date.parse('2026-12-15T18:00:00.000Z');
+  const list = [];
+  steps.forEach((step, index) => {
+    clock += 5 * 60000;
+    const base = { id: `msg_${index + 1}`, type: 'UserMessage', createdAt: clock, custom: {} };
+    if (step === 'ask') list.push({ ...base, sender: { id: STARTER_ID }, plaintext: SEED_MESSAGES.starter });
+    else if (step === 'reply') list.push({ ...base, sender: { id: BRAND_ID }, plaintext: SEED_MESSAGES.brand });
+    else if (step.chat) list.push({ ...base, sender: { id: step.from === 'brand' ? BRAND_ID : STARTER_ID }, plaintext: step.chat });
+    else if (step.system) list.push({ ...base, type: 'SystemMessage', sender: null, plaintext: step.system });
+    else if (step.card) {
+      const closesUtc = step.closesUtc || minutes(step.card, -120);
+      list.push({
+        ...base,
+        sender: { id: step.from === 'brand' ? BRAND_ID : STARTER_ID },
+        plaintext: 'Call request',
+        custom: step.broken ? { type: 'call_request', status: 'open' } : adapterModule.toCustomData({
+          requestId: `req_${index + 1}`, status: step.status || 'open', startUtc: step.card, closesUtc,
+          starterTz: ROW_TZ, brandTz: ROW_TZ, callTypes: ['free'],
+        }),
+      });
+    }
+  });
+  return list.reverse();
+}
+
+// pageRowConversation in a stand-in Starter page over `list`.
+function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, adapter = adapterModule, allowed = true, clientOwners = [MESSAGES_CLIENT_OWNER] } = {}) {
+  const opened = [];
+  const sandbox = {
+    setTimeout,
+    clearTimeout,
+    Date: { now: () => ROW_NOW },
+    location: { origin },
+    Talk: {},
+    $memberstackDom: { getCurrentMember: async () => ({ data: { id: STARTER_ID } }) },
+    StartersTalkJsSessionOwner: {
+      debugSnapshot: () => ({ clientOwners }),
+      openSession: async (options) => {
+        opened.push({ clientOwner: options.clientOwner, me: options.me.id });
+        return {
+          conversation: (id) => ({
+            subscribeMessages(callback) {
+              setTimeout(() => callback(undefined), 0);
+              setTimeout(() => callback(allowed ? (id === CONVERSATION_ID ? list : []) : null), 1);
+              return { unsubscribe() {} };
+            },
+          }),
+        };
+      },
+    },
+  };
+  if (adapter) sandbox.StartersCallRequestAdapter = adapter;
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  const run = vm.runInContext(`(${pageRowConversation.toString()})`, sandbox);
+  const input = { conversationId: CONVERSATION_ID, seedTexts: [SEED_MESSAGES.starter, SEED_MESSAGES.brand], timeoutMs: 1000 };
+  return { opened, run: async () => plain(await run(STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, input)) };
+}
+
+// What the row itself shows for `list` with the agreed time as its
+// suggestion, using its own readMessages, openRequest and rowView. The
+// suggestion's message is the seed reply (the AI quotes it) or, failing a
+// quote match, the newest chat message.
+function rowOwnView(list, sourceAt) {
+  const { cards } = rowModule.readMessages(list, STARTER_ID, adapterModule.parseCard);
+  const open = rowModule.openRequest(cards, ROW_NOW, null, null);
+  const suggestion = { at: new Date(AGREED), sourceAt, status: 'agreed' };
+  return rowModule.rowView({ now: ROW_NOW, suggestion, dismissed: new Set(), open, starterTz: ROW_TZ });
+}
+
+test('the expected row state: one state from the conversation\'s cards, agreeing with the row\'s own rules', async () => {
+  const cases = [
+    ['no card', ['ask', 'reply'], 'suggest', 'no open request'],
+    ['the suggested send: an open request at the agreed time', ['ask', 'reply', { card: AGREED }], 'sent', 'open request at the agreed time'],
+    ['an open request at the agreed time, sent before the chat agreed it', [{ card: AGREED }, 'ask', 'reply'], 'sent', 'open request at the agreed time'],
+    ['an older chat message changes nothing', [{ chat: 'hi there' }, 'ask', 'reply', { card: AGREED }], 'sent', 'open request at the agreed time'],
+    ['a system message is not chat', ['ask', 'reply', { card: AGREED }, { system: 'Brand joined' }], 'sent', 'open request at the agreed time'],
+    ['a cancelled request is not open', ['ask', 'reply', { card: AGREED, status: 'cancelled' }], 'suggest', 'no open request'],
+    ['a request that closed for booking is not open', ['ask', 'reply', { card: AGREED, closesUtc: '2026-12-15T19:00:00.000Z' }], 'suggest', 'no open request'],
+    ['the Brand\'s card is not this Starter\'s request', ['ask', 'reply', { card: AGREED, from: 'brand' }], 'suggest', 'no open request'],
+    ['a card the adapter cannot read is skipped', ['ask', 'reply', { card: AGREED, broken: true }], 'suggest', 'no open request'],
+    ['an older open request at another time', [{ card: OTHER_TIME }, 'ask', 'reply'], 'suggest', 'the open request is at another time, older than the agreed time'],
+    ['the newest open request wins', ['ask', 'reply', { card: OTHER_TIME }, { card: AGREED }], 'sent', 'open request at the agreed time'],
+  ];
+  for (const [label, steps, state, detail] of cases) {
+    const list = rowConversation(steps);
+    const page = rowConversationPage(list);
+    const read = await page.run();
+    assert.deepEqual(expectedRowState(read, AGREED), { state, detail }, label);
+    // The same answer the row's own rules give, whichever message the
+    // suggestion is pinned to.
+    const seedTimes = list.filter((message) => [SEED_MESSAGES.starter, SEED_MESSAGES.brand].includes(message.plaintext)).map((message) => message.createdAt);
+    for (const sourceAt of seedTimes) assert.equal(rowOwnView(list, sourceAt).mode, state, `${label} (row, source ${sourceAt})`);
+    if (state === 'sent') assert.equal(rowOwnView(list, seedTimes[0]).label, rowLabel(AGREED, ROW_TZ), label);
+    // Through the page's own session, as /messages, with no id or text out.
+    assert.deepEqual(page.opened, [{ clientOwner: MESSAGES_CLIENT_OWNER, me: STARTER_ID }], label);
+    const text = JSON.stringify(read);
+    for (const secret of [STARTER_ID, BRAND_ID, CONVERSATION_ID, SEED_MESSAGES.starter, SEED_MESSAGES.brand, 'req_', 'msg_', 'hi there']) {
+      assert.equal(text.includes(secret), false, `${label}: ${secret}`);
+    }
+  }
+
+  // Undecided: the check cannot know what the row should show.
+  const undecided = [
+    ['a newer chat message may settle another time', ['ask', 'reply', { card: AGREED }, { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the open request may settle another time'],
+    ['an open request at another time is newer than the agreed time', ['ask', 'reply', { card: OTHER_TIME }], 'an open request at another time is newer than the agreed time'],
+    ['an open request at another time between the seed messages', ['ask', { card: OTHER_TIME }, 'reply'], 'an open request at another time is newer than the agreed time'],
+  ];
+  for (const [label, steps, reason] of undecided) {
+    const read = await rowConversationPage(rowConversation(steps)).run();
+    assert.deepEqual(expectedRowState(read, AGREED), { state: null, reason }, label);
+  }
+  // The row itself would show Request sent for the other time there.
+  const otherNewer = rowConversation(['ask', 'reply', { card: OTHER_TIME }]);
+  assert.deepEqual([rowOwnView(otherNewer, otherNewer[1].createdAt).mode, rowOwnView(otherNewer, otherNewer[1].createdAt).label], ['sent', rowLabel(OTHER_TIME, ROW_TZ)]);
+
+  const read = await rowConversationPage(rowConversation(['ask', 'reply'])).run();
+  assert.deepEqual(expectedRowState(read, null), { state: null, reason: 'no send time for the Starter\'s seed message' });
+  assert.deepEqual(expectedRowState({ ...read, now: Date.parse(AGREED) }, AGREED), { state: null, reason: 'the agreed Thursday 5pm has passed' });
+  assert.deepEqual(expectedRowState({ ...read, now: 0 }, AGREED), { state: null, reason: 'the page clock was not read' });
+  assert.deepEqual(expectedRowState(null, AGREED), { state: null, reason: 'the conversation could not be read' });
+  assert.deepEqual(expectedRowState({ ok: false, reason: 'not_allowed' }, AGREED), { state: null, reason: 'the conversation could not be read (not_allowed)' });
+  assert.deepEqual(expectedRowState({ ok: false, reason: 'Thursday at 5pm' }, AGREED), { state: null, reason: 'the conversation could not be read (an unknown reason)' });
+});
+
+test('pageRowConversation reads only on staging, in the top frame, with the page\'s adapter and session', async () => {
+  const list = rowConversation(['ask', 'reply', { card: AGREED }]);
+  assert.deepEqual(await rowConversationPage(list, { origin: 'https://thestarters.com' }).run(), { ok: false, reason: 'off_staging' });
+  assert.deepEqual(await rowConversationPage(list, { inFrame: true }).run(), { ok: false, reason: 'off_staging' });
+  assert.deepEqual(await rowConversationPage(list, { adapter: null }).run(), { ok: false, reason: 'adapter_missing' });
+  assert.deepEqual(await rowConversationPage(list, { clientOwners: [] }).run(), { ok: false, reason: 'no_session' });
+  assert.deepEqual(await rowConversationPage(list, { allowed: false }).run(), { ok: false, reason: 'not_allowed' });
+  const read = await rowConversationPage(list).run();
+  assert.deepEqual(read, {
+    ok: true,
+    now: ROW_NOW,
+    cards: [{ status: 'open', startUtc: AGREED, closesUtc: minutes(AGREED, -120), createdAt: list[0].createdAt }],
+    chat: [{ createdAt: list[1].createdAt, seed: true }, { createdAt: list[2].createdAt, seed: true }],
+  });
+});
+
+test('the expected state is printed in the check name; undecided fails under its own name', () => {
+  const sent = evaluateRowExpected({ state: 'sent', detail: 'open request at the agreed time' });
+  assert.deepEqual(sent, { ...pass(CHECKS.rowExpected('sent')), detail: 'open request at the agreed time', slot: CHECKS.rowExpected(null) });
+  assert.equal(formatLine(sent), 'PASS starter: expected row state: Request sent for the agreed Thursday 5pm (open request at the agreed time)');
+  const suggest = evaluateRowExpected({ state: 'suggest', detail: 'no open request' });
+  assert.equal(formatLine(suggest), 'PASS starter: expected row state: the agreed Thursday 5pm suggestion (no open request)');
+  const open = evaluateRowExpected({ state: null, reason: 'the agreed Thursday 5pm has passed' });
+  assert.equal(formatLine(open), 'FAIL starter: expected row state: not decided: the agreed Thursday 5pm has passed');
+  assert.equal(evaluateRowExpected(null).reason, 'the expected row state is not decided');
+  assert.equal(evaluateRowExpected({ state: 'default' }).ok, false);
+});
+
+test('expected Request sent for: exactly the agreed time, on the surface and in the row\'s own state', () => {
+  const label = 'Thu, 17 Dec · 5:00 PM';
+  const sentRow = rowValue({ view: { mode: 'sent', label, proposed: false }, firstShownAt: { default: 1500, suggest: 0, sent: 3200 } });
+  const shown = { mode: 'sent', text: `Request sent for ${label}ChangeCancel`, controls: ['change', 'cancel'] };
+  assert.equal(rowShowsSent(shown, label), true);
+  assert.equal(rowShowsSent({ ...shown, text: 'Request sent for Fri, 18 Dec · 10:00 AMChangeCancel' }, label), false);
+  assert.equal(rowShowsSent({ ...shown, mode: 'suggest' }, label), false);
+  assert.equal(rowShowsSent(shown, ''), false);
+
+  const slot = { slot: CHECKS.rowSuggests };
+  assert.deepEqual(evaluateRowSent(shown, sentRow, label), { ...pass(CHECKS.rowSentShows), ...slot });
+  const cases = [
+    [{ mode: 'suggest', text: `${label}Send call request×` }, sentRow, 'the row shows a suggestion, not Request sent for'],
+    [{ mode: 'default', text: 'Send call request' }, sentRow, 'the row does not show Request sent for'],
+    [{ ...shown, text: 'Request sent for Fri, 18 Dec · 10:00 AMChangeCancel' }, sentRow, 'the row shows Request sent for another time'],
+    [shown, rowValue({ view: { mode: 'suggest', label } }), 'the row\'s own state is not Request sent for that time'],
+    [shown, rowValue({ view: { mode: 'sent', label: 'Fri, 18 Dec · 10:00 AM' } }), 'the row\'s own state is not Request sent for that time'],
+    [shown, null, 'the row\'s own state is not Request sent for that time'],
+    [null, sentRow, 'the row could not be read'],
+  ];
+  for (const [visible, value, reason] of cases) assert.deepEqual(evaluateRowSent(visible, value, label), { ...fail(CHECKS.rowSentShows, reason), ...slot }, reason);
+  assert.equal(evaluateRowSent(shown, sentRow, '').reason, 'not run: no send time for the Starter\'s seed message');
+});
+
+test('expected Request sent for: Change and Cancel offered, nothing of a suggestion, never a suggestion this load', () => {
+  const sentRow = rowValue({ view: { mode: 'sent', label: 'x' }, firstShownAt: { default: 1500, suggest: 0, sent: 3200 } });
+  const slot = { slot: CHECKS.rowPicker };
+  assert.deepEqual(evaluateRowSentControls({ mode: 'sent', controls: ['change', 'cancel'] }, sentRow), { ...pass(CHECKS.rowSentControls), ...slot });
+  const cases = [
+    [['cancel'], sentRow, 'the row has no Change'],
+    [[], sentRow, 'the row has no Change or Cancel'],
+    [['change', 'cancel', 'open-picker'], sentRow, 'the row also offers Send call request'],
+    [['change', 'cancel', 'open-picker', 'dismiss'], sentRow, 'the row also offers Send call request and dismiss'],
+    [['change', 'cancel'], rowValue({ firstShownAt: { default: 1500, suggest: 2500, sent: 3200 } }), 'the row showed a suggestion during this page load'],
+    [['change', 'cancel'], null, 'the row\'s own state could not be read'],
+  ];
+  for (const [controls, value, reason] of cases) {
+    assert.deepEqual(evaluateRowSentControls({ mode: 'sent', controls }, value), { ...fail(CHECKS.rowSentControls, reason), ...slot }, reason);
+  }
+  assert.equal(evaluateRowSentControls({ mode: 'sent' }, sentRow).reason, 'the row\'s controls could not be read');
+  assert.equal(evaluateRowSentControls(null, sentRow).reason, 'the row\'s controls could not be read');
+
+  // The same 5 s budget as the suggestion, from the row's first Request sent for.
+  const inTime = { slot: CHECKS.rowInTime };
+  assert.deepEqual(evaluateRowInTime(sentRow, 'sent'), { ...pass(CHECKS.rowSentInTime), detail: '2.2 s', ...inTime });
+  assert.deepEqual(evaluateRowInTime(rowValue({ firstShownAt: { sent: 6100 } }), 'sent'), { ...fail(CHECKS.rowSentInTime, 'it took 5.1 s'), ...inTime });
+  assert.deepEqual(evaluateRowInTime(rowValue({ firstShownAt: { suggest: 2000, sent: 0 } }), 'sent'), { ...fail(CHECKS.rowSentInTime, 'Request sent for never showed'), ...inTime });
 });
 
 test('main --call-request-row, --send-suggested-request and --local-code stop at setup without sessions', async (t) => {

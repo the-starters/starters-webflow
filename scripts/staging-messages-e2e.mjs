@@ -52,10 +52,15 @@
 // jsDelivr @main copies (DevTools Fetch interception of those four exact
 // URLs, nothing else), so staging runs this branch without a merge.
 // --call-request-row runs the full check, then on the Starter's page waits
-// for the row (TalkJS panel or the overlay), checks it suggests the agreed
-// Thursday 5pm within 5 s of the inbox mount, counts read-time requests from
-// DevTools Network events, opens and closes the picker, and on the Brand's
-// page checks there is no row and no read-time call. It sends nothing.
+// for the row (TalkJS panel or the overlay), checks both row files carried the
+// page tag's query, and decides from the conversation's cards which one state
+// the row must show. With no open request from the Starter at the agreed
+// Thursday 5pm, it checks the row suggests that time within 5 s of the inbox
+// mount and opens and closes the picker; with one, it checks the row shows
+// Request sent for exactly that time with Change and Cancel and no
+// suggestion, within 5 s. Either way it counts read-time requests from
+// DevTools Network events, and on the Brand's page checks there is no row
+// and no read-time call. It sends nothing.
 // --send-suggested-request (owner's go only, US-004 e2e 3) does all of that,
 // then sends the suggested time once through the row's own buttons and checks
 // the row shows Request sent for it.
@@ -248,10 +253,19 @@ export const CHECKS = Object.freeze({
   localCodeSource: 'setup: local code files',
   localCodeServed: (role) => `${role}: this checkout's Messages code served`,
   rowShows: 'starter: call request row shows',
+  rowQuery: 'starter: the row files carry the page tag\'s query',
+  // The one state the row must show, decided from the conversation's cards
+  // (expectedRowState); null while it is not decided.
+  rowExpected: (state) => `starter: expected row state: ${state === 'sent'
+    ? 'Request sent for the agreed Thursday 5pm'
+    : state === 'suggest' ? 'the agreed Thursday 5pm suggestion' : 'not decided'}`,
   rowSuggests: 'starter: call request row suggests the agreed Thursday 5pm',
   rowInTime: 'starter: the suggestion shows within 5 s of the inbox mount',
   rowReadTime: 'starter: read-time called once on open, then not again without a new message',
   rowPicker: 'starter: the picker opens with the suggested time, ready to send',
+  rowSentShows: 'starter: call request row shows Request sent for the agreed Thursday 5pm',
+  rowSentControls: 'starter: the row offers Change and Cancel, and no suggestion showed',
+  rowSentInTime: 'starter: Request sent for shows within 5 s of the inbox mount',
   brandNoRow: 'brand: no call request row',
   brandNoReadTime: 'brand: no read-time call',
   suggestedSent: 'starter: suggested request sent through the row',
@@ -279,8 +293,10 @@ const USAGE = [
   '  --local-code                       with the full check, --call-request-row or --send-suggested-request: this',
   '                                     checker\'s Chrome serves this checkout\'s four Messages files instead of @main',
   '  --call-request-row                 the full check, then the Starter\'s call request row (panel or overlay, the',
-  '                                     Thursday 5pm suggestion within 5 s, read-time count, picker) and no row for',
-  '                                     the Brand; sends nothing (read-time may make one OpenAI call on Xano)',
+  '                                     row files carry the tag\'s query, then the one state the conversation\'s cards',
+  '                                     call for: the Thursday 5pm suggestion within 5 s and the picker, or Request',
+  '                                     sent for it with Change and Cancel; read-time count) and no row for the Brand;',
+  '                                     sends nothing (read-time may make one OpenAI call on Xano)',
   '  --send-suggested-request           --call-request-row, then SENDS ONE call request card through the row\'s own',
   '                                     buttons and checks Request sent for (owner\'s go only; TalkJS may email the Brand)',
   'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
@@ -1200,6 +1216,46 @@ export function callRequestFileOf(url) {
   return CALL_REQUEST_FILES.find((file) => parsed.pathname.endsWith(`/v3/${file}`)) || null;
 }
 
+// For a request to v3/messages.js or one of the two call request files (any
+// origin): { file, query } with the URL's query string ('' when none), else
+// null. Held in this process only; never printed.
+export function messagesScriptOf(url) {
+  let parsed;
+  try {
+    parsed = new URL(String(url));
+  } catch {
+    return null;
+  }
+  const file = parsed.pathname.endsWith('/v3/messages.js') ? 'messages.js' : callRequestFileOf(url);
+  return file ? { file, query: parsed.search } : null;
+}
+
+// The two call request files the Starter's page requested carried the query
+// of the messages.js tag before them, so a refresh marker on the tag reaches
+// them. `requests` are messagesScriptOf records in request order. Prints a
+// yes or no and fixed reasons only: never a URL or a query.
+export function evaluateRowFilesQuery(requests) {
+  const name = CHECKS.rowQuery;
+  let tagQuery = null;
+  const seen = new Set();
+  for (const request of Array.isArray(requests) ? requests : []) {
+    if (!request) continue;
+    if (request.file === 'messages.js') {
+      tagQuery = typeof request.query === 'string' ? request.query : '';
+      continue;
+    }
+    if (!CALL_REQUEST_FILES.includes(request.file)) continue;
+    seen.add(request.file);
+    if (tagQuery === null) return fail(name, `${request.file} was requested before messages.js`);
+    if (!tagQuery) return fail(name, 'the messages.js tag has no query');
+    if (request.query !== tagQuery) return fail(name, `${request.file} did not carry the page tag's query`);
+  }
+  const missing = CALL_REQUEST_FILES.filter((file) => !seen.has(file));
+  if (missing.length) return fail(name, `the page did not request ${missing.join(', ')}`);
+  const marker = new URLSearchParams(tagQuery).has('s');
+  return { ...pass(name), detail: marker ? 'yes, refresh marker included' : 'yes, the tag has no refresh marker' };
+}
+
 const MONTH_NAMES = Object.freeze(['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']);
 
 // The label the row shows for a time, worked out here on its own:
@@ -1253,16 +1309,106 @@ export function evaluateRowSuggests(visible, expectedLabel) {
   return fail(name, 'the row suggests another time');
 }
 
-export function evaluateRowInTime(value) {
-  const name = CHECKS.rowInTime;
+// The row first showed `mode` ('suggest', or 'sent' when the expected state
+// is Request sent for) within ROW_SUGGEST_LIMIT_MS of the inbox mount.
+export function evaluateRowInTime(value, mode = 'suggest') {
+  const sent = mode === 'sent';
+  const name = sent ? CHECKS.rowSentInTime : CHECKS.rowInTime;
+  const result = (outcome) => (sent ? { ...outcome, slot: CHECKS.rowInTime } : outcome);
   const row = value && value.row;
-  const shownAt = row && row.firstShownAt ? Number(row.firstShownAt.suggest) : 0;
+  const shownAt = row && row.firstShownAt ? Number(row.firstShownAt[sent ? 'sent' : 'suggest']) : 0;
   const mountedAt = value ? Number(value.mountedAt) : 0;
-  if (!(mountedAt > 0)) return fail(name, 'the inbox mount time was not recorded');
-  if (!(shownAt > 0)) return fail(name, 'the suggestion never showed');
+  if (!(mountedAt > 0)) return result(fail(name, 'the inbox mount time was not recorded'));
+  if (!(shownAt > 0)) return result(fail(name, sent ? 'Request sent for never showed' : 'the suggestion never showed'));
   const seconds = Math.max(0, shownAt - mountedAt) / 1000;
-  if (shownAt - mountedAt > ROW_SUGGEST_LIMIT_MS) return fail(name, `it took ${seconds.toFixed(1)} s`);
-  return { ...pass(name), detail: `${seconds.toFixed(1)} s` };
+  if (shownAt - mountedAt > ROW_SUGGEST_LIMIT_MS) return result(fail(name, `it took ${seconds.toFixed(1)} s`));
+  return result({ ...pass(name), detail: `${seconds.toFixed(1)} s` });
+}
+
+// The one state the Starter's row must show, decided from the conversation
+// alone (pageRowConversation), never from the row, with the row's own rules
+// (openRequest and rowView in v3/messages-call-request.js):
+//   'sent'     this Starter's newest open, still-bookable card is at the agreed
+//              time, and no chat message newer than it could settle another
+//              time (only the seed messages, which agree that time, may be
+//              newer). The suggestion would be the open request's own time,
+//              which the row never suggests.
+//   'suggest'  no such card; or the newest one is at another time and older
+//              than every seed message, so the agreed time is the newer word.
+//   null       anything else: the check cannot know what the row should show,
+//              and `reason` says why in fixed words.
+// `read`: { ok, now, cards: [{ status, startUtc, closesUtc, createdAt }],
+// chat: [{ createdAt, seed }] }; `expectedStartUtc`: the agreed Thursday 5pm.
+export function expectedRowState(read, expectedStartUtc) {
+  const expectedAt = Date.parse(expectedStartUtc || '');
+  if (!Number.isFinite(expectedAt)) return { state: null, reason: 'no send time for the Starter\'s seed message' };
+  if (!read || typeof read !== 'object') return { state: null, reason: 'the conversation could not be read' };
+  if (read.ok !== true) return { state: null, reason: `the conversation could not be read (${reasonCode(read.reason)})` };
+  const now = Number(read.now);
+  if (!(now > 0)) return { state: null, reason: 'the page clock was not read' };
+  if (expectedAt <= now) return { state: null, reason: 'the agreed Thursday 5pm has passed' };
+  const at = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
+  const cards = (Array.isArray(read.cards) ? read.cards : []).filter(Boolean).slice().sort((a, b) => at(b.createdAt) - at(a.createdAt));
+  const chat = (Array.isArray(read.chat) ? read.chat : []).filter(Boolean);
+  const open = cards.find((card) => card.status === 'open' && Date.parse(card.closesUtc) > now) || null;
+  if (!open) return { state: 'suggest', detail: 'no open request' };
+  const newer = chat.filter((message) => at(message.createdAt) > at(open.createdAt));
+  if (newer.some((message) => message.seed !== true)) {
+    return { state: null, reason: 'a chat message newer than the open request may settle another time' };
+  }
+  if (Date.parse(open.startUtc) === expectedAt) return { state: 'sent', detail: 'open request at the agreed time' };
+  const seeds = chat.filter((message) => message.seed === true);
+  if (seeds.length && seeds.every((message) => at(message.createdAt) > at(open.createdAt))) {
+    return { state: 'suggest', detail: 'the open request is at another time, older than the agreed time' };
+  }
+  return { state: null, reason: 'an open request at another time is newer than the agreed time' };
+}
+
+export function evaluateRowExpected(decision) {
+  const slot = CHECKS.rowExpected(null);
+  if (!decision || (decision.state !== 'sent' && decision.state !== 'suggest')) {
+    return { ...fail(slot, (decision && decision.reason) || 'the expected row state is not decided'), slot };
+  }
+  return { ...pass(CHECKS.rowExpected(decision.state)), detail: decision.detail || '', slot };
+}
+
+// `visible` (what the surface shows: { mode, text, controls }) is exactly
+// Request sent for `expectedLabel`.
+export function rowShowsSent(visible, expectedLabel) {
+  return Boolean(visible && visible.mode === 'sent' && typeof visible.text === 'string' && expectedLabel &&
+    visible.text.includes(`Request sent for ${expectedLabel}`));
+}
+
+// Expected state 'sent': the surface and the row's own state both show
+// Request sent for exactly the agreed time.
+export function evaluateRowSent(visible, value, expectedLabel) {
+  const name = CHECKS.rowSentShows;
+  const result = (outcome) => ({ ...outcome, slot: CHECKS.rowSuggests });
+  if (!expectedLabel) return result(fail(name, 'not run: no send time for the Starter\'s seed message'));
+  if (!visible || typeof visible !== 'object') return result(fail(name, 'the row could not be read'));
+  if (visible.mode === 'suggest') return result(fail(name, 'the row shows a suggestion, not Request sent for'));
+  if (visible.mode !== 'sent' || !String(visible.text || '').includes('Request sent for')) return result(fail(name, 'the row does not show Request sent for'));
+  if (!rowShowsSent(visible, expectedLabel)) return result(fail(name, 'the row shows Request sent for another time'));
+  const view = value && value.row && value.row.view;
+  if (!view || view.mode !== 'sent' || view.label !== expectedLabel) return result(fail(name, 'the row\'s own state is not Request sent for that time'));
+  return result(pass(name));
+}
+
+// Expected state 'sent': Change and Cancel are on the row, nothing of a
+// suggestion is (no Send call request, no dismiss), and the row never showed a
+// suggestion during this page load.
+export function evaluateRowSentControls(visible, value) {
+  const name = CHECKS.rowSentControls;
+  const result = (outcome) => ({ ...outcome, slot: CHECKS.rowPicker });
+  if (!visible || !Array.isArray(visible.controls)) return result(fail(name, 'the row\'s controls could not be read'));
+  const missing = ['change', 'cancel'].filter((control) => !visible.controls.includes(control));
+  if (missing.length) return result(fail(name, `the row has no ${missing.map((control) => (control === 'change' ? 'Change' : 'Cancel')).join(' or ')}`));
+  const extra = ['open-picker', 'dismiss'].filter((control) => visible.controls.includes(control));
+  if (extra.length) return result(fail(name, `the row also offers ${extra.map((control) => (control === 'open-picker' ? 'Send call request' : 'dismiss')).join(' and ')}`));
+  const row = value && value.row;
+  if (!row || !row.firstShownAt) return result(fail(name, 'the row\'s own state could not be read'));
+  if (Number(row.firstShownAt.suggest) > 0) return result(fail(name, 'the row showed a suggestion during this page load'));
+  return result(pass(name));
 }
 
 // { shared, total, quiet }: read-time POSTs for the shared conversation, in
@@ -1892,9 +2038,115 @@ export async function pageThursdaySeed(origin, clientOwner, sentKey, input) {
   }
 }
 
+// --call-request-row, in the Starter's page: what the conversation holds that
+// decides the row's state (expectedRowState), read once through the page's
+// own TalkJS session (the same-member path pageThursdaySeed uses) and sorted
+// the way the row sorts it (readMessages in v3/messages-call-request.js).
+// Cards are parsed with the page's own adapter (StartersCallRequestAdapter.
+// parseCard, the parse listCards uses); only this Starter's cards count.
+// Returns the page clock, this Starter's cards as { status, startUtc,
+// closesUtc, createdAt } and each chat message (not a card, not a system
+// message) as { createdAt, seed }, where seed means its text is one of
+// input.seedTexts. Never an id or message text. Read only.
+export async function pageRowConversation(origin, clientOwner, input) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  const adapter = window.StartersCallRequestAdapter;
+  if (!adapter || typeof adapter.parseCard !== 'function') return { ok: false, reason: 'adapter_missing' };
+  const owner = window.StartersTalkJsSessionOwner;
+  const memberstack = window.$memberstackDom;
+  if (!owner || typeof owner.openSession !== 'function' || typeof owner.debugSnapshot !== 'function') return { ok: false, reason: 'no_session' };
+  if (!window.Talk || !memberstack || typeof memberstack.getCurrentMember !== 'function') return { ok: false, reason: 'no_session' };
+  const active = () => {
+    try {
+      const snapshot = owner.debugSnapshot();
+      return Boolean(snapshot && Array.isArray(snapshot.clientOwners) && snapshot.clientOwners.indexOf(clientOwner) !== -1);
+    } catch (error) {
+      return false;
+    }
+  };
+  if (!active()) return { ok: false, reason: 'no_session' };
+  let talk = null;
+  let memberId = '';
+  try {
+    const response = await memberstack.getCurrentMember();
+    const member = response && (response.data || response);
+    memberId = member && typeof member.id === 'string' ? member.id : '';
+    if (!memberId || !active()) return { ok: false, reason: 'no_session' };
+    talk = await owner.openSession({ Talk: window.Talk, memberstack, member, me: { id: memberId }, clientOwner });
+  } catch (error) {
+    return { ok: false, reason: 'no_session' };
+  }
+  if (!talk || typeof talk.conversation !== 'function') return { ok: false, reason: 'no_session' };
+  const read = await new Promise((resolve) => {
+    let done = false;
+    let subscription = null;
+    const stop = () => {
+      if (subscription && typeof subscription.unsubscribe === 'function') {
+        try {
+          subscription.unsubscribe();
+        } catch (error) {
+          // Already stopped.
+        }
+      }
+    };
+    const timer = setTimeout(() => finish({ ok: false, reason: 'unavailable' }), input.timeoutMs);
+    function finish(value) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      stop();
+      resolve(value);
+    }
+    try {
+      subscription = talk.conversation(input.conversationId).subscribeMessages((snapshot) => {
+        if (snapshot === undefined) return;
+        if (snapshot === null) return finish({ ok: false, reason: 'not_allowed' });
+        finish({ ok: true, list: Array.isArray(snapshot) ? snapshot : [] });
+      });
+      if (done) stop();
+    } catch (error) {
+      finish({ ok: false, reason: 'unavailable' });
+    }
+  });
+  if (!read.ok) return read;
+  const seedTexts = Array.isArray(input.seedTexts) ? input.seedTexts : [];
+  const cards = [];
+  const chat = [];
+  for (let i = 0; i < read.list.length; i += 1) {
+    const message = read.list[i];
+    if (!message || typeof message !== 'object') continue;
+    const senderId = message.sender && typeof message.sender.id === 'string' ? message.sender.id : '';
+    const createdAt = typeof message.createdAt === 'number' ? message.createdAt : 0;
+    const custom = message.custom && typeof message.custom === 'object' ? message.custom : null;
+    if (custom && custom.type === 'call_request') {
+      let card = null;
+      try {
+        card = adapter.parseCard(custom);
+      } catch (error) {
+        card = null;
+      }
+      if (card && senderId && senderId === memberId) {
+        cards.push({ status: String(card.status), startUtc: String(card.startUtc), closesUtc: String(card.closesUtc), createdAt });
+      }
+      continue;
+    }
+    if (message.type === 'SystemMessage' || !senderId) continue;
+    let text = '';
+    if (typeof message.plaintext === 'string') text = message.plaintext.trim();
+    else if (typeof message.text === 'string') text = message.text.trim();
+    if (!text) continue;
+    chat.push({ createdAt, seed: seedTexts.indexOf(text) !== -1 });
+  }
+  const newestFirst = (a, b) => b.createdAt - a.createdAt;
+  cards.sort(newestFirst);
+  chat.sort(newestFirst);
+  return { ok: true, now: Date.now(), cards, chat };
+}
+
 // --call-request-row, in the Starter's page: the row's own id-free snapshot
-// (window.StartersMessagesCallRequest.snapshot()), the overlay row as drawn,
-// and when the probe saw the inbox mount. Read only, top frame of staging only.
+// (window.StartersMessagesCallRequest.snapshot()), the overlay row as drawn
+// (with its controls' data-a names), and when the probe saw the inbox mount.
+// Read only, top frame of staging only.
 export function pageCallRequestRow(origin, probeKey) {
   if (window.top !== window || location.origin !== origin) return { onStaging: false };
   const api = window.StartersMessagesCallRequest;
@@ -1906,11 +2158,14 @@ export function pageCallRequestRow(origin, probeKey) {
   }
   const overlay = document.querySelector('[data-starters-call-request-row]');
   const probe = Object.prototype.hasOwnProperty.call(window, probeKey) ? window[probeKey] : null;
+  const controls = [];
+  const buttons = overlay && typeof overlay.querySelectorAll === 'function' ? overlay.querySelectorAll('[data-a]') : [];
+  for (let i = 0; i < buttons.length; i += 1) controls.push(String(buttons[i].getAttribute('data-a') || ''));
   return {
     onStaging: true,
     apiPresent: Boolean(api),
     row: row ? JSON.parse(JSON.stringify(row)) : null,
-    overlay: overlay ? { mode: overlay.getAttribute('data-starters-call-request-row') || '', text: overlay.textContent || '' } : null,
+    overlay: overlay ? { mode: overlay.getAttribute('data-starters-call-request-row') || '', text: overlay.textContent || '', controls } : null,
     mountedAt: probe && typeof probe.mountedAt === 'number' ? probe.mountedAt : 0,
   };
 }
@@ -1962,13 +2217,17 @@ export async function pageNewestCard(origin, conversationId) {
 }
 
 // Evaluated in the row's TalkJS panel page (an isolated world in that frame):
-// what the panel shows. Fixed source, no arguments.
+// what the panel shows, and its controls' data-a names. Fixed source, no
+// arguments.
 export const PANEL_READ_SOURCE = [
   '(() => {',
   '  const row = document.getElementById("row");',
   '  if (!row) return null;',
   '  const mode = row.classList.contains("sug") ? "suggest" : (row.querySelector("[data-a=\\"change\\"]") ? "sent" : "default");',
-  '  return { mode, text: row.textContent || "" };',
+  '  const controls = [];',
+  '  const buttons = row.querySelectorAll("[data-a]");',
+  '  for (let i = 0; i < buttons.length; i += 1) controls.push(String(buttons[i].getAttribute("data-a") || ""));',
+  '  return { mode, text: row.textContent || "", controls };',
   '})()',
 ].join('\n');
 
@@ -2793,7 +3052,8 @@ const LOCAL_CODE_HEADERS = Object.freeze([
 // page: with `localCode` ({ sources }) the four local files are served in
 // place of the jsDelivr @main copies (every other paused request is let
 // through unchanged, and only those four URLs are paused at all); with
-// `network`, read-time POSTs and call request file requests are recorded;
+// `network`, read-time POSTs and the requests for messages.js and the call
+// request files (with their query strings) are recorded;
 // with `frames`, the page's out-of-process frames (TalkJS, and the panel in
 // it) are attached so the panel can be read. Records stay in this process
 // and are never printed.
@@ -2803,6 +3063,9 @@ async function instrumentPage(cdp, page, { localCode = null, network = false, fr
     served: {},
     readTimePosts: [],
     callRequestRequests: [],
+    // messages.js and the two call request files, in request order, as
+    // { file, query } (messagesScriptOf). Never printed.
+    scriptRequests: [],
     frameSessions: new Set(),
     stop: () => {},
   };
@@ -2830,6 +3093,8 @@ async function instrumentPage(cdp, page, { localCode = null, network = false, fr
       }
       const file = callRequestFileOf(request.url);
       if (file) state.callRequestRequests.push(file);
+      const script = messagesScriptOf(request.url);
+      if (script) state.scriptRequests.push(script);
     } else if (message.method === 'Target.attachedToTarget' && frames && owned(message.sessionId)) {
       const info = params.targetInfo || {};
       if (info.type === 'iframe' && params.sessionId) {
@@ -2925,17 +3190,24 @@ export function rowStateNote(value) {
 }
 
 const ROW_STARTER_CHECKS = Object.freeze([
-  CHECKS.readTimeSeedFound, CHECKS.rowShows, CHECKS.rowSuggests, CHECKS.rowInTime, CHECKS.rowReadTime, CHECKS.rowPicker,
+  CHECKS.readTimeSeedFound, CHECKS.rowShows, CHECKS.rowQuery, CHECKS.rowExpected(null),
+  CHECKS.rowSuggests, CHECKS.rowInTime, CHECKS.rowReadTime, CHECKS.rowPicker,
 ]);
 const SUGGESTED_CHECKS = Object.freeze([CHECKS.suggestedSent, CHECKS.suggestedShows, CHECKS.suggestedCard]);
 
 // US-004 e2e 1 and 2 on the Starter's page, and with `suggested` (the run's
 // state for --send-suggested-request) e2e 3: one send through the row.
+// The row must show one state, decided from the conversation (expectedRowState):
+// the Thursday 5pm suggestion (with the 5 s timing and the picker), or, when
+// this Starter already has an open request at that time, Request sent for it
+// (with Change and Cancel, no suggestion, and the 5 s timing). Results of the
+// second kind carry `slot`, the ROW_STARTER_CHECKS name they stand in for,
+// so the not-run bookkeeping stays one list.
 async function runCallRequestRow(cdp, page, selectedId, instrumentation, report, { suggested = null } = {}) {
   const later = suggested ? [...ROW_STARTER_CHECKS, ...SUGGESTED_CHECKS] : [...ROW_STARTER_CHECKS];
   const done = new Set();
   const say = (result) => {
-    done.add(result.name);
+    done.add(result.slot || result.name);
     report(result);
   };
   const notRun = (reason) => {
@@ -2951,6 +3223,9 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
   const shows = await pollPage(cdp, page, pageCallRequestRow, [STAGING_ORIGIN, PROBE_KEY], rowSettled, { pollMs: 500 });
   const showsResult = withWait(evaluateRowShows(shows.value), shows.timedOut);
   say(showsResult);
+  // The two files are requested before the row installs, so this reads the
+  // whole record whether or not the row showed.
+  say(evaluateRowFilesQuery(instrumentation.scriptRequests));
   if (!showsResult.ok) return notRun('not run: the row did not show');
   const surface = shows.value.row.surface;
   const starterTz = shows.value.row.starterTz;
@@ -2961,6 +3236,41 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
     expected = null;
   }
   const expectedLabel = expected ? rowLabel(expected, starterTz) : '';
+
+  // The one state the row must show, from the conversation alone.
+  const conversation = expected
+    ? await callInPage(cdp, page, pageRowConversation, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, {
+      conversationId: selectedId,
+      seedTexts: [SEED_MESSAGES.starter, SEED_MESSAGES.brand],
+      timeoutMs: SEED_READ_TIMEOUT_MS,
+    }]).catch(() => null)
+    : null;
+  const decision = expectedRowState(conversation, expected);
+  say(evaluateRowExpected(decision));
+  if (decision.state !== 'sent' && decision.state !== 'suggest') return notRun('not run: the expected row state is not decided');
+
+  if (decision.state === 'sent') {
+    const shown = await pollVisibleRow(cdp, page, instrumentation, surface, (value) => rowShowsSent(value, expectedLabel));
+    const state = await callInPage(cdp, page, pageCallRequestRow, [STAGING_ORIGIN, PROBE_KEY]).catch(() => null);
+    let sentShows = withWait(evaluateRowSent(shown.value, state, expectedLabel), shown.timedOut);
+    if (!sentShows.ok) {
+      const notes = [shown.problem, rowStateNote(state)].filter(Boolean).join('; ');
+      if (notes) sentShows = { ...sentShows, reason: `${sentShows.reason} (${notes})` };
+    }
+    say(sentShows);
+    say(evaluateRowSentControls(shown.value, state));
+    say(evaluateRowInTime(state, 'sent'));
+    const before = instrumentation.readTimePosts.length;
+    await sleep(ROW_QUIET_MS);
+    const posts = instrumentation.readTimePosts.slice();
+    say(evaluateRowReadTime({
+      shared: posts.filter((post) => post.conversationId === selectedId).length,
+      total: posts.length,
+      quiet: posts.length - before,
+    }));
+    // --send-suggested-request: the row offers nothing to send at that time.
+    return notRun('not run: this Starter already has an open request at the agreed time');
+  }
 
   const visible = await pollVisibleRow(cdp, page, instrumentation, surface, (value) => rowShowsSuggestion(value, expectedLabel));
   const timing = await callInPage(cdp, page, pageCallRequestRow, [STAGING_ORIGIN, PROBE_KEY]).catch(() => null);
@@ -3071,6 +3381,9 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
   }
   const reportFor = (role) => (result) => {
     roles[role].pending.delete(result.name);
+    // A row check printed under its expected state's name stands in for one
+    // pending name (runCallRequestRow).
+    if (result.slot) roles[role].pending.delete(result.slot);
     report(result);
   };
   const failRest = (role, reason) => {
