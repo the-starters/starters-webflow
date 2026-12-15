@@ -9,6 +9,7 @@
 //   node scripts/staging-messages-e2e.mjs --smoke
 //   node scripts/staging-messages-e2e.mjs --forget-sessions [starter|brand]
 //   node scripts/staging-messages-e2e.mjs --send-test-card  # owner's go only
+//   node scripts/staging-messages-e2e.mjs --read-time
 //
 // No passwords. `--sign-in [starter|brand]` opens a visible Chrome window on
 // staging /login, a person signs in through Memberstack by hand, and the
@@ -27,12 +28,18 @@
 // no message except in --send-test-card: that mode runs the full check, then
 // posts exactly one call request card as the test Starter through the local
 // v3/call-request-adapter.js (US-002 e2e test 1) and reads it back for both
-// roles. Run it only with the owner's go.
+// roles. Run it only with the owner's go. --read-time runs the full check,
+// then, in the Starter's /messages page and with the page's own Xano bearer,
+// calls the US-003 Xano endpoint talkjs/call-request/read-time/v3 three
+// times: the shared conversation (200 with a valid status), the same again
+// (cached), and a made-up conversation id (403). It sends no message, but
+// the first call may make one OpenAI call on Xano's side.
 //
 // Exit codes: 0 every check passed, 1 a check failed, 2 setup missing (no
 // saved session, Chrome, or a bad argument). Guide:
 // docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { constants as fsConstants, lstatSync, realpathSync, rmSync } from 'node:fs';
 import { access, chmod, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
 import { homedir, hostname as osHostname, tmpdir } from 'node:os';
@@ -98,6 +105,17 @@ const SEND_TIMEOUT_MS = 30000;
 const CARD_POLL_MS = 1000;
 const SEND_TEST_CARD_EXTRA_MS = 2 * 60 * 1000;
 
+// --read-time. The US-003 endpoint (Xano workspace 2, group "Call Request AI
+// (staging)"); the page function refuses any other URL.
+export const READ_TIME_URL = 'https://x08a-5ko8-jj1r.n7c.xano.io/api:2PphXxRT/talkjs/call-request/read-time/v3';
+export const READ_TIME_BRAND_TZ = 'America/New_York';
+export const READ_TIME_STATUSES = Object.freeze(['agreed', 'proposed', 'none']);
+// Prefix of the made-up conversation id the endpoint must refuse.
+export const MADE_UP_CONVERSATION_PREFIX = 'e2e_no_such_conversation_';
+const READ_TIME_PAGE_TIMEOUT_MS = 90000;
+const READ_TIME_FETCH_TIMEOUT_MS = 30000;
+const READ_TIME_EXTRA_MS = 2 * 60 * 1000;
+
 export const CHECK_TIMEOUT_MS = 30000;
 const POLL_MS = 250;
 const EVAL_TIMEOUT_MS = 10000;
@@ -145,11 +163,14 @@ export const CHECKS = Object.freeze({
   adapterSource: 'setup: call request adapter source',
   testCardSent: 'starter: test card sent',
   testCardShows: (role) => `${role}: test card shows with call_request custom data`,
+  readTimeShared: 'starter: read-time answers 200 with a valid status for the shared conversation',
+  readTimeCached: 'starter: read-time answers again from the cache',
+  readTimeForeign: 'starter: read-time refuses a made-up conversation with 403',
   run: 'run',
 });
 
 const USAGE = [
-  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card]',
+  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time]',
   '  (no flag)                          check /messages for the test Starter and Brand with their saved sessions',
   '  --sign-in [starter|brand]          open Chrome so a person signs in by hand, then save that session',
   '                                     (no role: Starter, then Brand)',
@@ -158,6 +179,8 @@ const USAGE = [
   '  --forget-sessions [starter|brand]  delete that role\'s saved session (no role: both)',
   '  --send-test-card                   the full check, then SEND ONE call request card as the test Starter',
   '                                     and read it back for both roles (owner\'s go only; TalkJS may email the Brand)',
+  '  --read-time                        the full check, then call the Xano read-time endpoint from the Starter\'s page:',
+  '                                     shared conversation (200), again (cached), made-up conversation (403)',
   'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
   `Saved sessions live in ${SESSION_DIR_ENV} (default ~/${DEFAULT_SESSION_SUBDIR}), never inside git.`,
   'Exit codes: 0 all checks passed, 1 a check failed, 2 setup missing.',
@@ -218,9 +241,14 @@ export function sanitize(value, sensitive = []) {
   return text;
 }
 
+// A passed check may carry a short detail (the read-time answer kind), printed
+// in brackets through the same redaction.
 export function formatLine(result, sensitive = []) {
   const name = sanitize(result.name, sensitive) || 'unnamed check';
-  if (result.ok) return `PASS ${name}`;
+  if (result.ok) {
+    const detail = result.detail ? sanitize(result.detail, sensitive) : '';
+    return detail ? `PASS ${name} (${detail})` : `PASS ${name}`;
+  }
   return `FAIL ${name}: ${sanitize(result.reason, sensitive) || 'failed'}`;
 }
 
@@ -260,6 +288,7 @@ export function parseArgs(argv) {
     else if (arg === '--smoke') modes.add('smoke');
     // Exact flag only: it sends a message, so no other spelling selects it.
     else if (arg === '--send-test-card') modes.add('send-test-card');
+    else if (arg === '--read-time') modes.add('read-time');
     else if (flag) {
       if (modes.has(ROLE_FLAGS[flag])) throw new Error(`use ${flag} once`);
       modes.add(ROLE_FLAGS[flag]);
@@ -275,7 +304,7 @@ export function parseArgs(argv) {
     // Echo only flag-shaped arguments: a value typed by mistake may be a secret.
     else throw new Error(/^--?[A-Za-z][A-Za-z-]{0,40}$/.test(arg) ? `unknown argument ${arg}` : 'unknown argument');
   }
-  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions and --send-test-card');
+  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions, --send-test-card and --read-time');
   const mode = modes.size ? [...modes][0] : 'full';
   return Object.values(ROLE_FLAGS).includes(mode) ? { mode, roles } : { mode };
 }
@@ -284,6 +313,7 @@ export function parseArgs(argv) {
 export function runTimeoutMs(args) {
   if (args && args.mode === 'sign-in') return args.roles.length * (SIGN_IN_TIMEOUT_MS + SIGN_IN_OVERHEAD_MS);
   if (args && args.mode === 'send-test-card') return RUN_TIMEOUT_MS + SEND_TEST_CARD_EXTRA_MS;
+  if (args && args.mode === 'read-time') return RUN_TIMEOUT_MS + READ_TIME_EXTRA_MS;
   return RUN_TIMEOUT_MS;
 }
 
@@ -776,6 +806,66 @@ export function evaluateTestCardSeen(role, read, requestId) {
   return pass(name);
 }
 
+// --- Read time (--read-time): pure pieces -----------------------------------
+
+// A conversation id with the right shape that no TalkJS app has.
+export function madeUpConversationId(randomHex = randomBytes(12).toString('hex')) {
+  return `${MADE_UP_CONVERSATION_PREFIX}${randomHex}`;
+}
+
+// The answer's kind, for the PASS line: status, reason code, cached. Never
+// the quote or the model's reason text (the page does not return them).
+function readTimeKind(answer) {
+  const parts = [answer.status];
+  if (answer.reasonCode) parts.push(answer.reasonCode);
+  if (answer.cached) parts.push('cached');
+  return parts.join(', ');
+}
+
+// A valid answer: a known status; agreed and proposed carry a start time and
+// a timezone, none carries no start time.
+export function readTimeAnswerProblem(answer) {
+  if (!answer || typeof answer !== 'object') return 'the endpoint answered no JSON';
+  if (!READ_TIME_STATUSES.includes(answer.status)) return 'the endpoint answered an unknown status';
+  if (answer.status === 'none') return answer.hasStartUtc ? 'status none came with a start time' : '';
+  if (!answer.startUtcValid) return `status ${answer.status} came without a valid start time`;
+  if (!answer.hasTimezone) return `status ${answer.status} came without a timezone`;
+  return '';
+}
+
+const httpReason = (call) => (call && call.status ? `got HTTP ${call.status}` : 'the request failed');
+
+// (a) The shared conversation: 200 and a valid answer.
+export function evaluateReadTimeShared(call) {
+  const name = CHECKS.readTimeShared;
+  if (!call || call.status !== 200) return fail(name, httpReason(call));
+  const problem = readTimeAnswerProblem(call.answer);
+  if (problem) return fail(name, problem);
+  return { ...pass(name), detail: readTimeKind(call.answer) };
+}
+
+// (a again) The same request right after: served from the cache, same status.
+export function evaluateReadTimeCached(first, again) {
+  const name = CHECKS.readTimeCached;
+  if (!again || again.status !== 200) return fail(name, httpReason(again));
+  const problem = readTimeAnswerProblem(again.answer);
+  if (problem) return fail(name, problem);
+  if (again.answer.cached !== true) {
+    const code = again.answer.reasonCode;
+    return fail(name, code ? `not cached (the endpoint answered ${code})` : 'not cached');
+  }
+  if (first && first.answer && first.answer.status !== again.answer.status) return fail(name, 'the cached status differs from the first answer');
+  return { ...pass(name), detail: readTimeKind(again.answer) };
+}
+
+// (b) A made-up conversation: 403, so the endpoint does not reveal whether
+// a conversation exists.
+export function evaluateReadTimeForeign(call) {
+  const name = CHECKS.readTimeForeign;
+  if (!call || call.status !== 403) return fail(name, httpReason(call));
+  return pass(name);
+}
+
 // Wraps the local adapter so it loads under ADAPTER_KEY as a non-enumerable,
 // read-only window property, and only in the top frame of the staging origin.
 // The adapter's own export check sees `module` and so leaves
@@ -1118,6 +1208,68 @@ export async function pageListTestCards(origin, key, conversationId, role) {
     count: cards.length,
     newest: newest ? { requestId: field(newest.requestId), type: field(newest.type), status: field(newest.status) } : null,
   };
+}
+
+// --read-time, in the Starter's page: POSTs each request to the read-time
+// endpoint with the page's own Xano bearer (window.getXanoAuthToken, the
+// same bridge v3/talkjs-auth-session.js uses), one after another. Refuses
+// off the staging origin, outside the top frame, and any other endpoint URL.
+// Returns per call the HTTP status and the answer's shape only: never the
+// bearer, the quote or the model's reason text. A reason that has the shape
+// of a reason code (cap_reached, ai_error, ...) comes back as reasonCode.
+export async function pageReadTime(origin, endpoint, expectedEndpoint, requests, fetchTimeoutMs) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  if (endpoint !== expectedEndpoint) return { ok: false, reason: 'wrong_endpoint' };
+  if (typeof window.getXanoAuthToken !== 'function') return { ok: false, reason: 'no_xano_bridge' };
+  let bearer = '';
+  try {
+    bearer = await window.getXanoAuthToken({ forceRefresh: false });
+  } catch (error) {
+    bearer = '';
+  }
+  if (typeof bearer !== 'string' || !bearer) return { ok: false, reason: 'no_xano_bearer' };
+  let starterTz = '';
+  try {
+    starterTz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch (error) {
+    starterTz = '';
+  }
+  const calls = [];
+  for (let i = 0; i < requests.length; i += 1) {
+    const request = requests[i];
+    let status = 0;
+    let body = null;
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + bearer },
+        body: JSON.stringify({ conversation_id: request.conversationId, starter_tz: starterTz, brand_tz: request.brandTz }),
+        signal: AbortSignal.timeout(fetchTimeoutMs),
+      });
+      status = response.status;
+      try {
+        body = await response.json();
+      } catch (error) {
+        body = null;
+      }
+    } catch (error) {
+      status = 0;
+    }
+    let answer = null;
+    if (body && typeof body === 'object' && !Array.isArray(body)) {
+      const startUtc = typeof body.start_utc === 'string' ? body.start_utc : '';
+      answer = {
+        status: typeof body.status === 'string' ? body.status : '',
+        hasStartUtc: body.start_utc !== null && body.start_utc !== undefined && body.start_utc !== '',
+        startUtcValid: Boolean(startUtc) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(startUtc) && !Number.isNaN(Date.parse(startUtc)),
+        hasTimezone: typeof body.timezone === 'string' && body.timezone.length > 0,
+        cached: body.cached === true,
+        reasonCode: typeof body.reason === 'string' && /^[a-z][a-z_]{0,40}$/.test(body.reason) ? body.reason : '',
+      };
+    }
+    calls.push({ status, answer });
+  }
+  return { ok: true, calls };
 }
 
 // --- Chrome and the DevTools Protocol ----------------------------------------
@@ -1742,18 +1894,54 @@ async function runTestCard(cdp, page, role, selectedId, card, report, sensitive)
   report(withWait(evaluateTestCardSeen(role, read.value, card.requestId), read.timedOut));
 }
 
+// --- Read time (--read-time): in the browser ---------------------------------
+// US-003: the Starter's page calls the Xano read-time endpoint with its own
+// bearer, while it still shows the shared conversation. Sends no message.
+
+async function runReadTime(cdp, page, selectedId, report, sensitive) {
+  const madeUpId = madeUpConversationId();
+  sensitive.add(madeUpId);
+  const requests = [
+    { conversationId: selectedId, brandTz: READ_TIME_BRAND_TZ },
+    { conversationId: selectedId, brandTz: READ_TIME_BRAND_TZ },
+    { conversationId: madeUpId, brandTz: READ_TIME_BRAND_TZ },
+  ];
+  let read;
+  try {
+    read = await callInPage(cdp, page, pageReadTime,
+      [STAGING_ORIGIN, READ_TIME_URL, READ_TIME_URL, requests, READ_TIME_FETCH_TIMEOUT_MS], READ_TIME_PAGE_TIMEOUT_MS);
+  } catch (error) {
+    const reason = errorReason(error);
+    for (const name of [CHECKS.readTimeShared, CHECKS.readTimeCached, CHECKS.readTimeForeign]) report(fail(name, reason));
+    return;
+  }
+  if (!read || read.ok !== true || !Array.isArray(read.calls) || read.calls.length !== requests.length) {
+    const reason = `not run: the page answered ${reasonCode(read && read.reason)}`;
+    for (const name of [CHECKS.readTimeShared, CHECKS.readTimeCached, CHECKS.readTimeForeign]) report(fail(name, reason));
+    return;
+  }
+  const [shared, again, foreign] = read.calls;
+  report(evaluateReadTimeShared(shared));
+  report(evaluateReadTimeCached(shared, again));
+  report(evaluateReadTimeForeign(foreign));
+}
+
 // One headless Chrome per role, each on that role's saved profile (`profiles`),
 // and only one open at a time: with two open at once, Chrome's crash handler
 // stayed running after the run. Each role's Chrome opens twice, once to check
 // the saved session and once for /messages, and is closed cleanly each time.
 // With `card` (--send-test-card only) each role's /messages Chrome also runs
-// the test card step before it closes.
-async function runSignedIn(chrome, profiles, conversationId, report, sensitive, card = null) {
+// the test card step before it closes. With `readTime` (--read-time only) the
+// Starter's /messages Chrome also runs the read-time step before it closes.
+async function runSignedIn(chrome, profiles, conversationId, report, sensitive, card = null, readTime = false) {
   const roles = {};
   for (const role of ROLES) {
     const pending = new Set([CHECKS.signedIn(role), CHECKS.inboxMounted(role), CHECKS.authorized(role), CHECKS.selected(role)]);
     if (card && role === 'starter') pending.add(CHECKS.testCardSent);
     if (card) pending.add(CHECKS.testCardShows(role));
+    if (readTime && role === 'starter') {
+      for (const name of [CHECKS.readTimeShared, CHECKS.readTimeCached, CHECKS.readTimeForeign]) pending.add(name);
+    }
     roles[role] = { memberId: null, selectedId: null, pending };
   }
   const reportFor = (role) => (result) => {
@@ -1805,6 +1993,10 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       if (outcome.skipped) failRest(role, outcome.skipped);
       else if (card && outcome.selectedId) await runTestCard(browser.cdp, page, role, outcome.selectedId, card, reportFor(role), sensitive);
       else if (card) failRest(role, 'not run: the shared conversation was not selected');
+      if (readTime && role === 'starter' && !outcome.skipped) {
+        if (outcome.selectedId) await runReadTime(browser.cdp, page, outcome.selectedId, reportFor(role), sensitive);
+        else failRest(role, 'not run: the shared conversation was not selected');
+      }
     } catch (error) {
       failRest(role, browser
         ? errorReason(error)
@@ -1837,8 +2029,9 @@ async function startChrome(chrome, report, { role = null, profileDir = null, hea
 }
 
 // The full check. With sendTestCard (--send-test-card only) it also reads the
-// local adapter during setup and runs the test card step for each role.
-async function runFull(env, report, sensitive, { sendTestCard = false } = {}) {
+// local adapter during setup and runs the test card step for each role. With
+// readTime (--read-time only) it runs the read-time step for the Starter.
+async function runFull(env, report, sensitive, { sendTestCard = false, readTime = false } = {}) {
   const conversation = parseConversation(env);
   if (conversation.conversationId) sensitive.add(conversation.conversationId);
   const setup = conversationChecks(conversation);
@@ -1866,7 +2059,7 @@ async function runFull(env, report, sensitive, { sendTestCard = false } = {}) {
   // update it.
   const profiles = {};
   for (const role of ROLES) profiles[role] = sessionFolder(session.dir, role);
-  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, card);
+  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, card, readTime);
 }
 
 async function runSmoke(env, report) {
@@ -1940,6 +2133,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       await runForget(env, args.roles, report);
     } else if (args.mode === 'send-test-card') {
       await runFull(env, report, sensitive, { sendTestCard: true });
+    } else if (args.mode === 'read-time') {
+      await runFull(env, report, sensitive, { readTime: true });
     } else {
       await runFull(env, report, sensitive);
     }

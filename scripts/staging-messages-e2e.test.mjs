@@ -26,6 +26,16 @@ import {
   evaluateTestCardSent,
   pageListTestCards,
   pageSendTestCard,
+  CONVERSATION_ID_PATTERN,
+  MADE_UP_CONVERSATION_PREFIX,
+  READ_TIME_BRAND_TZ,
+  READ_TIME_URL,
+  evaluateReadTimeCached,
+  evaluateReadTimeForeign,
+  evaluateReadTimeShared,
+  madeUpConversationId,
+  pageReadTime,
+  readTimeAnswerProblem,
   testCardReadSettled,
   testCardStartUtc,
   EXIT_CODES,
@@ -1846,4 +1856,202 @@ test('main --send-test-card checks the local adapter at setup and stops before a
   for (const role of ROLES) {
     assert.deepEqual((await readdir(join(sessionDir, role))).sort(), ['Local State', SESSION_MARKER].sort());
   }
+});
+
+// --- Read time (--read-time) -------------------------------------------------
+// None of these reaches Xano: the page is a vm sandbox with a stand-in fetch,
+// and main() stops at setup before any browser starts.
+
+const BEARER = 'xano-bearer-fixture';
+
+test('parseArgs: --read-time is its own mode, by its exact flag only', () => {
+  assert.deepEqual(parseArgs(['--read-time']), { mode: 'read-time' });
+  assert.throws(() => parseArgs(['--read-time', '--send-test-card']), /only one/);
+  assert.throws(() => parseArgs(['--read-time', '--canary-only']), /only one/);
+  assert.throws(() => parseArgs(['--read-time=yes']), (error) => error.message === 'unknown argument');
+  assert.throws(() => parseArgs(['--read-times']), /unknown argument --read-times/);
+  assert.equal(runTimeoutMs({ mode: 'read-time' }), 8 * 60 * 1000);
+});
+
+test('the made-up conversation id has a valid TalkJS shape and the fixed prefix', () => {
+  const id = madeUpConversationId();
+  assert.equal(CONVERSATION_ID_PATTERN.test(id), true);
+  assert.equal(id.startsWith(MADE_UP_CONVERSATION_PREFIX), true);
+  assert.notEqual(madeUpConversationId(), id);
+  assert.equal(madeUpConversationId('abc123'), `${MADE_UP_CONVERSATION_PREFIX}abc123`);
+});
+
+const answer = (overrides = {}) => ({
+  status: 'none', hasStartUtc: false, startUtcValid: false, hasTimezone: false, cached: false, reasonCode: '', ...overrides,
+});
+const agreed = (overrides = {}) => answer({ status: 'agreed', hasStartUtc: true, startUtcValid: true, hasTimezone: true, ...overrides });
+
+test('a valid read-time answer: a known status, and a start time and timezone only when one was found', () => {
+  assert.equal(readTimeAnswerProblem(answer()), '');
+  assert.equal(readTimeAnswerProblem(answer({ reasonCode: 'ai_unavailable' })), '');
+  assert.equal(readTimeAnswerProblem(agreed()), '');
+  assert.equal(readTimeAnswerProblem(agreed({ status: 'proposed' })), '');
+  assert.equal(readTimeAnswerProblem(null), 'the endpoint answered no JSON');
+  assert.equal(readTimeAnswerProblem(answer({ status: 'maybe' })), 'the endpoint answered an unknown status');
+  assert.equal(readTimeAnswerProblem(answer({ hasStartUtc: true })), 'status none came with a start time');
+  assert.equal(readTimeAnswerProblem(agreed({ startUtcValid: false })), 'status agreed came without a valid start time');
+  assert.equal(readTimeAnswerProblem(agreed({ hasTimezone: false })), 'status agreed came without a timezone');
+});
+
+test('read-time shared conversation: 200 with a valid answer passes and names only its kind', () => {
+  const ok = evaluateReadTimeShared({ status: 200, answer: answer({ reasonCode: 'ai_unavailable' }) });
+  assert.equal(ok.ok, true);
+  assert.equal(formatLine(ok), `PASS ${CHECKS.readTimeShared} (none, ai_unavailable)`);
+  assert.equal(formatLine(evaluateReadTimeShared({ status: 200, answer: agreed() })), `PASS ${CHECKS.readTimeShared} (agreed)`);
+  assert.equal(formatLine(evaluateReadTimeShared({ status: 200, answer: agreed({ cached: true }) })), `PASS ${CHECKS.readTimeShared} (agreed, cached)`);
+  assert.equal(evaluateReadTimeShared({ status: 403, answer: null }).reason, 'got HTTP 403');
+  assert.equal(evaluateReadTimeShared({ status: 0, answer: null }).reason, 'the request failed');
+  assert.equal(evaluateReadTimeShared(null).reason, 'the request failed');
+  assert.equal(evaluateReadTimeShared({ status: 200, answer: answer({ status: '' }) }).reason, 'the endpoint answered an unknown status');
+});
+
+test('read-time cache: the second call must be cached with the same status', () => {
+  const first = { status: 200, answer: agreed() };
+  assert.equal(formatLine(evaluateReadTimeCached(first, { status: 200, answer: agreed({ cached: true }) })), `PASS ${CHECKS.readTimeCached} (agreed, cached)`);
+  assert.equal(evaluateReadTimeCached(first, { status: 200, answer: agreed() }).reason, 'not cached');
+  // Without the AI (no key, cap, switched off) nothing is cached, and the line says why.
+  assert.equal(
+    evaluateReadTimeCached({ status: 200, answer: answer({ reasonCode: 'ai_unavailable' }) }, { status: 200, answer: answer({ reasonCode: 'ai_unavailable' }) }).reason,
+    'not cached (the endpoint answered ai_unavailable)',
+  );
+  assert.equal(evaluateReadTimeCached(first, { status: 200, answer: answer({ cached: true }) }).reason, 'the cached status differs from the first answer');
+  assert.equal(evaluateReadTimeCached(first, { status: 500, answer: null }).reason, 'got HTTP 500');
+});
+
+test('read-time made-up conversation: only 403 passes', () => {
+  assert.deepEqual(evaluateReadTimeForeign({ status: 403, answer: null }), pass(CHECKS.readTimeForeign));
+  for (const status of [200, 400, 401, 404, 500, 0]) {
+    assert.equal(evaluateReadTimeForeign({ status, answer: null }).ok, false, String(status));
+  }
+});
+
+// A Starter /messages page in a vm sandbox with a stand-in fetch that records
+// each request and answers from `replies` in order.
+function readTimePage({ origin = STAGING_ORIGIN, inFrame = false, bridge = true, bearer = BEARER, replies = [] } = {}) {
+  const requests = [];
+  const bearerCalls = [];
+  let next = 0;
+  const sandbox = {
+    JSON,
+    Date,
+    Number,
+    Array,
+    Intl,
+    AbortSignal,
+    location: { origin },
+    fetch: async (url, init) => {
+      requests.push({ url, init });
+      const reply = replies[Math.min(next, replies.length - 1)];
+      next += 1;
+      if (reply instanceof Error) throw reply;
+      return { status: reply.status, json: async () => reply.body };
+    },
+  };
+  if (bridge) {
+    sandbox.getXanoAuthToken = async (options) => {
+      bearerCalls.push(options);
+      if (bearer instanceof Error) throw bearer;
+      return bearer;
+    };
+  }
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  return { requests, bearerCalls, run: vm.runInContext(`(${pageReadTime.toString()})`, sandbox) };
+}
+
+const readTimeRequests = (sharedId, madeUpId) => [
+  { conversationId: sharedId, brandTz: READ_TIME_BRAND_TZ },
+  { conversationId: sharedId, brandTz: READ_TIME_BRAND_TZ },
+  { conversationId: madeUpId, brandTz: READ_TIME_BRAND_TZ },
+];
+
+test('pageReadTime posts with the page bearer and returns only the answer shape', async () => {
+  const madeUp = madeUpConversationId('fixture');
+  const page = readTimePage({
+    replies: [
+      { status: 200, body: { status: 'agreed', start_utc: '2026-12-17T09:00:00.000Z', timezone: 'Asia/Manila', quote: 'Thursday 5pm works', reason: 'The Brand accepted Thursday 5pm.', cached: false } },
+      { status: 200, body: { status: 'agreed', start_utc: '2026-12-17T09:00:00.000Z', timezone: 'Asia/Manila', quote: 'Thursday 5pm works', reason: 'The Brand accepted Thursday 5pm.', cached: true } },
+      { status: 403, body: { code: 'ERROR_CODE_ACCESS_DENIED', message: 'Conversation is not authorized for this member' } },
+    ],
+  });
+  const result = plain(await page.run(STAGING_ORIGIN, READ_TIME_URL, READ_TIME_URL, readTimeRequests(CONVERSATION_ID, madeUp), 30000));
+  assert.equal(result.ok, true);
+  assert.equal(page.requests.length, 3);
+  for (const [index, request] of page.requests.entries()) {
+    assert.equal(request.url, READ_TIME_URL);
+    assert.equal(request.init.method, 'POST');
+    assert.equal(request.init.headers.Authorization, `Bearer ${BEARER}`);
+    const body = JSON.parse(request.init.body);
+    assert.deepEqual(Object.keys(body).sort(), ['brand_tz', 'conversation_id', 'starter_tz']);
+    assert.equal(body.conversation_id, index < 2 ? CONVERSATION_ID : madeUp);
+    assert.equal(body.brand_tz, READ_TIME_BRAND_TZ);
+    assert.equal(body.starter_tz, Intl.DateTimeFormat().resolvedOptions().timeZone);
+  }
+  // No quote, reason text or bearer comes back to Node.
+  const text = JSON.stringify(result);
+  for (const secret of [BEARER, 'Thursday 5pm works', 'The Brand accepted', 'not authorized']) assert.equal(text.includes(secret), false, secret);
+  assert.deepEqual(result.calls[0], { status: 200, answer: { status: 'agreed', hasStartUtc: true, startUtcValid: true, hasTimezone: true, cached: false, reasonCode: '' } });
+  assert.equal(result.calls[1].answer.cached, true);
+  assert.equal(result.calls[2].status, 403);
+
+  assert.equal(evaluateReadTimeShared(result.calls[0]).ok, true);
+  assert.equal(evaluateReadTimeCached(result.calls[0], result.calls[1]).ok, true);
+  assert.equal(evaluateReadTimeForeign(result.calls[2]).ok, true);
+});
+
+test('pageReadTime keeps a reason code and drops a reason sentence', async () => {
+  const page = readTimePage({
+    replies: [
+      { status: 200, body: { status: 'none', start_utc: null, timezone: '', quote: '', reason: 'ai_unavailable', cached: false } },
+      { status: 200, body: { status: 'none', start_utc: null, timezone: '', quote: '', reason: 'No clock time was agreed.', cached: true } },
+      new TypeError('network down'),
+    ],
+  });
+  const result = plain(await page.run(STAGING_ORIGIN, READ_TIME_URL, READ_TIME_URL, readTimeRequests(CONVERSATION_ID, 'x'), 30000));
+  assert.equal(result.calls[0].answer.reasonCode, 'ai_unavailable');
+  assert.equal(result.calls[0].answer.hasStartUtc, false);
+  assert.equal(result.calls[1].answer.reasonCode, '');
+  assert.deepEqual(result.calls[2], { status: 0, answer: null });
+  assert.equal(evaluateReadTimeForeign(result.calls[2]).reason, 'the request failed');
+});
+
+test('pageReadTime refuses off staging, in a frame, another URL, and without a bearer, and calls nothing', async () => {
+  const cases = [
+    [{ origin: 'https://www.thestarters.com' }, READ_TIME_URL, 'off_staging'],
+    [{ inFrame: true }, READ_TIME_URL, 'off_staging'],
+    [{}, 'https://evil.example/read-time', 'wrong_endpoint'],
+    [{ bridge: false }, READ_TIME_URL, 'no_xano_bridge'],
+    [{ bearer: '' }, READ_TIME_URL, 'no_xano_bearer'],
+    [{ bearer: new Error('signed out') }, READ_TIME_URL, 'no_xano_bearer'],
+  ];
+  for (const [options, endpoint, reason] of cases) {
+    const page = readTimePage({ ...options, replies: [{ status: 200, body: {} }] });
+    const result = plain(await page.run(STAGING_ORIGIN, endpoint, READ_TIME_URL, readTimeRequests(CONVERSATION_ID, 'x'), 30000));
+    assert.deepEqual(result, { ok: false, reason }, reason);
+    assert.equal(page.requests.length, 0, reason);
+  }
+  // The page's cached bearer is used; the script never forces a refresh.
+  const page = readTimePage({ replies: [{ status: 200, body: {} }] });
+  await page.run(STAGING_ORIGIN, READ_TIME_URL, READ_TIME_URL, readTimeRequests(CONVERSATION_ID, 'x'), 30000);
+  assert.deepEqual(plain(page.bearerCalls), [{ forceRefresh: false }]);
+});
+
+test('main --read-time stops at setup without sessions and makes no session folder', async (t) => {
+  const sessionDir = await tempDir(t);
+  const { code, lines } = await runMain(['--read-time'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.deepEqual(lines, [
+    'PASS setup: session folder',
+    'FAIL setup: starter session: not signed in yet (run --sign-in starter)',
+    'FAIL setup: brand session: not signed in yet (run --sign-in brand)',
+    'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
+    'SUMMARY 1 passed, 3 failed',
+  ]);
+  assert.deepEqual(await readdir(sessionDir), []);
 });

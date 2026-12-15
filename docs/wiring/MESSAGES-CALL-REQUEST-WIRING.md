@@ -16,6 +16,10 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   tested (US-002), but `/messages` does not load the adapter yet. Client mode
   is proven live: `--send-test-card` sent one card on 2026-12-15 and both roles
   read it back with `call_request` custom data (22 of 22).
+- The Xano endpoint that reads the agreed call time exists on staging
+  (US-003) and passes live: 25 of 26 test chats, median 1.6 s, and the
+  `--read-time` check (21 of 21). No page calls it yet; see
+  [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15; thestarters.com still loads releases (see
   [How staging loads Messages](#how-staging-loads-messages)).
@@ -68,6 +72,10 @@ node scripts/staging-messages-e2e.mjs --sign-in brand
 # Owner's go only: the full check, then SENDS ONE call request card
 # (US-002 e2e test 1; see "Live send check" below)
 node scripts/staging-messages-e2e.mjs --send-test-card
+
+# The full check, then the Xano read-time endpoint from the Starter's page
+# (US-003; sends no message, may make one OpenAI call on Xano)
+node scripts/staging-messages-e2e.mjs --read-time
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -167,11 +175,14 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--smoke` | Opens `/messages` logged out in Chrome, on a throwaway profile, with the probe installed. | `setup: Chrome found`, `setup: Chrome started with DevTools`, `smoke: logged-out /messages lands on /login`, `smoke: login next points back to /messages`, `smoke: test probe installs in the page`. |
 | `--forget-sessions [starter\|brand]` | Deletes that role's saved session folder. No role means both. | `<role>: saved session forgotten`, or `<role>: no saved session`. |
 | `--send-test-card` | Owner's go only. The full check, then sends one call request card as the test Starter and reads it back for both roles. See [Live send check](#live-send-check-owner-go-needed). | All of the full check, plus `setup: call request adapter source`, `starter: test card sent`, `starter: test card shows with call_request custom data`, `brand: test card shows with call_request custom data`. |
+| `--read-time` | The full check, then, in the Starter's page with its own Xano bearer, calls the US-003 read-time endpoint for the shared conversation twice and for a made-up conversation id once. Sends no message. The first call may make one OpenAI call on Xano and add one `call_time_read` row. See [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time). | All of the full check, plus `starter: read-time answers 200 with a valid status for the shared conversation`, `starter: read-time answers again from the cache`, `starter: read-time refuses a made-up conversation with 403`. |
 
 ### Output and exit codes
 
 Each check prints exactly `PASS <check>` or `FAIL <check>: <short reason>`,
-then one `SUMMARY <n> passed, <m> failed` line. `--sign-in` also prints one
+then one `SUMMARY <n> passed, <m> failed` line. The `--read-time` PASS lines
+end with the answer's kind in brackets, for example `(none)` or
+`(agreed, cached)`. `--sign-in` also prints one
 line per role saying which account to sign in with.
 
 | Exit code | Meaning |
@@ -209,7 +220,9 @@ session is used, it gets a TalkJS session token from Xano, and TalkJS marks the
 open conversation read for them. Without `STAGING_MESSAGES_CONVERSATION_ID`,
 the `?with=` link can make Xano provision the two-person conversation between
 the two test members the first time. No message is sent, except the one card
-`--send-test-card` sends.
+`--send-test-card` sends. `--read-time` also asks Xano to read the shared
+conversation's time: that can make one OpenAI call and add one row to Xano's
+`call_time_read` table (a repeat run with no new message is served from it).
 
 ### How staging loads Messages
 
@@ -271,6 +284,7 @@ Live runs on staging with the owner, 2026-12-15:
 | Staging switch published (owner's go) | Staging served the switch. Run for each host, it picks `@main` on the staging site and `@latest` on thestarters.com and www.thestarters.com. Full check afterwards: 18 passed, exit 0. The live page was unchanged. |
 | US-002 review, after adding `--send-test-card` (not run): `--canary-only`, full | 3 and 18 passed, exit 0 each. No checker Chrome left running. No message sent. |
 | `--send-test-card` (owner's go) | 22 passed, 0 failed, exit 0. One card sent as the test Starter; the Starter and the Brand both read it back as the newest card with `type` `call_request` and `status` `open`. |
+| US-003 `--read-time` | 21 passed, 0 failed, exit 0. The shared conversation answered `none` (no chat message to read; the test card is skipped), the second call was cached, the made-up conversation got 403. One OpenAI call on Xano, no message sent. |
 
 ## Hand-off contract and adapter
 
@@ -365,7 +379,25 @@ or message text.
 
 ## Xano endpoint: agreed call time
 
-Filled in by US-003.
+The AI reads the agreed call time on the server, so no AI key lives in the
+browser. The Starter's page posts the open conversation id and both
+timezones to `talkjs/call-request/read-time/v3` with its Xano bearer; Xano
+reads the last 12 chat messages from the TalkJS TEST app, asks GPT-6 Luna
+with the staging test's prompt, and answers `agreed`, `proposed` or `none`
+with the start time. One answer per conversation and newest message is
+cached, and OpenAI reads stop at 2,000 a day.
+
+- **Status:** built and live on staging since 2026-12-15, in a new Xano group
+  ("Call Request AI (staging)") apart from JP's booking group. Locked to
+  test members on the staging site. 25 of 26 test chats right through the
+  endpoint, median 1.6 s. No page calls it yet; US-004 does.
+- **Contract** (what US-004 sends and gets back, statuses, reason codes,
+  errors): [`v3/call-request-ai-contract.md`](../../v3/call-request-ai-contract.md).
+- **Xano guide** (where it lives, the lock, the cache, the cap, the eval
+  endpoint and key, the kill switch, the owner's OpenAI key and budget steps,
+  how to run the checks): [MESSAGES-CALL-REQUEST-XANO.md](MESSAGES-CALL-REQUEST-XANO.md).
+- **Staging check:** `node scripts/staging-messages-e2e.mjs --read-time` (see
+  [Modes](#modes)).
 
 ## Starter action row and time picker
 
