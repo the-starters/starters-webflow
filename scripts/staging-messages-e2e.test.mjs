@@ -1,55 +1,81 @@
-// Unit tests for the staging /messages check's pure helpers, the in-page probe
-// and the page functions. Deterministic: no network, no Chrome.
+// Unit tests for the staging /messages check's pure helpers, the saved-session
+// handling, the in-page probe and the page functions. Deterministic: no
+// network, no Chrome. Session tests use fresh folders in the OS temp folder.
 //   node --test scripts/staging-messages-e2e.test.mjs
 import assert from 'node:assert/strict';
+import { readFileSync, realpathSync } from 'node:fs';
+import { lstat, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
   CHECKS,
   CHECK_TIMEOUT_MS,
   CONVERSATION_ENV,
-  CREDENTIAL_ENV,
   EXIT_CODES,
   MESSAGES_CLIENT_OWNER,
+  PLAN_ROLES,
   PROBE_KEY,
   PROBE_SOURCE,
+  ROLES,
+  SESSION_DIR_ENV,
+  SESSION_MARKER,
+  SIGN_IN_TIMEOUT_MS,
   STAGING_ORIGIN,
+  THROWAWAY_PREFIX,
   authorizeSettled,
+  checkSessionDir,
   chromeArgs,
-  credentialChecks,
+  conversationChecks,
+  deleteSavedSession,
   errorReason,
   evaluateAuthorized,
   evaluateCanary,
   evaluateInboxMount,
+  evaluateSavedMember,
+  evaluateSavedSession,
   evaluateSelected,
+  evaluateSessionDir,
   evaluateSharedConversation,
+  evaluateSignInMember,
   evaluateSmoke,
   exitCodeFor,
   fail,
   fetchCanary,
+  findGitWorkTree,
   formatLine,
   formatSummary,
   inboxSettled,
+  inspectSessionFolder,
   installMessagesProbe,
   isStagingUrl,
   isTalkJsHost,
+  isThrowawayProfileDir,
   main,
+  memberFitsRole,
   messagesUrlFor,
   nextPointsToMessages,
-  pageCurrentMemberId,
-  pageLogin,
+  pageCurrentMember,
   pageMessagesState,
   pageProbeInstalled,
   parseArgs,
-  parseCredentials,
+  parseConversation,
   parseDevToolsActivePort,
-  parseDevToolsUrl,
+  parseSingletonLock,
   pass,
+  prepareSignInFolder,
+  profileInUse,
   resolveChromePath,
+  resolveSessionDir,
+  roleFamily,
+  runTimeoutMs,
   sanitize,
   selectionSettled,
-  sensitiveValues,
+  signInPrompt,
   stagingUrl,
+  throwawayFoldersOf,
   withWait,
 } from './staging-messages-e2e.mjs';
 
@@ -57,18 +83,29 @@ import {
 const STARTER_ID = 'mem_sb_starterFixture01';
 const BRAND_ID = 'mem_sb_brandFixture02';
 const CONVERSATION_ID = 'conv_fixture_123';
-const FULL_ENV = {
-  [CREDENTIAL_ENV.starter.email]: 'starter.fixture@example.test',
-  [CREDENTIAL_ENV.starter.password]: 'fixture-pass-one',
-  [CREDENTIAL_ENV.brand.email]: 'brand.fixture@example.test',
-  [CREDENTIAL_ENV.brand.password]: 'fixture-pass-two',
-};
-const ALL_ENV_NAMES = [
-  CREDENTIAL_ENV.starter.email,
-  CREDENTIAL_ENV.starter.password,
-  CREDENTIAL_ENV.brand.email,
-  CREDENTIAL_ENV.brand.password,
-];
+const NO_CHROME = '/nonexistent/chrome-for-test';
+
+// A fresh empty folder in the OS temp folder (outside any git work tree),
+// removed when the test ends.
+async function tempDir(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'sme2e-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// A role folder that looks like one --sign-in made: the marker plus a file.
+async function fakeSavedSession(sessionDir, role) {
+  const dir = join(sessionDir, role);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, SESSION_MARKER), 'fixture\n');
+  await writeFile(join(dir, 'Local State'), '{}');
+  return dir;
+}
+
+// Plan connections built from the script's own map, by role name.
+const planIdFor = (planRole) => Object.keys(PLAN_ROLES).find((id) => PLAN_ROLES[id] === planRole);
+const plan = (planRole, status = 'ACTIVE') => ({ planId: planIdFor(planRole), status });
+const memberWith = (...planConnections) => ({ id: STARTER_ID, planConnections });
 
 // Runs main() with console.log captured. Only used where setup fails before
 // any network request or browser launch.
@@ -207,80 +244,21 @@ test('fetchCanary turns network errors into failed checks', async () => {
   assert.equal(slow[0].reason, 'request failed: timed out');
 });
 
-// --- Credentials and setup ---------------------------------------------------
+// --- Setup -------------------------------------------------------------------
 
-test('no credentials: one setup failure per role naming only env vars', () => {
-  const credentials = parseCredentials({});
-  const results = credentialChecks(credentials);
-  assert.deepEqual(results, [
-    fail(CHECKS.credentials('starter'), 'missing STAGING_STARTER_EMAIL, STAGING_STARTER_PASSWORD', { setup: true }),
-    fail(CHECKS.credentials('brand'), 'missing STAGING_BRAND_EMAIL, STAGING_BRAND_PASSWORD', { setup: true }),
-  ]);
-  assert.equal(exitCodeFor(results), EXIT_CODES.setup);
-});
-
-test('partial credentials name only what is missing and never echo what is set', () => {
-  const env = {
-    [CREDENTIAL_ENV.starter.email]: 'starter.fixture@example.test',
-    [CREDENTIAL_ENV.brand.password]: 'fixture-pass-two',
-  };
-  const credentials = parseCredentials(env);
-  const lines = credentialChecks(credentials).map((result) => formatLine(result, sensitiveValues(credentials)));
-  assert.deepEqual(lines, [
-    'FAIL setup: starter sign-in env vars: missing STAGING_STARTER_PASSWORD',
-    'FAIL setup: brand sign-in env vars: missing STAGING_BRAND_EMAIL',
-  ]);
-  for (const line of lines) {
-    assert.equal(line.includes('starter.fixture'), false);
-    assert.equal(line.includes('fixture-pass-two'), false);
-  }
-});
-
-test('blank and whitespace-only values count as missing', () => {
-  const credentials = parseCredentials({
-    ...FULL_ENV,
-    [CREDENTIAL_ENV.starter.email]: '   ',
-    [CREDENTIAL_ENV.brand.password]: '',
-  });
-  assert.deepEqual(credentials.missing, {
-    starter: [CREDENTIAL_ENV.starter.email],
-    brand: [CREDENTIAL_ENV.brand.password],
-  });
-});
-
-test('complete credentials pass and are all held as sensitive values', () => {
-  const credentials = parseCredentials({ ...FULL_ENV, [CONVERSATION_ENV]: ` ${CONVERSATION_ID} ` });
-  assert.deepEqual(credentialChecks(credentials), [
-    pass(CHECKS.credentials('starter')),
-    pass(CHECKS.credentials('brand')),
-    pass(CHECKS.distinctAccounts),
-    pass(CHECKS.conversationEnv),
-  ]);
-  assert.equal(credentials.conversationId, CONVERSATION_ID);
-  assert.deepEqual(sensitiveValues(credentials).sort(), [
-    ...Object.values(FULL_ENV),
-    CONVERSATION_ID,
-  ].sort());
-});
-
-test('the same account for both roles is a setup failure', () => {
-  const credentials = parseCredentials({
-    ...FULL_ENV,
-    [CREDENTIAL_ENV.brand.email]: 'STARTER.fixture@example.test',
-  });
-  const distinct = credentialChecks(credentials).find((result) => result.name === CHECKS.distinctAccounts);
-  assert.equal(distinct.ok, false);
-  assert.equal(distinct.setup, true);
-  assert.equal(distinct.reason, 'STAGING_STARTER_EMAIL and STAGING_BRAND_EMAIL name the same account');
+test('the optional conversation id is checked without being echoed', () => {
+  const conversation = parseConversation({ [CONVERSATION_ENV]: ` ${CONVERSATION_ID} ` });
+  assert.deepEqual(conversation, { conversationId: CONVERSATION_ID, valid: true });
+  assert.deepEqual(conversationChecks(conversation), [pass(CHECKS.conversationEnv)]);
+  assert.deepEqual(conversationChecks(parseConversation({})), []);
+  assert.equal(parseConversation({ [CONVERSATION_ENV]: '  ' }).conversationId, null);
 });
 
 test('a malformed conversation id is a setup failure that does not echo it', () => {
-  const credentials = parseCredentials({ ...FULL_ENV, [CONVERSATION_ENV]: 'has spaces in it' });
-  const check = credentialChecks(credentials).find((result) => result.name === CHECKS.conversationEnv);
+  const [check] = conversationChecks(parseConversation({ [CONVERSATION_ENV]: 'has spaces in it' }));
   assert.equal(check.ok, false);
   assert.equal(check.setup, true);
   assert.equal(check.reason.includes('has spaces'), false);
-  assert.equal(parseCredentials({ ...FULL_ENV, [CONVERSATION_ENV]: '  ' }).conversationId, null);
 });
 
 test('CHROME_PATH overrides the default Chrome path', () => {
@@ -302,6 +280,292 @@ test('Chrome runs headless on a throwaway profile with first-run prompts off', (
   ]) {
     assert.ok(args.includes(flag), flag);
   }
+});
+
+test('--sign-in Chrome uses the same flags minus --headless, keeping the keychain flags', () => {
+  const dir = '/Users/fixture/.starters-staging-qa/messages-sessions/starter';
+  const headless = chromeArgs(dir);
+  const headed = chromeArgs(dir, { headless: false });
+  assert.equal(headed.includes('--headless'), false);
+  assert.deepEqual(headless.filter((flag) => flag !== '--headless'), headed);
+  assert.ok(headed.includes(`--user-data-dir=${dir}`));
+  assert.ok(headed.includes('--use-mock-keychain'));
+  assert.ok(headed.some((flag) => flag.startsWith('--password-store=')));
+});
+
+// --- Saved sessions ----------------------------------------------------------
+
+test('the session folder defaults under the home folder and STAGING_SESSION_DIR overrides it', () => {
+  const home = '/Users/fixture';
+  assert.deepEqual(resolveSessionDir({}, home), {
+    dir: '/Users/fixture/.starters-staging-qa/messages-sessions',
+    fromEnv: false,
+  });
+  assert.deepEqual(resolveSessionDir({ [SESSION_DIR_ENV]: '   ' }, home).fromEnv, false);
+  assert.deepEqual(resolveSessionDir({ [SESSION_DIR_ENV]: ' /tmp/qa-sessions ' }, home), { dir: '/tmp/qa-sessions', fromEnv: true });
+  assert.equal(resolveSessionDir({ [SESSION_DIR_ENV]: '~/qa' }, home).dir, '/Users/fixture/qa');
+  assert.equal(resolveSessionDir({ [SESSION_DIR_ENV]: '~' }, home).dir, home);
+  assert.equal(resolveSessionDir({ [SESSION_DIR_ENV]: 'relative/qa' }, home).dir, resolve('relative/qa'));
+});
+
+test('a session folder inside a git work tree is found by walking up for .git', async (t) => {
+  const root = await tempDir(t);
+  await mkdir(join(root, 'repo', '.git'), { recursive: true });
+  await mkdir(join(root, 'worktree'), { recursive: true });
+  await writeFile(join(root, 'worktree', '.git'), 'gitdir: /elsewhere/.git/worktrees/x\n');
+
+  // The session folder need not exist yet.
+  assert.equal(findGitWorkTree(join(root, 'repo', 'nested', 'sessions')), join(root, 'repo'));
+  assert.equal(findGitWorkTree(join(root, 'repo')), join(root, 'repo'));
+  assert.equal(findGitWorkTree(join(root, 'worktree', 'sessions')), join(root, 'worktree'));
+  assert.equal(findGitWorkTree(join(root, 'outside', 'sessions')), null);
+
+  // A symlink whose target is inside a work tree cannot hide it.
+  await mkdir(join(root, 'repo', 'sub'));
+  await symlink(join(root, 'repo', 'sub'), join(root, 'alias'));
+  assert.equal(findGitWorkTree(join(root, 'alias', 'sessions')), realpathSync(join(root, 'repo')));
+});
+
+test('a session folder inside git is a setup failure; outside git it passes', async (t) => {
+  const root = await tempDir(t);
+  await mkdir(join(root, 'repo', '.git'), { recursive: true });
+  const inside = checkSessionDir({ [SESSION_DIR_ENV]: join(root, 'repo', 'sessions') });
+  assert.equal(inside.result.ok, false);
+  assert.equal(inside.result.setup, true);
+  assert.match(formatLine(inside.result), /^FAIL setup: session folder: .* is inside a git work tree; set STAGING_SESSION_DIR to a folder outside git$/);
+  assert.deepEqual(checkSessionDir({ [SESSION_DIR_ENV]: join(root, 'qa') }).result, pass(CHECKS.sessionDir));
+  assert.deepEqual(evaluateSessionDir('/x', null), pass(CHECKS.sessionDir));
+
+  // This repository itself is refused.
+  const scriptsDir = fileURLToPath(new URL('.', import.meta.url));
+  assert.equal(checkSessionDir({ [SESSION_DIR_ENV]: join(scriptsDir, 'sessions') }).result.ok, false);
+});
+
+test('a role with no saved folder is a setup failure that names the sign-in command', async (t) => {
+  const sessionDir = await tempDir(t);
+  for (const role of ROLES) {
+    const facts = await inspectSessionFolder(join(sessionDir, role));
+    assert.deepEqual(facts, { exists: false, marked: false, empty: true, inUse: false });
+    const result = evaluateSavedSession(role, facts);
+    assert.equal(result.setup, true);
+    assert.equal(formatLine(result), `FAIL setup: ${role} session: not signed in yet (run --sign-in ${role})`);
+  }
+});
+
+test('only a folder made by --sign-in counts as a saved session', async (t) => {
+  const sessionDir = await tempDir(t);
+  const starter = await fakeSavedSession(sessionDir, 'starter');
+  const starterFacts = await inspectSessionFolder(starter);
+  assert.deepEqual(starterFacts, { exists: true, marked: true, empty: false, inUse: false });
+  assert.deepEqual(evaluateSavedSession('starter', starterFacts), pass(CHECKS.session('starter')));
+
+  await mkdir(join(sessionDir, 'brand'));
+  await writeFile(join(sessionDir, 'brand', 'notes.txt'), 'not a Chrome profile');
+  const brand = evaluateSavedSession('brand', await inspectSessionFolder(join(sessionDir, 'brand')));
+  assert.equal(formatLine(brand), 'FAIL setup: brand session: the folder was not made by --sign-in, so it is left alone');
+  assert.equal(brand.setup, true);
+});
+
+test('a saved session another Chrome holds open is refused and never deleted', async (t) => {
+  const sessionDir = await tempDir(t);
+  const dir = await fakeSavedSession(sessionDir, 'starter');
+  // A live lock on this machine: this test process stands in for the Chrome.
+  await symlink(`${hostname()}-${process.pid}`, join(dir, 'SingletonLock'));
+  const facts = await inspectSessionFolder(dir);
+  assert.equal(facts.inUse, true);
+  assert.equal(
+    formatLine(evaluateSavedSession('starter', facts)),
+    'FAIL setup: starter session: another Chrome has this saved session open; quit it and run again',
+  );
+  assert.equal((await prepareSignInFolder(sessionDir, 'starter')).error.reason, 'another Chrome has this saved session open; quit it and run again');
+  assert.equal(await deleteSavedSession(sessionDir, 'starter'), 'in-use');
+  assert.ok((await lstat(join(dir, SESSION_MARKER))).isFile());
+});
+
+test('Chrome profile locks: only a live Chrome on this machine counts as in use', () => {
+  assert.deepEqual(parseSingletonLock('Fixture-MacBook.local-4242'), { host: 'Fixture-MacBook.local', pid: 4242 });
+  for (const target of ['', null, 'no-pid-here', '-4242', 'host-0', 'host-12345678901']) {
+    assert.equal(parseSingletonLock(target), null, String(target));
+  }
+  const isAlive = (pid) => pid === 4242;
+  assert.equal(profileInUse({ host: 'h', pid: 4242 }, { hostname: 'h', isAlive }), true);
+  // A lock left by a Chrome that died: Chrome clears it on its next start.
+  assert.equal(profileInUse({ host: 'h', pid: 7 }, { hostname: 'h', isAlive }), false);
+  assert.equal(profileInUse({ host: 'other-host', pid: 4242 }, { hostname: 'h', isAlive }), false);
+  assert.equal(profileInUse(null, { hostname: 'h', isAlive }), false);
+});
+
+test('--sign-in makes each role folder with mode 0700 and the marker, and reuses its own folder', async (t) => {
+  const root = await tempDir(t);
+  const sessionDir = join(root, 'not-made-yet', 'sessions');
+  const starterDir = join(sessionDir, 'starter');
+  assert.deepEqual(await prepareSignInFolder(sessionDir, 'starter'), { dir: starterDir, createdNow: true });
+  assert.equal((await stat(sessionDir)).mode & 0o777, 0o700);
+  assert.equal((await stat(starterDir)).mode & 0o777, 0o700);
+  assert.equal((await stat(join(starterDir, SESSION_MARKER))).mode & 0o777, 0o600);
+  assert.deepEqual(await readdir(starterDir), [SESSION_MARKER]);
+  assert.deepEqual(await prepareSignInFolder(sessionDir, 'starter'), { dir: starterDir, createdNow: false });
+
+  // An empty folder is adopted and tightened to 0700.
+  await mkdir(join(sessionDir, 'brand'), { mode: 0o755 });
+  assert.deepEqual(await prepareSignInFolder(sessionDir, 'brand'), { dir: join(sessionDir, 'brand'), createdNow: false });
+  assert.equal((await stat(join(sessionDir, 'brand'))).mode & 0o777, 0o700);
+  assert.deepEqual(await readdir(join(sessionDir, 'brand')), [SESSION_MARKER]);
+});
+
+test('--sign-in refuses a non-empty folder it did not make, and leaves it alone', async (t) => {
+  const sessionDir = await tempDir(t);
+  await mkdir(join(sessionDir, 'brand'));
+  await writeFile(join(sessionDir, 'brand', 'notes.txt'), 'keep me');
+  const { error } = await prepareSignInFolder(sessionDir, 'brand');
+  assert.equal(formatLine(error), 'FAIL setup: brand session: the folder was not made by --sign-in, so it is left alone');
+  assert.equal(error.setup, true);
+  assert.deepEqual(await readdir(join(sessionDir, 'brand')), ['notes.txt']);
+});
+
+test('forgetting deletes only a marked role folder, never anything else', async (t) => {
+  const sessionDir = await tempDir(t);
+  await fakeSavedSession(sessionDir, 'starter');
+  await writeFile(join(sessionDir, 'keep.txt'), 'not a session');
+  assert.equal(await deleteSavedSession(sessionDir, 'starter'), 'deleted');
+  assert.equal(await deleteSavedSession(sessionDir, 'brand'), 'none');
+  assert.deepEqual(await readdir(sessionDir), ['keep.txt']);
+
+  await mkdir(join(sessionDir, 'brand'));
+  await writeFile(join(sessionDir, 'brand', 'notes.txt'), 'keep me');
+  assert.equal(await deleteSavedSession(sessionDir, 'brand'), 'unmarked');
+  assert.deepEqual(await readdir(join(sessionDir, 'brand')), ['notes.txt']);
+  await assert.rejects(deleteSavedSession(sessionDir, '../outside'), /unknown role/);
+});
+
+test('cleanup only ever deletes throwaway profiles in the temp folder, never a saved session', () => {
+  const temp = '/tmp/fixture-temp';
+  const sessions = '/Users/fixture/.starters-staging-qa/messages-sessions';
+  const throwaway = { throwaway: true, userDataDir: `${temp}/${THROWAWAY_PREFIX}abc123` };
+  const saved = { throwaway: false, userDataDir: `${sessions}/starter` };
+  const mislabelled = { throwaway: true, userDataDir: `${sessions}/brand` };
+  const savedInTemp = { throwaway: false, userDataDir: `${temp}/${THROWAWAY_PREFIX}def456` };
+  assert.deepEqual(throwawayFoldersOf([throwaway, saved, mislabelled, savedInTemp, null], [temp]), [throwaway.userDataDir]);
+  assert.deepEqual(throwawayFoldersOf([saved, mislabelled], [temp]), []);
+
+  for (const dir of [
+    `${sessions}/starter`,
+    `${temp}/${THROWAWAY_PREFIX}abc/starter`,
+    `${temp}/${THROWAWAY_PREFIX}`,
+    `${temp}/other-folder`,
+    `${temp}/${THROWAWAY_PREFIX}x/../../etc`,
+    `${THROWAWAY_PREFIX}relative`,
+    temp,
+    '',
+    null,
+  ]) {
+    assert.equal(isThrowawayProfileDir(dir, [temp]), false, String(dir));
+  }
+  assert.equal(isThrowawayProfileDir(`${temp}/${THROWAWAY_PREFIX}abc123`, [temp]), true);
+});
+
+// --- Roles -------------------------------------------------------------------
+
+// Lifts PLAN_ROLES and roleFamily() out of v3/messages.js, so the copies in the
+// script cannot drift from the page without this failing.
+function liftFromMessagesJs() {
+  const source = readFileSync(fileURLToPath(new URL('../v3/messages.js', import.meta.url)), 'utf8');
+  const planRoles = /\n( *)const PLAN_ROLES = (\{[\s\S]*?\n\1\})/.exec(source);
+  const family = /\n( *)function roleFamily\(member\) \{[\s\S]*?\n\1\}/.exec(source);
+  assert.ok(planRoles, 'v3/messages.js has no `const PLAN_ROLES = { ... }`');
+  assert.ok(family, 'v3/messages.js has no `function roleFamily(member)`');
+  return vm.runInNewContext(`const PLAN_ROLES = ${planRoles[2]};\n${family[0]}\n({ PLAN_ROLES, roleFamily });`);
+}
+
+test('PLAN_ROLES and roleFamily() match v3/messages.js', () => {
+  const messages = liftFromMessagesJs();
+  assert.deepEqual(JSON.parse(JSON.stringify(messages.PLAN_ROLES)), { ...PLAN_ROLES });
+
+  const members = [
+    memberWith(),
+    { id: STARTER_ID },
+    memberWith(plan('talent', 'TRIALING')),
+    memberWith(plan('talent', 'CANCELED')),
+    memberWith(plan('brand-free'), plan('brand-paid')),
+    memberWith(plan('talent'), plan('brand-paid')),
+    memberWith(plan('talent'), plan('brand-free')),
+    memberWith(plan('talent'), plan('brand-paid', 'CANCELED')),
+    memberWith({ planId: 'pln_unknown-fixture', status: 'ACTIVE' }),
+    memberWith({ planId: 'pln_unknown-fixture', status: 'ACTIVE' }, plan('brand-paid')),
+    memberWith(null, plan('talent')),
+  ];
+  for (const planId of Object.keys(messages.PLAN_ROLES)) {
+    for (const status of ['ACTIVE', 'TRIALING', 'PAST_DUE', 'CANCELED']) members.push(memberWith({ planId, status }));
+  }
+  for (const member of members) {
+    assert.equal(roleFamily(member), messages.roleFamily(member), JSON.stringify(member));
+  }
+});
+
+test('role rule: the Starter must be Talent and the Brand must hold a paid Brand plan', () => {
+  const talent = memberWith(plan('talent'));
+  const brandPaid = memberWith(plan('brand-paid'));
+  const brandFree = memberWith(plan('brand-free'));
+  const both = memberWith(plan('talent'), plan('brand-paid'));
+  const none = memberWith();
+  assert.equal(memberFitsRole('starter', talent), true);
+  assert.equal(memberFitsRole('starter', memberWith(plan('talent', 'TRIALING'))), true);
+  assert.equal(memberFitsRole('brand', brandPaid), true);
+  // Brand Free plus paid Brand is a paid Brand to the route guard.
+  assert.equal(memberFitsRole('brand', memberWith(plan('brand-free'), plan('brand-paid'))), true);
+
+  for (const [role, member, label] of [
+    ['brand', brandFree, 'Brand Free as the Brand'],
+    ['starter', brandFree, 'Brand Free as the Starter'],
+    ['starter', brandPaid, 'paid Brand as the Starter'],
+    ['brand', talent, 'Talent as the Brand'],
+    ['starter', both, 'Talent plus paid Brand as the Starter'],
+    ['brand', both, 'Talent plus paid Brand as the Brand'],
+    ['starter', none, 'no plan as the Starter'],
+    ['brand', none, 'no plan as the Brand'],
+    ['starter', memberWith(plan('talent', 'CANCELED')), 'a cancelled Talent plan'],
+    ['brand', memberWith(plan('brand-paid', 'CANCELED')), 'a cancelled paid Brand plan'],
+    ['starter', null, 'no member'],
+    ['admin', talent, 'an unknown role'],
+  ]) {
+    assert.equal(memberFitsRole(role, member), false, label);
+  }
+});
+
+test('--sign-in reports the account with fixed text and no member data', () => {
+  const lines = [
+    [evaluateSignInMember('starter', memberWith(plan('talent'))), 'PASS starter: signed in and session saved'],
+    [evaluateSignInMember('brand', memberWith(plan('brand-paid'))), 'PASS brand: signed in and session saved'],
+    [evaluateSignInMember('starter', memberWith(plan('brand-paid'))), 'FAIL starter: signed-in account is not a Talent member'],
+    [evaluateSignInMember('brand', memberWith(plan('brand-free'))), 'FAIL brand: signed-in account is not a paid Brand member'],
+    [evaluateSignInMember('brand', memberWith(plan('talent'), plan('brand-paid'))), 'FAIL brand: signed-in account is not a paid Brand member'],
+    [evaluateSignInMember('starter', memberWith()), 'FAIL starter: signed-in account is not a Talent member'],
+  ];
+  for (const [result, expected] of lines) {
+    const line = formatLine(result);
+    assert.equal(line, expected);
+    assert.equal(line.includes('mem_'), false);
+    assert.equal(line.includes('pln_'), false);
+  }
+  assert.equal(
+    signInPrompt('starter'),
+    'Sign in as the test Starter (Talent plan) in the Chrome window that just opened. Waiting up to 10 minutes.',
+  );
+  assert.equal(
+    signInPrompt('brand'),
+    'Sign in as the test Brand (paid Brand plan) in the Chrome window that just opened. Waiting up to 10 minutes.',
+  );
+});
+
+test('a full run fails a saved session that restores nobody or the wrong account', () => {
+  assert.deepEqual(evaluateSavedMember('starter', memberWith(plan('talent'))), pass(CHECKS.signedIn('starter')));
+  assert.equal(formatLine(evaluateSavedMember('starter', null)), 'FAIL starter: signed in: saved session expired (run --sign-in starter)');
+  assert.equal(formatLine(evaluateSavedMember('brand', null)), 'FAIL brand: signed in: saved session expired (run --sign-in brand)');
+  assert.equal(
+    formatLine(evaluateSavedMember('brand', memberWith(plan('brand-free')))),
+    'FAIL brand: signed in: the saved account is not a paid Brand member (run --forget-sessions, then --sign-in)',
+  );
+  assert.equal(evaluateSavedMember('starter', { id: 'not-a-member-id', planConnections: [plan('talent')] }).ok, false);
 });
 
 // --- Redaction and output ----------------------------------------------------
@@ -347,7 +611,8 @@ test('sanitize: ordinary reasons and paths pass through unchanged', () => {
   for (const reason of [
     'the page is on /starter-dashboard-messages, not /messages',
     'inbox.mount() did not resolve (waited 30 s)',
-    'missing STAGING_STARTER_EMAIL, STAGING_STARTER_PASSWORD',
+    'not signed in yet (run --sign-in starter)',
+    'saved session expired (run --sign-in brand)',
     'got HTTP 404',
   ]) {
     assert.equal(sanitize(reason), reason);
@@ -366,7 +631,7 @@ test('sanitize: one bounded line out of anything', () => {
 
 test('formatLine prints exactly PASS <check> or FAIL <check>: <reason>', () => {
   assert.equal(formatLine(pass('starter: signed in')), 'PASS starter: signed in');
-  assert.equal(formatLine(fail('starter: signed in', 'Memberstack refused the login')), 'FAIL starter: signed in: Memberstack refused the login');
+  assert.equal(formatLine(fail('starter: signed in', 'saved session expired')), 'FAIL starter: signed in: saved session expired');
   assert.equal(formatLine(fail('x', '')), 'FAIL x: failed');
 });
 
@@ -407,7 +672,10 @@ test('parseArgs picks one mode', () => {
   assert.deepEqual(parseArgs(['--canary-only']), { mode: 'canary' });
   assert.deepEqual(parseArgs(['--smoke']), { mode: 'smoke' });
   assert.deepEqual(parseArgs(['--help']), { mode: 'help' });
+  assert.deepEqual(parseArgs(['--forget-sessions']), { mode: 'forget' });
   assert.throws(() => parseArgs(['--smoke', '--canary-only']), /only one/);
+  assert.throws(() => parseArgs(['--sign-in', '--smoke']), /only one/);
+  assert.throws(() => parseArgs(['--forget-sessions', '--sign-in']), /only one/);
   assert.throws(() => parseArgs(['--prod']), /unknown argument --prod/);
   // A stray value (perhaps a secret pasted as an argument) is never echoed.
   for (const arg of ['--token=abc123', 'starter.fixture@example.test', 'hunter2']) {
@@ -415,12 +683,34 @@ test('parseArgs picks one mode', () => {
   }
 });
 
-test('DevTools URL comes from stderr or DevToolsActivePort, local only', () => {
+test('parseArgs: --sign-in takes an optional role and defaults to Starter then Brand', () => {
+  assert.deepEqual(parseArgs(['--sign-in']), { mode: 'sign-in', roles: ['starter', 'brand'] });
+  assert.deepEqual(parseArgs(['--sign-in', 'starter']), { mode: 'sign-in', roles: ['starter'] });
+  assert.deepEqual(parseArgs(['--sign-in', 'brand']), { mode: 'sign-in', roles: ['brand'] });
+  assert.deepEqual(parseArgs(['--sign-in=brand']), { mode: 'sign-in', roles: ['brand'] });
+  assert.throws(() => parseArgs(['--sign-in', 'starter', '--sign-in', 'brand']), /once/);
+  // A bad role is refused without being echoed.
+  assert.throws(() => parseArgs(['--sign-in=hunter2']), (error) => error.message === '--sign-in takes starter or brand');
+  assert.throws(() => parseArgs(['--sign-in=']), (error) => error.message === '--sign-in takes starter or brand');
+  assert.throws(() => parseArgs(['--sign-in', 'hunter2']), (error) => error.message === 'unknown argument');
+  // A role without --sign-in is not an argument.
+  assert.throws(() => parseArgs(['starter']), (error) => error.message === 'unknown argument');
+});
+
+test('the watchdog gives --sign-in time for a person; other runs keep 6 minutes', () => {
+  assert.equal(runTimeoutMs({ mode: 'full' }), 6 * 60 * 1000);
+  assert.equal(runTimeoutMs({ mode: 'smoke' }), 6 * 60 * 1000);
+  assert.ok(runTimeoutMs({ mode: 'sign-in', roles: ['starter'] }) > SIGN_IN_TIMEOUT_MS);
+  assert.ok(runTimeoutMs({ mode: 'sign-in', roles: ['starter', 'brand'] }) > 2 * SIGN_IN_TIMEOUT_MS);
+});
+
+// Chrome's stderr is not read (its crash handler can hold the pipe open), so
+// DevToolsActivePort is the only source of the DevTools URL.
+test('DevTools URL comes from DevToolsActivePort, local only', () => {
   const url = 'ws://127.0.0.1:53211/devtools/browser/4f6c2a1e-0b7d-4a8e-9f3c-2d1e0a9b8c7d';
-  assert.equal(parseDevToolsUrl(`noise\n\nDevTools listening on ${url}\nmore`), url);
-  assert.equal(parseDevToolsUrl('nothing yet'), null);
-  assert.equal(parseDevToolsUrl('DevTools listening on ws://evil.example:9222/devtools/browser/abc'), null);
   assert.equal(parseDevToolsActivePort('53211\n/devtools/browser/4f6c2a1e-0b7d-4a8e-9f3c-2d1e0a9b8c7d\n'), url);
+  assert.equal(parseDevToolsActivePort('53211\r\n/devtools/browser/4f6c2a1e-0b7d-4a8e-9f3c-2d1e0a9b8c7d'), url);
+  assert.equal(parseDevToolsActivePort('nothing yet'), null);
   assert.equal(parseDevToolsActivePort(''), null);
   assert.equal(parseDevToolsActivePort('abc\n/devtools/browser/x'), null);
   assert.equal(parseDevToolsActivePort('53211\n/json/version'), null);
@@ -908,73 +1198,49 @@ function inPage(fn, globals) {
   return vm.runInContext(`(${fn.toString()})`, sandbox);
 }
 
-test('pageLogin passes credentials as arguments and returns no member data', async () => {
-  const calls = [];
+test('pageCurrentMember returns only the id and each plan connection\'s plan id and status', async () => {
   const memberstack = {
-    async loginMemberEmailPassword(input) {
-      calls.push(input);
-      return { data: { member: { id: STARTER_ID, auth: { email: input.email } }, tokens: { accessToken: 'eyJ.fixture.token' } } };
-    },
+    getCurrentMember: async () => ({
+      data: {
+        id: STARTER_ID,
+        auth: { email: 'x@example.test' },
+        customFields: { 'free-user': 'Fixture' },
+        planConnections: [
+          { planId: 'pln_fixture-talent', status: 'ACTIVE', payment: { amount: 100 }, customerId: 'cus_fixture' },
+          null,
+          { status: 'ACTIVE' },
+          { planId: 'pln_fixture-brand' },
+        ],
+      },
+    }),
   };
-  const login = inPage(pageLogin, { location: { origin: STAGING_ORIGIN }, $memberstackDom: memberstack });
-  const result = await login(STAGING_ORIGIN, 'starter.fixture@example.test', 'fixture-pass-one');
-  // The argument object is built inside the page realm; compare its data.
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ email: 'starter.fixture@example.test', password: 'fixture-pass-one' }]);
-  assert.deepEqual(JSON.parse(JSON.stringify(result)), { ok: true });
-
-  // Credentials never appear in the source sent to the page.
-  assert.equal(pageLogin.toString().includes('fixture'), false);
-});
-
-test('pageLogin reports a refusal with a short code only', async () => {
-  const memberstack = {
-    async loginMemberEmailPassword() {
-      throw Object.assign(new Error('Invalid credentials for starter.fixture@example.test'), { code: 'invalid-email-or-password' });
+  const current = inPage(pageCurrentMember, { location: { origin: STAGING_ORIGIN }, $memberstackDom: memberstack });
+  assert.deepEqual(JSON.parse(JSON.stringify(await current(STAGING_ORIGIN))), {
+    onStaging: true,
+    ready: true,
+    member: {
+      id: STARTER_ID,
+      planConnections: [{ planId: 'pln_fixture-talent', status: 'ACTIVE' }, { planId: 'pln_fixture-brand', status: '' }],
     },
-  };
-  const login = inPage(pageLogin, { location: { origin: STAGING_ORIGIN }, $memberstackDom: memberstack });
-  const result = JSON.parse(JSON.stringify(await login(STAGING_ORIGIN, 'a', 'b')));
-  assert.deepEqual(result, { ok: false, code: 'invalid-email-or-password' });
-
-  const odd = inPage(pageLogin, {
-    location: { origin: STAGING_ORIGIN },
-    $memberstackDom: { loginMemberEmailPassword: async () => { throw { code: 'has spaces and starter.fixture@example.test' }; } },
   });
-  assert.deepEqual(JSON.parse(JSON.stringify(await odd(STAGING_ORIGIN, 'a', 'b'))), { ok: false, code: '' });
-});
 
-test('pageLogin never calls Memberstack off the staging origin', async () => {
-  let called = false;
-  const login = inPage(pageLogin, {
-    location: { origin: 'https://www.thestarters.com' },
-    $memberstackDom: { loginMemberEmailPassword: async () => { called = true; } },
-  });
-  const result = JSON.parse(JSON.stringify(await login(STAGING_ORIGIN, 'a', 'b')));
-  assert.deepEqual(result, { ok: false, code: 'not-on-staging' });
-  assert.equal(called, false);
-});
-
-test('pageLogin does not read the resolved value: getCurrentMember() decides', async () => {
-  for (const resolved of [undefined, null, { data: {} }, { data: { id: STARTER_ID } }]) {
-    const login = inPage(pageLogin, {
-      location: { origin: STAGING_ORIGIN },
-      $memberstackDom: { loginMemberEmailPassword: async () => resolved },
-    });
-    assert.deepEqual(JSON.parse(JSON.stringify(await login(STAGING_ORIGIN, 'a', 'b'))), { ok: true }, JSON.stringify(resolved));
-  }
-});
-
-test('pageCurrentMemberId returns only the id', async () => {
-  const memberstack = { getCurrentMember: async () => ({ data: { id: STARTER_ID, auth: { email: 'x@example.test' } } }) };
-  const current = inPage(pageCurrentMemberId, { location: { origin: STAGING_ORIGIN }, $memberstackDom: memberstack });
-  assert.deepEqual(JSON.parse(JSON.stringify(await current(STAGING_ORIGIN))), { id: STARTER_ID });
-
-  const loggedOut = inPage(pageCurrentMemberId, {
+  const loggedOut = inPage(pageCurrentMember, {
     location: { origin: STAGING_ORIGIN },
     $memberstackDom: { getCurrentMember: async () => ({ data: null }) },
   });
-  assert.equal(await loggedOut(STAGING_ORIGIN), null);
-  assert.equal(await inPage(pageCurrentMemberId, { location: { origin: STAGING_ORIGIN } })(STAGING_ORIGIN), null);
+  assert.deepEqual(JSON.parse(JSON.stringify(await loggedOut(STAGING_ORIGIN))), { onStaging: true, ready: true, member: null });
+  const notLoaded = inPage(pageCurrentMember, { location: { origin: STAGING_ORIGIN } });
+  assert.deepEqual(JSON.parse(JSON.stringify(await notLoaded(STAGING_ORIGIN))), { onStaging: true, ready: false, member: null });
+});
+
+test('pageCurrentMember never calls Memberstack off the staging origin', async () => {
+  let called = false;
+  const current = inPage(pageCurrentMember, {
+    location: { origin: 'https://accounts.example.test' },
+    $memberstackDom: { getCurrentMember: async () => { called = true; return { data: { id: STARTER_ID } }; } },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(await current(STAGING_ORIGIN))), { onStaging: false, ready: false, member: null });
+  assert.equal(called, false);
 });
 
 function fakeDocument({ frames = [], alert = false, container = true } = {}) {
@@ -1034,30 +1300,94 @@ test('pageProbeInstalled checks for the non-enumerable probe object', () => {
   assert.equal(check(PROBE_KEY), true);
 });
 
-// --- main() without credentials or Chrome (no network, no browser) ----------
+// --- main() without saved sessions or Chrome (no network, no browser) -------
 
-test('main with no credentials exits 2 and prints env var names only', async () => {
-  const { code, lines } = await runMain([], { CHROME_PATH: '/nonexistent/chrome-for-test' });
+test('main with no saved sessions exits 2 with one setup failure per role and creates nothing', async (t) => {
+  const sessionDir = await tempDir(t);
+  const { code, lines } = await runMain([], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
   assert.equal(code, EXIT_CODES.setup);
   assert.deepEqual(lines, [
-    'FAIL setup: starter sign-in env vars: missing STAGING_STARTER_EMAIL, STAGING_STARTER_PASSWORD',
-    'FAIL setup: brand sign-in env vars: missing STAGING_BRAND_EMAIL, STAGING_BRAND_PASSWORD',
+    'PASS setup: session folder',
+    'FAIL setup: starter session: not signed in yet (run --sign-in starter)',
+    'FAIL setup: brand session: not signed in yet (run --sign-in brand)',
     'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
-    'SUMMARY 0 passed, 3 failed',
+    'SUMMARY 1 passed, 3 failed',
   ]);
-  for (const name of ALL_ENV_NAMES) assert.ok(lines.join('\n').includes(name), name);
+  assert.deepEqual(await readdir(sessionDir), []);
 });
 
-test('main never prints a credential value, even when every value is set', async () => {
-  const env = { ...FULL_ENV, [CONVERSATION_ENV]: CONVERSATION_ID, CHROME_PATH: '/nonexistent/chrome-for-test' };
+test('main refuses a session folder inside a git work tree and creates nothing there', async (t) => {
+  const root = await tempDir(t);
+  await mkdir(join(root, 'repo', '.git'), { recursive: true });
+  for (const argv of [[], ['--sign-in'], ['--forget-sessions']]) {
+    const { code, lines } = await runMain(argv, { [SESSION_DIR_ENV]: join(root, 'repo', 'sessions'), CHROME_PATH: NO_CHROME });
+    assert.equal(code, EXIT_CODES.setup, argv.join(' '));
+    assert.match(lines[0], /^FAIL setup: session folder: .* is inside a git work tree/, argv.join(' '));
+    assert.equal(lines.some((line) => / session: /.test(line) && !line.startsWith('FAIL setup: session folder')), false, argv.join(' '));
+    assert.deepEqual((await readdir(join(root, 'repo'))).sort(), ['.git'], argv.join(' '));
+  }
+});
+
+test('main with saved sessions passes setup and never prints the conversation id', async (t) => {
+  const sessionDir = await tempDir(t);
+  for (const role of ROLES) await fakeSavedSession(sessionDir, role);
+  const env = { [SESSION_DIR_ENV]: sessionDir, [CONVERSATION_ENV]: CONVERSATION_ID, CHROME_PATH: NO_CHROME };
   const { code, lines } = await runMain([], env);
   assert.equal(code, EXIT_CODES.setup);
-  const output = lines.join('\n');
-  for (const value of [...Object.values(FULL_ENV), CONVERSATION_ID]) {
-    assert.equal(output.includes(value), false, 'a sensitive value was printed');
+  assert.deepEqual(lines, [
+    `PASS setup: ${CONVERSATION_ENV}`,
+    'PASS setup: session folder',
+    'PASS setup: starter session',
+    'PASS setup: brand session',
+    'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
+    'SUMMARY 4 passed, 1 failed',
+  ]);
+  assert.equal(lines.join('\n').includes(CONVERSATION_ID), false);
+  // A full run never changes a saved profile.
+  for (const role of ROLES) {
+    assert.deepEqual((await readdir(join(sessionDir, role))).sort(), ['Local State', SESSION_MARKER].sort());
   }
-  assert.ok(lines.includes('PASS setup: starter sign-in env vars'));
-  assert.ok(lines.includes('PASS setup: brand sign-in env vars'));
+});
+
+test('main --sign-in without Chrome stops at setup and makes no session folder', async (t) => {
+  const sessionDir = await tempDir(t);
+  const { code, lines } = await runMain(['--sign-in'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.deepEqual(lines, [
+    'PASS setup: session folder',
+    'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
+    'SUMMARY 1 passed, 1 failed',
+  ]);
+  assert.deepEqual(await readdir(sessionDir), []);
+});
+
+test('main --forget-sessions prints one PASS line per role and deletes only saved sessions', async (t) => {
+  const empty = await tempDir(t);
+  const none = await runMain(['--forget-sessions'], { [SESSION_DIR_ENV]: empty });
+  assert.equal(none.code, EXIT_CODES.passed);
+  assert.deepEqual(none.lines, ['PASS starter: no saved session', 'PASS brand: no saved session', 'SUMMARY 2 passed, 0 failed']);
+
+  const sessionDir = await tempDir(t);
+  for (const role of ROLES) await fakeSavedSession(sessionDir, role);
+  await writeFile(join(sessionDir, 'keep.txt'), 'not a session');
+  const forgot = await runMain(['--forget-sessions'], { [SESSION_DIR_ENV]: sessionDir });
+  assert.equal(forgot.code, EXIT_CODES.passed);
+  assert.deepEqual(forgot.lines, ['PASS starter: saved session forgotten', 'PASS brand: saved session forgotten', 'SUMMARY 2 passed, 0 failed']);
+  assert.deepEqual(await readdir(sessionDir), ['keep.txt']);
+});
+
+test('main --forget-sessions leaves a folder it did not make and exits 2', async (t) => {
+  const sessionDir = await tempDir(t);
+  await mkdir(join(sessionDir, 'brand'));
+  await writeFile(join(sessionDir, 'brand', 'notes.txt'), 'keep me');
+  const { code, lines } = await runMain(['--forget-sessions'], { [SESSION_DIR_ENV]: sessionDir });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.deepEqual(lines, [
+    'PASS starter: no saved session',
+    'FAIL brand: saved session forgotten: the folder was not made by --sign-in, so it is left alone',
+    'SUMMARY 1 passed, 1 failed',
+  ]);
+  assert.deepEqual(await readdir(join(sessionDir, 'brand')), ['notes.txt']);
 });
 
 test('main rejects unknown arguments with exit 2', async () => {

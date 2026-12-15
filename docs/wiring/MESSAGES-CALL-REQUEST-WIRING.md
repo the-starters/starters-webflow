@@ -12,38 +12,43 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
 
 - The staging check below exists and runs. Nothing else in this guide is built
   or installed in Webflow yet.
-- The signed-in part of the check cannot run until the test credentials are in
-  HQ secrets (see [Credentials](#credentials)).
+- The signed-in part of the check needs a saved session for each role. The
+  owner makes them once with `--sign-in` (see [Saved sessions](#saved-sessions)).
 - Sections marked "Filled in by" are placeholders for later stories.
 
 ## Staging check
 
 [`scripts/staging-messages-e2e.mjs`](../../scripts/staging-messages-e2e.mjs)
-signs in the Memberstack test Starter and test Brand on staging, opens the same
-two-person conversation in `/messages` for each, and prints one line per check.
-Run it before and after every change to `/messages`.
+reuses saved Memberstack sessions for the test Starter and the test Brand on
+staging, opens the same two-person conversation in `/messages` for each, and
+prints one line per check. Run it before and after every change to `/messages`.
 
 It is a Node script with no dependencies. It drives system Google Chrome over
-the Chrome DevTools Protocol, headless, with a throwaway profile that it
-deletes on exit. It only ever opens `https://the-starters-3-0.webflow.io` and
-refuses any other host.
+the Chrome DevTools Protocol. It only ever opens
+`https://the-starters-3-0.webflow.io` and refuses any other host. It never
+reads, stores, or handles a password.
 
 ### Run it
 
 From the repository root:
 
 ```sh
-# Full check (needs the four credential env vars)
-hq secrets exec --company the-starters \
-  --only STAGING_STARTER_EMAIL,STAGING_STARTER_PASSWORD,STAGING_BRAND_EMAIL,STAGING_BRAND_PASSWORD \
-  -- node scripts/staging-messages-e2e.mjs
-node --env-file=../staging-qa/.env scripts/staging-messages-e2e.mjs
+# Once, by hand: a Chrome window opens for each role and you sign in
+node scripts/staging-messages-e2e.mjs --sign-in            # Starter, then Brand
+node scripts/staging-messages-e2e.mjs --sign-in starter    # one role only
+node scripts/staging-messages-e2e.mjs --sign-in brand
 
-# Canary only: one GET of /messages, no browser, no credentials
+# Full check, headless, with the saved sessions
+node scripts/staging-messages-e2e.mjs
+
+# Canary only: one GET of /messages, no browser, no sign-in
 node scripts/staging-messages-e2e.mjs --canary-only
 
 # Smoke: proves the browser driver works on this machine, logged out
 node scripts/staging-messages-e2e.mjs --smoke
+
+# Delete both saved sessions
+node scripts/staging-messages-e2e.mjs --forget-sessions
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -53,37 +58,61 @@ node --test scripts/staging-messages-e2e.test.mjs
 
 | Variable | Use |
 | --- | --- |
-| `STAGING_STARTER_EMAIL`, `STAGING_STARTER_PASSWORD` | The Memberstack test Starter. |
-| `STAGING_BRAND_EMAIL`, `STAGING_BRAND_PASSWORD` | The Memberstack test Brand. |
+| `STAGING_SESSION_DIR` | Optional. Where saved sessions live. Default `~/.starters-staging-qa/messages-sessions`. Refused inside a git work tree. |
 | `STAGING_MESSAGES_CONVERSATION_ID` | Optional. Both roles open `/messages?conversation=<id>`. When unset, each role opens `/messages?with=<the other role's member id>`, read at run time and kept in memory only. |
 | `CHROME_PATH` | Optional. Overrides `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. |
 
-### Credentials
+### Saved sessions
 
-The four credential values are not in HQ secrets yet (checked 2026-12-14). Add
-them to the-starters' HQ secrets, or to `../staging-qa/.env` outside git. Never
-commit them or paste them into chat.
+There are no passwords anywhere. The owner signs in once by hand and the
+script keeps each role's Chrome profile.
 
-The route guard only lets `talent` and `brand-paid` members into `/messages`.
-The test Starter needs a Talent plan and the test Brand a paid Brand plan.
+- `--sign-in` opens a visible Chrome window on staging `/login` and prints
+  which account to use. Sign in through Memberstack as usual. The script waits
+  up to 10 minutes per role, then closes Chrome and prints
+  `PASS <role>: signed in and session saved`. If the window is closed or 10
+  minutes pass, that role fails, a folder made by that run is removed, and the
+  next role does not start.
+- Sign in as a **Talent** Starter and a **paid Brand**. The `/messages` route
+  guard only admits `talent` and `brand-paid` members. Any other account fails
+  with `FAIL <role>: signed-in account is not a ...` and that role's saved
+  profile is deleted, so the next try starts clean.
+- Each role has its own folder, `<session dir>/starter` and
+  `<session dir>/brand`, with mode `0700`. They stay on this Mac. The script
+  refuses a session folder inside a git work tree, so a session can never be
+  committed. It never prints what a folder holds.
+- A full run uses the saved folders in headless Chrome and never deletes or
+  rewrites them. Chrome itself may update them.
+- How long a session lasts is up to Memberstack and is not known. When one
+  expires, the full run prints
+  `FAIL <role>: signed in: saved session expired (run --sign-in <role>)`.
+- `--sign-in` reuses a folder it made before. To switch accounts, run
+  `--forget-sessions` first.
+- `--forget-sessions` deletes both saved folders and nothing else. It only
+  deletes a folder that `--sign-in` made.
+- Quit any Chrome that has a saved session open before a run. The script
+  refuses a session another Chrome is using.
 
 ### Checks
 
-A full run goes in this order: setup, canary, Chrome, sign both roles in (each
-in its own browser context), Starter `/messages`, Brand `/messages`, then the
-cross-role check. Each wait is about 30 s. The whole run stops after 6 minutes.
+A full run goes in this order: setup, canary, Starter signed in, Brand signed
+in, Starter `/messages`, Brand `/messages`, then the cross-role check. Each
+role gets its own headless Chrome on its saved session, and only one Chrome is
+open at a time. Two open at once left Chrome's crash handler running after the
+run. Each wait is about 30 s. The whole run stops after 6 minutes. `--sign-in`
+waits up to 10 minutes per role instead.
 
 | Check | Passes when |
 | --- | --- |
-| `setup: starter sign-in env vars`, `setup: brand sign-in env vars` | Both env vars for that role are set. A failure names only the missing variables. |
-| `setup: Starter and Brand are different accounts` | The two emails differ. Printed only when both are set. |
 | `setup: STAGING_MESSAGES_CONVERSATION_ID` | The id has a valid TalkJS shape. Printed only when the variable is set. |
+| `setup: session folder` | The session folder is outside any git work tree. |
+| `setup: starter session`, `setup: brand session` | That role's folder exists, was made by `--sign-in`, and no other Chrome has it open. With no folder it fails with `not signed in yet (run --sign-in <role>)`. |
 | `setup: Chrome found` | The Chrome binary exists and is executable. |
 | `canary: GET /messages returns 200` | A plain GET (redirects not followed, like `curl -sS`) returns 200. |
 | `canary: /messages has no "Page not found"` | The HTML does not contain that text. |
 | `canary: /messages has no "Application error"` | The HTML does not contain that text. |
-| `setup: Chrome started with DevTools` | Headless Chrome started and the DevTools connection opened. |
-| `<role>: signed in` | `$memberstackDom.loginMemberEmailPassword` did not throw on `/login`, and then `getCurrentMember()` returns a member. A thrown error fails with Memberstack's short error code only. |
+| `setup: starter Chrome started with DevTools`, `setup: brand Chrome started with DevTools` | Headless Chrome started on that role's saved session and the DevTools connection opened. Printed once per role, before its signed-in check. |
+| `<role>: signed in` | On `/login`, `getCurrentMember()` returns a member whose plans fit the role (Talent for the Starter, paid Brand for the Brand). No member means the saved session expired. |
 | `<role>: TalkJS inbox mounted` | `inbox.mount(#talkjs-container)` resolved, the container holds an iframe from `talkjs.com`, and the page's `role="alert"` failure notice is absent. |
 | `<role>: conversation authorized` | `StartersTalkJsSessionOwner.authorizeConversation` (Xano `talkjs/conversation/v3`) returned a conversation id. With `STAGING_MESSAGES_CONVERSATION_ID` set, it must be that id. |
 | `<role>: shared conversation selected` | The page called `inbox.select()` with the authorized id, the call did not reject, and the inbox's latest `onConversationSelected` event names that id. The event alone is not enough: TalkJS may already show the shared conversation as the most recent one. |
@@ -105,9 +134,11 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 
 | Mode | What it does | Checks |
 | --- | --- | --- |
-| (none) | The full check above. | All of the above. |
-| `--canary-only` | One GET of `/messages`. No credentials, no browser. For HQ's regression watch. | The three `canary:` checks. |
-| `--smoke` | Opens `/messages` logged out in Chrome with the probe installed. | `setup: Chrome found`, `setup: Chrome started with DevTools`, `smoke: logged-out /messages lands on /login`, `smoke: login next points back to /messages`, `smoke: test probe installs in the page`. |
+| (none) | The full check above, with the saved sessions. | All of the above. |
+| `--sign-in [starter\|brand]` | Opens a visible Chrome window per role for a person to sign in by hand, then saves that role's session. No role means Starter, then Brand. Stops at the first failure. | `setup: session folder`, `setup: Chrome found`, `setup: <role> Chrome started with DevTools`, `<role>: signed in and session saved`. |
+| `--canary-only` | One GET of `/messages`. No sign-in, no browser. For HQ's regression watch. | The three `canary:` checks. |
+| `--smoke` | Opens `/messages` logged out in Chrome, on a throwaway profile, with the probe installed. | `setup: Chrome found`, `setup: Chrome started with DevTools`, `smoke: logged-out /messages lands on /login`, `smoke: login next points back to /messages`, `smoke: test probe installs in the page`. |
+| `--forget-sessions` | Deletes both saved session folders. | `<role>: saved session forgotten`, or `<role>: no saved session`. |
 
 ### Output and exit codes
 
@@ -118,32 +149,34 @@ then one `SUMMARY <n> passed, <m> failed` line.
 | --- | --- |
 | `0` | Every check passed. |
 | `1` | A check failed. |
-| `2` | Setup missing: credentials, Chrome, or a bad argument. |
+| `2` | Setup missing: no saved session, a session folder inside git, Chrome, or a bad argument. |
 
 Every printed name and reason first has every sensitive value the script holds
-replaced (emails, passwords, member ids, conversation ids, raw and
-URL-encoded), then goes through a regex pass for member ids, emails, JWTs and
-long token-like strings. An unexpected crash prints one redacted
-`FAIL run: <reason>` line instead of Node's stack trace, closes Chrome and
-deletes the profile.
+replaced (member ids and conversation ids, raw and URL-encoded), then goes
+through a regex pass for member ids, emails, JWTs and long token-like strings.
+The session folder path is not secret and may be printed. An unexpected crash
+prints one redacted `FAIL run: <reason>` line instead of Node's stack trace and
+closes Chrome with `Browser.close` before any kill. It deletes only throwaway
+profiles, never a saved session.
 
 ### What it never does
 
-- Print member ids, emails, passwords, tokens, conversation ids, page console
-  text, network bodies, or message text.
-- Put credentials into page source. They reach the page only as
-  `Runtime.callFunctionOn` arguments, and only on the staging origin.
+- Read, store, or handle a password.
+- Print member ids, emails, names, plan ids, tokens, conversation ids, page
+  console text, network bodies, message text, or what a session folder holds.
+- Read Memberstack anywhere but the staging origin. From the member it keeps
+  only the id and each plan's id and status.
 - Type into the TalkJS composer or send a message, DM, or notification.
 - Open any host other than `the-starters-3-0.webflow.io`, or touch production.
 - Create Memberstack accounts.
 
 ### What it can change on staging
 
-A run does what a member visit does. Each test member signs in to Memberstack,
-gets a TalkJS session token from Xano, and TalkJS marks the open conversation
-read for them. Without `STAGING_MESSAGES_CONVERSATION_ID`, the `?with=` link can
-make Xano provision the two-person conversation between the two test members
-the first time. No message is sent.
+A run does what a member visit does. Each test member's saved Memberstack
+session is used, it gets a TalkJS session token from Xano, and TalkJS marks the
+open conversation read for them. Without `STAGING_MESSAGES_CONVERSATION_ID`,
+the `?with=` link can make Xano provision the two-person conversation between
+the two test members the first time. No message is sent.
 
 ### Staging loads `@latest`
 
@@ -163,6 +196,13 @@ semver tag and an `@latest` purge first.
 | 2026-12-14 | Full, no credentials | Two setup failures naming only the env vars, exit 2. |
 | 2026-12-14 | Full, through `hq secrets exec --only ...` | Did not start: `Secret not found` for `STAGING_STARTER_EMAIL`. |
 | 2026-12-14 | `curl -sS .../messages` | 200, no "Page not found", no "Application error", `talkjs-container` present. |
+| 2026-12-15 | Passwords removed; sign-in-once build: `--canary-only` | 3 passed, exit 0. |
+| 2026-12-15 | `--smoke` | 5 passed, exit 0. |
+| 2026-12-15 | Full, `STAGING_SESSION_DIR` an empty temp folder | `not signed in yet` setup failure for each role, exit 2. |
+| 2026-12-15 | Full, `STAGING_SESSION_DIR` inside this repo | `setup: session folder` refused (inside a git work tree), exit 2. |
+| 2026-12-15 | Full, two never-signed-in profiles marked as sessions | Both Chromes started; each role `saved session expired (run --sign-in <role>)`; the rest `not run`; profiles kept, exit 1. |
+| 2026-12-15 | `--forget-sessions` on an empty folder, then on the two profiles above | 2 passed each time, exit 0; the profiles were deleted. |
+| 2026-12-15 | `--sign-in` | Not run yet. It needs the owner at the Chrome window. |
 
 ## Hand-off contract and adapter
 
