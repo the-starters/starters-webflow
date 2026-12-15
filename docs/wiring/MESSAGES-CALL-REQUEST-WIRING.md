@@ -16,6 +16,10 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   tested (US-002), but `/messages` does not load the adapter yet. Client mode
   is proven live: `--send-test-card` sent one card on 2026-12-15 and both roles
   read it back with `call_request` custom data (22 of 22).
+- The Xano endpoint that reads the agreed call time exists on staging
+  (US-003) and passes live: 25 of 26 test chats, median 1.6 s, and the
+  `--read-time` check (21 of 21). No page calls it yet; see
+  [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15; thestarters.com still loads releases (see
   [How staging loads Messages](#how-staging-loads-messages)).
@@ -36,7 +40,9 @@ the Chrome DevTools Protocol. It only ever opens
 `https://the-starters-3-0.webflow.io` and refuses any other host. It never
 reads, stores, or handles a password. It sends no message, except in
 `--send-test-card`, which sends one call request card and runs only with the
-owner's go (see [Live send check](#live-send-check-owner-go-needed)).
+owner's go (see [Live send check](#live-send-check-owner-go-needed)), and
+`--seed-thursday-5pm`, which sends the two owner-approved chat messages once
+(see [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once)).
 
 ### Run it
 
@@ -68,6 +74,17 @@ node scripts/staging-messages-e2e.mjs --sign-in brand
 # Owner's go only: the full check, then SENDS ONE call request card
 # (US-002 e2e test 1; see "Live send check" below)
 node scripts/staging-messages-e2e.mjs --send-test-card
+
+# The full check, then the Xano read-time endpoint from the Starter's page
+# (US-003; sends no message, may make one OpenAI call on Xano)
+node scripts/staging-messages-e2e.mjs --read-time
+
+# Owner-approved, once: the full check, then SENDS TWO chat messages (the
+# Starter asks for Thursday at 5pm, the Brand accepts); then the read-time
+# check that the AI reads it as agreed for the coming Thursday 17:00.
+# See "Thursday 5pm live scenario" below.
+node scripts/staging-messages-e2e.mjs --seed-thursday-5pm
+node scripts/staging-messages-e2e.mjs --read-time --expect-thursday-5pm
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -167,11 +184,16 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--smoke` | Opens `/messages` logged out in Chrome, on a throwaway profile, with the probe installed. | `setup: Chrome found`, `setup: Chrome started with DevTools`, `smoke: logged-out /messages lands on /login`, `smoke: login next points back to /messages`, `smoke: test probe installs in the page`. |
 | `--forget-sessions [starter\|brand]` | Deletes that role's saved session folder. No role means both. | `<role>: saved session forgotten`, or `<role>: no saved session`. |
 | `--send-test-card` | Owner's go only. The full check, then sends one call request card as the test Starter and reads it back for both roles. See [Live send check](#live-send-check-owner-go-needed). | All of the full check, plus `setup: call request adapter source`, `starter: test card sent`, `starter: test card shows with call_request custom data`, `brand: test card shows with call_request custom data`. |
+| `--read-time` | The full check, then, in the Starter's page with its own Xano bearer, calls the US-003 read-time endpoint for the shared conversation twice and for a made-up conversation id once. Sends no message. The first call may make one OpenAI call on Xano and add one `call_time_read` row. See [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time). | All of the full check, plus `starter: read-time answers 200 with a valid status for the shared conversation`, `starter: read-time answers again from the cache` (same status and start time), `starter: read-time refuses a made-up conversation with 403`. |
+| `--read-time --expect-thursday-5pm` | `--read-time`, plus: before the calls, reads when the Starter's Thursday seed message was sent; the two shared-conversation calls send the page's timezone as both `starter_tz` and `brand_tz`; and the first answer must be `agreed` for the coming Thursday 17:00. Sends no message. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of `--read-time`, plus `starter: the Thursday seed messages are in the conversation` and `starter: read-time answers agreed for the coming Thursday 5pm`. |
+| `--seed-thursday-5pm` | Owner-approved, once. The full check, then sends two chat messages: the test Starter's question, then the test Brand's reply, each read back. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of the full check, plus `starter: Thursday seed message sent`, `starter: Thursday seed message shows in the conversation`, `brand: the Starter's Thursday seed message shows for the Brand`, `brand: Thursday seed message sent`, `brand: Thursday seed message shows in the conversation`. |
 
 ### Output and exit codes
 
 Each check prints exactly `PASS <check>` or `FAIL <check>: <short reason>`,
-then one `SUMMARY <n> passed, <m> failed` line. `--sign-in` also prints one
+then one `SUMMARY <n> passed, <m> failed` line. The `--read-time` PASS lines
+end with the answer's kind in brackets, for example `(none)` or
+`(agreed, cached)`. `--sign-in` also prints one
 line per role saying which account to sign in with.
 
 | Exit code | Meaning |
@@ -181,8 +203,9 @@ line per role saying which account to sign in with.
 | `2` | Setup missing: no saved session, a session folder inside git, Chrome, or a bad argument. |
 
 Every printed name and reason first has every sensitive value the script holds
-replaced (member ids, conversation ids and, in `--send-test-card`, the card's
-`requestId`, raw and URL-encoded), then goes
+replaced (member ids, conversation ids, in `--send-test-card` the card's
+`requestId`, and in `--seed-thursday-5pm` the sent message ids, raw and
+URL-encoded), then goes
 through a regex pass for member ids, emails, JWTs and long token-like strings.
 The session folder path is not secret and may be printed. An unexpected crash
 prints one redacted `FAIL run: <reason>` line instead of Node's stack trace and
@@ -197,8 +220,9 @@ profiles, never a saved session.
 - Read Memberstack anywhere but the staging origin. From the member it keeps
   only the id and each plan's id and status.
 - Type into the TalkJS composer or send a message, DM, or notification. The
-  one exception is `--send-test-card`, which sends exactly one call request
-  card through the adapter, never through the composer.
+  two exceptions are `--send-test-card`, which sends exactly one call request
+  card through the adapter, and `--seed-thursday-5pm`, which sends the two
+  owner-approved chat messages; neither uses the composer.
 - Open any host other than `the-starters-3-0.webflow.io`, or touch production.
 - Create Memberstack accounts.
 
@@ -209,7 +233,10 @@ session is used, it gets a TalkJS session token from Xano, and TalkJS marks the
 open conversation read for them. Without `STAGING_MESSAGES_CONVERSATION_ID`,
 the `?with=` link can make Xano provision the two-person conversation between
 the two test members the first time. No message is sent, except the one card
-`--send-test-card` sends.
+`--send-test-card` sends and the two chat messages `--seed-thursday-5pm`
+sends. `--read-time` also asks Xano to read the shared
+conversation's time: that can make one OpenAI call and add one row to Xano's
+`call_time_read` table (a repeat run with no new message is served from it).
 
 ### How staging loads Messages
 
@@ -271,6 +298,10 @@ Live runs on staging with the owner, 2026-12-15:
 | Staging switch published (owner's go) | Staging served the switch. Run for each host, it picks `@main` on the staging site and `@latest` on thestarters.com and www.thestarters.com. Full check afterwards: 18 passed, exit 0. The live page was unchanged. |
 | US-002 review, after adding `--send-test-card` (not run): `--canary-only`, full | 3 and 18 passed, exit 0 each. No checker Chrome left running. No message sent. |
 | `--send-test-card` (owner's go) | 22 passed, 0 failed, exit 0. One card sent as the test Starter; the Starter and the Brand both read it back as the newest card with `type` `call_request` and `status` `open`. |
+| US-003 `--read-time` | 21 passed, 0 failed, exit 0. The shared conversation answered `none` (no chat message to read; the test card is skipped), the second call was cached, the made-up conversation got 403. One OpenAI call on Xano, no message sent. |
+| US-003 review, after adding `--seed-thursday-5pm` and `--expect-thursday-5pm` (neither run): `--canary-only`, full, `--read-time` | 3, 18 and 21 passed, exit 0 each. `--read-time` answered `none` from the cache both times, so no OpenAI call. No checker Chrome left running. No message sent. |
+| `--seed-thursday-5pm` (owner's go, once) | 23 passed, 0 failed, exit 0. The Starter's and the Brand's messages were each sent once from their own page and show for both people. |
+| `--read-time --expect-thursday-5pm` | 23 passed, 0 failed, exit 0. `agreed` for the coming Thursday 17:00 in the Starter's timezone, then the same answer from the cache; made-up conversation 403. |
 
 ## Hand-off contract and adapter
 
@@ -365,7 +396,92 @@ or message text.
 
 ## Xano endpoint: agreed call time
 
-Filled in by US-003.
+The AI reads the agreed call time on the server, so no AI key lives in the
+browser. The Starter's page posts the open conversation id and both
+timezones to `talkjs/call-request/read-time/v3` with its Xano bearer; Xano
+reads the last 12 chat messages from the TalkJS TEST app, asks GPT-6 Luna
+with the staging test's prompt, and answers `agreed`, `proposed` or `none`
+with the start time. One answer per conversation and newest message is
+cached, and OpenAI reads stop at 2,000 a day.
+
+- **Status:** built and live on staging since 2026-12-15, in a new Xano group
+  ("Call Request AI (staging)") apart from JP's booking group. Locked to
+  test members on the staging site. 25 of 26 test chats right through the
+  endpoint, median 1.6 s. No page calls it yet; US-004 does.
+- **Contract** (what US-004 sends and gets back, statuses, reason codes,
+  errors): [`v3/call-request-ai-contract.md`](../../v3/call-request-ai-contract.md).
+- **Xano guide** (where it lives, the lock, the cache, the cap, the eval
+  endpoint and key, the kill switch, the owner's OpenAI key and budget steps,
+  how to run the checks): [MESSAGES-CALL-REQUEST-XANO.md](MESSAGES-CALL-REQUEST-XANO.md).
+- **Staging check:** `node scripts/staging-messages-e2e.mjs --read-time` (see
+  [Modes](#modes)).
+
+### Thursday 5pm live scenario (owner-approved, once)
+
+The live proof that the AI reads an agreed time from a real staging chat. On
+2026-12-15 the owner approved sending exactly two chat messages, once, in the
+shared staging test conversation:
+
+1. As the test Starter: `Does Thursday at 5pm work for a call?`
+2. As the test Brand: `Yes, Thursday 5pm works for me.`
+
+Run the two commands one after the other, with no other `--read-time` run
+between them, and on the same day (an agreed time that has passed reads as
+`none`):
+
+```sh
+node scripts/staging-messages-e2e.mjs --seed-thursday-5pm
+node scripts/staging-messages-e2e.mjs --read-time --expect-thursday-5pm
+```
+
+**`--seed-thursday-5pm`** runs the full check unchanged, then:
+
+1. In the Starter's headless Chrome, still on the shared conversation, it
+   sends message 1 through the page's own TalkJS session (the session owner's
+   same-member path the adapter uses in client mode, so no new session), and
+   reads it back as the Starter's own message (`starter: Thursday seed
+   message sent`, `starter: Thursday seed message shows in the conversation`).
+2. In the Brand's Chrome, on the same conversation, it first checks the
+   Brand can see message 1 from the other person (`brand: the Starter's
+   Thursday seed message shows for the Brand`), then sends message 2 the same
+   way and reads it back as the Brand's own message, newer than message 1
+   (`brand: Thursday seed message sent`, `brand: Thursday seed message shows
+   in the conversation`).
+
+Each send happens once: it is never retried, the page refuses a second one,
+and the Brand only answers once the Starter's message was sent and read back
+this run. Before sending, the page reads the conversation and refuses
+(`already_seeded`) if either seed message is already there, so a second run
+sends nothing. Only the exact flag selects this mode. It runs only on the
+staging origin and in the top frame. It prints `PASS`/`FAIL` lines only and
+never prints message text or ids. **TalkJS may email or notify either test
+member.** The messages stay in the conversation; this mode cannot delete them.
+If a send fails with a timeout, the message may still have been sent: look at
+the conversation before running again.
+
+**`--read-time --expect-thursday-5pm`** runs `--read-time` with three more
+rules:
+
+- Before the endpoint calls, the Starter's page reads the conversation: the
+  Starter's message must be there from the Starter and the Brand's reply from
+  the Brand, after it (`starter: the Thursday seed messages are in the
+  conversation`). This gives the Starter message's send time.
+- The two shared-conversation calls send the page's timezone as both
+  `starter_tz` and `brand_tz`. Both test members' pages run in Chrome on this
+  machine, so that is the Brand's real timezone here, and the Brand's
+  "Thursday 5pm" means the same clock time as the Starter's.
+- `starter: read-time answers agreed for the coming Thursday 5pm`: the first
+  answer must be `agreed`, and its `start_utc` must equal 17:00 on the
+  coming Thursday in the Starter page's timezone. The second call must still
+  come back cached with the same status and start time.
+
+**The date rule.** Take the time the Starter's message was sent, on the
+Starter's wall clock. Sent Friday to Wednesday: the first Thursday after it.
+Sent on a Thursday before 17:00: that same Thursday. Sent on a Thursday at
+17:00 or later: the Thursday a week later. The expected start is 17:00 on that
+day in the Starter's timezone, converted to UTC with that day's offset
+(`comingThursday5pmUtc` in the script; unit tested across DST changes and the
+new year). A miss prints only how many hours off the answer was.
 
 ## Starter action row and time picker
 

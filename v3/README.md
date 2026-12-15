@@ -5411,6 +5411,17 @@ not loaded by `/messages` yet; status and the live send check are in the
 node --test v3/call-request-adapter.test.js
 ```
 
+### Call request AI time reading
+
+The Starter row reads the call time the two people agreed on from the Xano
+endpoint `talkjs/call-request/read-time/v3` (US-003), so no AI key is in the
+browser. The request, the `agreed` / `proposed` / `none` answer, the reason
+codes and the errors are in the
+[AI contract](call-request-ai-contract.md). The Xano side, its lock, cache,
+daily cap and kill switch are in the
+[Xano guide](../docs/wiring/MESSAGES-CALL-REQUEST-XANO.md). Staging only, and
+no page calls it yet.
+
 ### CS-17 backend release prerequisite
 
 The prepared shared-cancellation endpoint5760 and dependencies2098/2099 are

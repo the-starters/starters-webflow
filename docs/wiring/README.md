@@ -67,7 +67,7 @@ explain how source changes reach Webflow.
 
 ### Messages
 
-- [Messages call request](MESSAGES-CALL-REQUEST-WIRING.md) — call request front end in `/messages`, starting with the staging check for the test Starter and Brand. Its [hand-off contract](MESSAGES-CALL-REQUEST-CONTRACT.md) is what JP's booking backend builds against.
+- [Messages call request](MESSAGES-CALL-REQUEST-WIRING.md) — call request front end in `/messages`, starting with the staging check for the test Starter and Brand. Its [hand-off contract](MESSAGES-CALL-REQUEST-CONTRACT.md) is what JP's booking backend builds against. The [Xano AI time reader](MESSAGES-CALL-REQUEST-XANO.md) reads the agreed call time on the server; the page calls it through the [AI contract](../../v3/call-request-ai-contract.md).
 
 ### Search and shared rendering
 
