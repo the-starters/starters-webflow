@@ -332,6 +332,7 @@ test('a focus before the connected signal keeps the watcher, so a Paid call prob
   focus()
   await settle()
   assert.equal(channel.closed, false)
+  page.storage.set('starters-paid-call-keep:mem_onb03', JSON.stringify({ v: 1, at: Date.now() - 1000, intent: { title: 'Growth audit', price_cents: 25000, duration_minutes: 60 } }))
   channel.onmessage({ data: { type: 'calendar-connected', memberId: 'mem_onb03', reason: 'paid-not-restored' } })
   await settle()
   assert.equal(channel.closed, true)

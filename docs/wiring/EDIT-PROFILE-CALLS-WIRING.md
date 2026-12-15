@@ -13,8 +13,13 @@ release marker (see "Release marker (go-live)").
 #12047 puts back only the Free call. Connect, Switch and Disconnect read the active Paid call
 (`starter/paid-call-settings/get/v3`) before the delete and create it again (`upsert/v3`, key
 `paid-call-calendar-transition:*`, `expected_revision: 0`) after #12047. A failed read stops before the delete.
-A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off; the return
-signal then has `reason: 'paid-not-restored'`. Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
+The terms
+(title, price, length) also stay in localStorage `starters-paid-call-keep:<member>` for up to one hour, until the
+call is on again or the Starter saves or turns off Paid. So a timeout, a failed step or a closed pop-up is finished
+by the first tab, the next Edit Profile load or the next calendar change. A Stripe status older than 24 h is read
+again first (`stripe_connect/status/v3`), because fn 280 takes a Paid call with an old status off the public
+profile. A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off
+(signal `reason: 'paid-not-restored'`, or `paidKept: false` on a failed connect). Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
 `edit-profile-calls.js` with the same tag: an older file on either side works but does not keep the Paid call.
 
 ## Status
@@ -95,7 +100,8 @@ Already authored:
    hours and the Free switch so the platform calendar comes back (#12047 runs once more if it fails). A 400
    "resolve pending and upcoming calls" keeps Google and shows "You have Requested or Confirmed calls…".
    The page never leaves; an authored `href` is not followed. After the grant is removed, the hours, Free and
-   Paid settings are read again, so a paid call that ended with the Google calendar shows as off.
+   Paid settings are read again. The paid call is created again on the platform calendar; if that fails it
+   shows as off with a message.
 8. `[data-call-settings-output="status"]` — one short text element in each of the Free and Paid rows. It
    shows "Saved.", the blocker reason (for example "connect Stripe on your dashboard first") or the error.
    A Stripe reason (not linked, or charges off) also gets a script-made link

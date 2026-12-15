@@ -297,6 +297,8 @@
       root.setAttribute('data-edit-calls-state', 'loading')
       try {
         const id = await controller.memberId()
+        // A calendar change that stopped halfway can have left the Paid call off.
+        await controller.recoverPaidCall().catch(function (error) { warn('paid call recovery failed', error && error.message) })
         const results = await Promise.all([controller.post(STARTER_PATH, { member_id: id }), readFree(), readPaid()])
         const starter = results[0] || {}
         free = results[1]
@@ -466,6 +468,7 @@
             const canonical = await readPaid()
             if (activeService(canonical, 'paid-call')) throw new Error('paid-call service stayed active after disable')
             paid = canonical
+            await controller.forgetPaidCall()
             return setRow('paid', 'saved', COPY.paidOff)
           }
           const titleInput = field('paid', 'title')
@@ -499,6 +502,7 @@
             throw new Error('paid-call settings did not match the readback')
           }
           paid = canonical
+          await controller.forgetPaidCall()
           setRow('paid', 'saved', COPY.saved)
         } catch (error) {
           warn('paid call save failed', error && error.message)
@@ -521,7 +525,9 @@
       if (retryPaid) syncPaid()
     }
 
-    async function afterConnect() {
+    // After a Google pop-up: read the new services. paidKept false = the Paid
+    // call could not be put back, so do not save it again at once.
+    async function afterConnect(result) {
       if (!loaded) return
       try {
         const results = await Promise.all([readFree(), readPaid()])
@@ -531,6 +537,7 @@
         warn('settings read after connect failed', error && error.message)
         return
       }
+      if (result && result.paidKept === false) return setRow('paid', 'error', COPY.paidFailed)
       retryBlocked()
     }
 
@@ -756,11 +763,9 @@
         // grants/delete/v3 can end services on the Google calendar: show what
         // the server has now (load() reads the hours, Free and Paid again).
         // A refused Disconnect changed nothing, so its message stays.
-        // The connect made new services on the new calendar. Read them again; a
-        // Paid switch that is on without a service saves once more and its row
-        // shows the reason if that fails.
-        afterConnect: afterConnect,
         afterDisconnect: function (result) { return result && result.removed ? load() : null },
+        // A Google pop-up ended: the new calendar has new services.
+        afterConnect,
       })
       // This page is the Google pop-up return: the shared module finishes it.
       if (controller.setupGoogle()) return 'google-return'

@@ -8,8 +8,13 @@
 #12047 puts back only the Free call. Connect, Switch and Disconnect read the active Paid call
 (`starter/paid-call-settings/get/v3`) before the delete and create it again (`upsert/v3`, key
 `paid-call-calendar-transition:*`, `expected_revision: 0`) after #12047. A failed read stops before the delete.
-A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off; the return
-signal then has `reason: 'paid-not-restored'`. Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
+The terms
+(title, price, length) also stay in localStorage `starters-paid-call-keep:<member>` for up to one hour, until the
+call is on again or the Starter saves or turns off Paid. So a timeout, a failed step or a closed pop-up is finished
+by the first tab, the next Edit Profile load or the next calendar change. A Stripe status older than 24 h is read
+again first (`stripe_connect/status/v3`), because fn 280 takes a Paid call with an old status off the public
+profile. A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off
+(signal `reason: 'paid-not-restored'`, or `paidKept: false` on a failed connect). Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
 `edit-profile-calls.js` with the same tag: an older file on either side works but does not keep the Paid call.
 
 ## Build Profile context (JP 2026-11-12: 1a + 2a)

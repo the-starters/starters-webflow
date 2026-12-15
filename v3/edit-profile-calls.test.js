@@ -949,8 +949,8 @@ test('Disconnect asks to confirm, removes the Google grant, makes the platform c
 test('Disconnect: a Paid call that cannot be put back shows off and says so', async () => {
   const page = await ready({ starter: googleStarter(), paid: { services: [paidService()], readiness: { ...READY } }, fail: { [PAID_UPSERT]: 500 } })
   page.disconnect.click()
-  await page.tick()
-  assert.equal(page.writesTo(PAID_UPSERT).length, 2)
+  for (let i = 0; i < 4; i++) await page.tick()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 3, 'two tries, then one when the settings are read again')
   assert.equal(page.paidToggle.checked, false)
   const line = page.root.querySelector('[data-calls-step-output="calendar-error"]') || page.error
   assert.match(line.textContent, /couldn’t turn your paid call back on/)
@@ -963,6 +963,45 @@ test('Disconnect: if the Paid call cannot be read, Google stays', async () => {
   await page.tick()
   assert.equal(page.writesTo(DELETE).length, 0)
   assert.equal(page.server.starter.nylas_grant_id, 'grant-g1')
+})
+
+const KEEP = 'starters-paid-call-keep:mem_edit1'
+const kept = (duration = 60) => JSON.stringify({ v: 1, at: Date.now() - 1000, intent: { title: 'Growth audit', price_cents: 25000, duration_minutes: duration } })
+
+test('a Google pop-up closed halfway: the page puts the Paid call back without a signal', async () => {
+  const page = await ready({ paid: { services: [paidService()], readiness: { ...READY } } })
+  let poll = null
+  page.win.setInterval = (fn) => { poll = fn; return 1 }
+  page.connect.click()
+  await page.tick()
+  page.server.starter = googleStarter()
+  page.server.paid.services = []
+  page.storage.set(KEEP, kept(30))
+  page.tab.closed = true
+  poll()
+  await page.tick()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 1)
+  assert.equal(page.server.paid.services[0].duration, 30)
+})
+
+test('a Paid call left off by an earlier calendar change comes back when the page loads', async () => {
+  const page = makePage({ starter: googleStarter() })
+  page.storage.set(KEEP, kept(30))
+  assert.equal(await page.controller.mount(), 'ready')
+  assert.equal(page.server.paid.services[0].duration, 30)
+  assert.equal(page.paidToggle.checked, true)
+  assert.equal(page.storage.has(KEEP), false)
+})
+
+test('a failed recovery does not stop the page, and turning Paid off forgets the kept terms', async () => {
+  const page = makePage({ starter: googleStarter(), fail: { [PAID_UPSERT]: 500 } })
+  page.storage.set(KEEP, kept())
+  assert.equal(await page.controller.mount(), 'ready')
+  assert.equal(page.storage.has(KEEP), true)
+  page.server.paid.services = [paidService()]
+  page.paidToggle.checked = false
+  await page.controller.syncPaid()
+  assert.equal(page.storage.has(KEEP), false)
 })
 
 async function connectReturn(page, reason) {
@@ -986,13 +1025,15 @@ test('Google connected: the settings are read again and a kept Paid call is not 
   assert.equal(page.writesTo(PAID_UPSERT).length, 0)
 })
 
-test('Google connected but the Paid call was not put back: the page saves it from its own fields', async () => {
+test('Google connected but the Paid call was not put back: the page puts it back with its own length', async () => {
   const page = await ready({ paid: { services: [paidService()], readiness: { ...READY } } })
   const signal = await connectReturn(page, 'paid-not-restored')
   page.server.paid.services = []
+  page.storage.set(KEEP, kept(30))
   await signal()
   assert.equal(page.writesTo(PAID_UPSERT).length, 1)
-  assert.equal(page.server.paid.services.length, 1)
+  assert.equal(page.server.paid.services[0].duration, 30)
+  assert.equal(page.storage.has(KEEP), false)
   assert.equal(page.paidToggle.checked, true)
 })
 
