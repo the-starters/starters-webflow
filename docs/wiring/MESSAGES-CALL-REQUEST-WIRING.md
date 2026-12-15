@@ -342,6 +342,7 @@ Live runs on staging with the owner, 2026-12-15:
 | US-004 review: `--canary-only`, full, `--local-code --call-request-row` | 3, 18 and 29 passed, exit 0 each. The row check ran the review's code (the host is now checked before the plan, and the loader cannot throw): TalkJS panel, Thursday 5pm suggested 2.3 s after the inbox mount, one read-time call on open and none after, picker ready (`free`), no row and no read-time call for the Brand. No message sent; no checker Chrome left running. |
 | US-004 overlay, forced by hand for one run (not committed) | 29 passed, 0 failed with the panel switched off in the local file: the row drawn over the chat, suggestion after 2.3 s. Screenshots of both looked right after two layout fixes (the panel frame is wider than TalkJS shows it, so the row now fits itself to the visible width; the overlay, picker and tip sit in the chat column on the right). |
 | US-004 `--canary-only`, full (deployed `@main`, without the row) | 3 and 18 passed, exit 0 each. |
+| US-004 `--local-code --send-suggested-request` (owner's go, once, reviewed code) | 32 passed, 0 failed, exit 0. The row suggested Thursday 5pm 2.5 s after the inbox mount, the Starter's own Send in the picker posted one card through the adapter, the row then showed Request sent for that time, and the newest open card in the conversation is at the suggested time. No row and no read-time call for the Brand. |
 
 ## Hand-off contract and adapter
 
