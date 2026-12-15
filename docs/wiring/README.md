@@ -65,6 +65,10 @@ explain how source changes reach Webflow.
 - [Free Call settings](FREE-CALL-SETTINGS-WIRING.md) — native settings form and canonical service state.
 - [Paid Call settings](PAID-CALL-SETTINGS-WIRING.md) — native settings form, readiness, and release gate.
 
+### Messages
+
+- [Messages call request](MESSAGES-CALL-REQUEST-WIRING.md) — call request front end in `/messages`, starting with the staging check for the test Starter and Brand.
+
 ### Search and shared rendering
 
 - [AI Recruiter](AI-RECRUITER-WIRING.md) — native search UI, authenticated boundary, and operations.

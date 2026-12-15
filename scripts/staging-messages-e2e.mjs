@@ -1,0 +1,1755 @@
+// Staging check for /messages with the Memberstack test Starter and test Brand.
+// Node tooling: never served to a browser. Zero dependencies: it drives system
+// Google Chrome over the Chrome DevTools Protocol with Node's built-in
+// WebSocket and fetch, and only ever on https://the-starters-3-0.webflow.io.
+//
+//   node scripts/staging-messages-e2e.mjs --sign-in     # once, by hand
+//   node scripts/staging-messages-e2e.mjs               # the full check
+//   node scripts/staging-messages-e2e.mjs --canary-only
+//   node scripts/staging-messages-e2e.mjs --smoke
+//   node scripts/staging-messages-e2e.mjs --forget-sessions [starter|brand]
+//
+// No passwords. `--sign-in [starter|brand]` opens a visible Chrome window on
+// staging /login, a person signs in through Memberstack by hand, and the
+// script keeps that role's Chrome profile in <session dir>/<role>. The
+// session dir is STAGING_SESSION_DIR, by default
+// ~/.starters-staging-qa/messages-sessions, and is refused inside a git work
+// tree. A full run reuses both saved profiles in headless Chrome. Optional
+// STAGING_MESSAGES_CONVERSATION_ID opens that conversation for both roles;
+// without it each role opens /messages?with=<the other role's member id>.
+// CHROME_PATH overrides the Chrome binary.
+//
+// Output is one `PASS <check>` or `FAIL <check>: <reason>` line per check, then
+// a SUMMARY line. It never prints member ids, emails, names, plan ids, tokens,
+// conversation ids, page console text, network bodies, message text or what a
+// session folder holds. It never types into the TalkJS composer and never
+// sends a message.
+//
+// Exit codes: 0 every check passed, 1 a check failed, 2 setup missing (no
+// saved session, Chrome, or a bad argument). Guide:
+// docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md
+import { spawn } from 'node:child_process';
+import { constants as fsConstants, lstatSync, realpathSync, rmSync } from 'node:fs';
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
+import { homedir, hostname as osHostname, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const STAGING_ORIGIN = 'https://the-starters-3-0.webflow.io';
+export const STAGING_HOST = 'the-starters-3-0.webflow.io';
+export const MESSAGES_PATH = '/messages';
+export const LOGIN_PATH = '/login';
+export const SIGN_IN_PATH = '/login?next=%2Fmessages';
+export const FORBIDDEN_CANARY_TEXT = Object.freeze(['Page not found', 'Application error']);
+export const DEFAULT_CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+export const EXIT_CODES = Object.freeze({ passed: 0, failed: 1, setup: 2 });
+export const ROLES = Object.freeze(['starter', 'brand']);
+export const CONVERSATION_ENV = 'STAGING_MESSAGES_CONVERSATION_ID';
+export const CHROME_ENV = 'CHROME_PATH';
+export const SESSION_DIR_ENV = 'STAGING_SESSION_DIR';
+export const DEFAULT_SESSION_SUBDIR = join('.starters-staging-qa', 'messages-sessions');
+// Written into each role folder by --sign-in. Only a folder holding it counts
+// as a saved session, and only such a folder is ever deleted.
+export const SESSION_MARKER = '.staging-messages-e2e-session';
+const SESSION_MARKER_TEXT = 'Chrome profile kept by scripts/staging-messages-e2e.mjs --sign-in. Remove it with --forget-sessions.\n';
+// Throwaway Chrome profiles (smoke) are mkdtemp folders with this prefix.
+export const THROWAWAY_PREFIX = 'staging-messages-e2e-';
+
+// The plan-to-role map in v3/messages.js (itself mirrored from
+// v3/route-guard.js). A unit test fails if this copy drifts from messages.js.
+export const PLAN_ROLES = Object.freeze({
+  'pln_free-plan-f6kn0dxz': 'brand-free',
+  'pln_new-paid-plan-463h04ph': 'brand-paid',
+  'pln_dorxata-test-free-plan-dvcg0k8o': 'talent',
+  'pln_dorxata-test-brand-plan-777r02pa': 'brand-paid',
+});
+// The /messages route guard admits only talent and brand-paid members.
+export const ROLE_PLAN_LABELS = Object.freeze({ starter: 'Talent', brand: 'paid Brand' });
+const ROLE_ACCOUNT_LABELS = Object.freeze({
+  starter: 'the test Starter (Talent plan)',
+  brand: 'the test Brand (paid Brand plan)',
+});
+// The same id shapes v3/talkjs-auth-session.js accepts.
+export const MEMBER_ID_PATTERN = /^mem_(?:sb_)?[A-Za-z0-9]+$/;
+export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9_:.|~-]{1,1024}$/;
+// v3/messages.js passes this clientOwner; other page scripts' calls are ignored.
+export const MESSAGES_CLIENT_OWNER = 'messages-v3';
+export const PROBE_KEY = '__startersMessagesE2E';
+
+export const CHECK_TIMEOUT_MS = 30000;
+const POLL_MS = 250;
+const EVAL_TIMEOUT_MS = 10000;
+const CDP_TIMEOUT_MS = 30000;
+const CHROME_START_TIMEOUT_MS = 30000;
+const RUN_TIMEOUT_MS = 6 * 60 * 1000;
+// --sign-in waits this long per role for a person to sign in, polling gently.
+export const SIGN_IN_TIMEOUT_MS = 10 * 60 * 1000;
+const SIGN_IN_POLL_MS = 2000;
+const SIGN_IN_OVERHEAD_MS = 2 * 60 * 1000;
+// Lets Memberstack finish writing its cookie and storage before Chrome closes.
+const SIGN_IN_SETTLE_MS = 2000;
+// A full run calls a saved session expired once Memberstack has reported no
+// member for this long.
+const LOGGED_OUT_SETTLE_MS = 10000;
+// A saved profile gets longer to shut down cleanly than a throwaway one.
+const SAVED_PROFILE_CLOSE_MS = 15000;
+const THROWAWAY_CLOSE_MS = 5000;
+const MAX_REASON_LENGTH = 200;
+const REDACTED = '[redacted]';
+
+export const CHECKS = Object.freeze({
+  canaryStatus: 'canary: GET /messages returns 200',
+  canaryText: (text) => `canary: /messages has no "${text}"`,
+  conversationEnv: `setup: ${CONVERSATION_ENV}`,
+  sessionDir: 'setup: session folder',
+  session: (role) => `setup: ${role} session`,
+  chromeFound: 'setup: Chrome found',
+  chromeStarted: 'setup: Chrome started with DevTools',
+  roleChromeStarted: (role) => `setup: ${role} Chrome started with DevTools`,
+  // --sign-in prints `PASS <role>: signed in and session saved` or
+  // `FAIL <role>: <reason>`.
+  signIn: (role) => role,
+  signInSaved: (role) => `${role}: signed in and session saved`,
+  forgotten: (role) => `${role}: saved session forgotten`,
+  nothingToForget: (role) => `${role}: no saved session`,
+  signedIn: (role) => `${role}: signed in`,
+  inboxMounted: (role) => `${role}: TalkJS inbox mounted`,
+  authorized: (role) => `${role}: conversation authorized`,
+  selected: (role) => `${role}: shared conversation selected`,
+  sameConversation: 'starter and brand: same conversation selected',
+  smokeLogin: 'smoke: logged-out /messages lands on /login',
+  smokeNext: 'smoke: login next points back to /messages',
+  smokeProbe: 'smoke: test probe installs in the page',
+  run: 'run',
+});
+
+const USAGE = [
+  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand]]',
+  '  (no flag)                          check /messages for the test Starter and Brand with their saved sessions',
+  '  --sign-in [starter|brand]          open Chrome so a person signs in by hand, then save that session',
+  '                                     (no role: Starter, then Brand)',
+  '  --canary-only                      GET /messages only: 200 and no error page text (no browser, no sign-in)',
+  '  --smoke                            open /messages logged out in Chrome and expect /login?next=/messages',
+  '  --forget-sessions [starter|brand]  delete that role\'s saved session (no role: both)',
+  'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
+  `Saved sessions live in ${SESSION_DIR_ENV} (default ~/${DEFAULT_SESSION_SUBDIR}), never inside git.`,
+  'Exit codes: 0 all checks passed, 1 a check failed, 2 setup missing.',
+].join('\n');
+
+// --- Results and output ------------------------------------------------------
+
+// The current run's sensitive values, so the process-level error handlers
+// redact exactly what main() would.
+let activeSensitive = new Set();
+
+export const pass = (name) => ({ name, ok: true });
+export const fail = (name, reason, { setup = false } = {}) => ({ name, ok: false, reason, setup });
+
+// A failed check whose wait ran out says so.
+export function withWait(result, timedOut) {
+  if (result.ok || !timedOut) return result;
+  return { ...result, reason: `${result.reason} (waited ${CHECK_TIMEOUT_MS / 1000} s)` };
+}
+
+const REGEX_PASSES = [
+  [/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?/g, '[token]'],
+  [/mem_(?:sb_)?[A-Za-z0-9]+/g, '[member-id]'],
+  [/[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/gi, '[email]'],
+  // Long token-like runs (24+ characters with at least one digit).
+  [/(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{24,}/g, '[token]'],
+];
+
+// Every printed name and reason goes through here. First a structural pass
+// replaces every sensitive value the script holds (raw, URL-encoded and
+// JSON-escaped, longest first), then a regex pass catches member ids, emails,
+// JWTs and long token-like strings it did not know about. The result is one
+// bounded line.
+export function sanitize(value, sensitive = []) {
+  let text = value === undefined || value === null ? '' : String(value);
+
+  const needles = new Set();
+  for (const item of sensitive) {
+    if (typeof item !== 'string' || item === '') continue;
+    needles.add(item);
+    try {
+      needles.add(encodeURIComponent(item));
+    } catch {
+      // Lone surrogates cannot be URL-encoded; the raw value is still covered.
+    }
+    needles.add(JSON.stringify(item).slice(1, -1));
+  }
+  for (const needle of [...needles].sort((a, b) => b.length - a.length)) {
+    text = text.split(needle).join(REDACTED);
+  }
+
+  for (const [pattern, replacement] of REGEX_PASSES) {
+    text = text.replace(pattern, replacement);
+  }
+
+  text = text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (text.length > MAX_REASON_LENGTH) text = `${text.slice(0, MAX_REASON_LENGTH - 1)}…`;
+  return text;
+}
+
+export function formatLine(result, sensitive = []) {
+  const name = sanitize(result.name, sensitive) || 'unnamed check';
+  if (result.ok) return `PASS ${name}`;
+  return `FAIL ${name}: ${sanitize(result.reason, sensitive) || 'failed'}`;
+}
+
+export function formatSummary(results) {
+  const passed = results.filter((result) => result.ok).length;
+  return `SUMMARY ${passed} passed, ${results.length - passed} failed`;
+}
+
+export function exitCodeFor(results) {
+  if (results.some((result) => !result.ok && result.setup)) return EXIT_CODES.setup;
+  // Nothing checked is not a pass.
+  if (results.length === 0) return EXIT_CODES.failed;
+  return results.every((result) => result.ok) ? EXIT_CODES.passed : EXIT_CODES.failed;
+}
+
+export function errorReason(error) {
+  if (!error) return 'unknown error';
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return 'timed out';
+  const message = typeof error.message === 'string' && error.message ? error.message : String(error);
+  const code = error.cause && typeof error.cause.code === 'string' ? error.cause.code : '';
+  return code ? `${message} (${code})` : message;
+}
+
+// --- Arguments and environment -----------------------------------------------
+
+// Flags that take an optional role (`--flag`, `--flag <role>` or
+// `--flag=<role>`) and the mode each one selects. No role means both.
+const ROLE_FLAGS = Object.freeze({ '--sign-in': 'sign-in', '--forget-sessions': 'forget' });
+
+export function parseArgs(argv) {
+  const modes = new Set();
+  let roles = null;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    const flag = Object.keys(ROLE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
+    if (arg === '--canary-only') modes.add('canary');
+    else if (arg === '--smoke') modes.add('smoke');
+    else if (flag) {
+      if (modes.has(ROLE_FLAGS[flag])) throw new Error(`use ${flag} once`);
+      modes.add(ROLE_FLAGS[flag]);
+      let role = arg === flag ? null : arg.slice(flag.length + 1);
+      if (role === null && ROLES.includes(argv[index + 1])) {
+        role = argv[index + 1];
+        index += 1;
+      }
+      // The value is never echoed: it may be something typed by mistake.
+      if (role !== null && !ROLES.includes(role)) throw new Error(`${flag} takes starter or brand`);
+      roles = role === null ? [...ROLES] : [role];
+    } else if (arg === '--help' || arg === '-h') return { mode: 'help' };
+    // Echo only flag-shaped arguments: a value typed by mistake may be a secret.
+    else throw new Error(/^--?[A-Za-z][A-Za-z-]{0,40}$/.test(arg) ? `unknown argument ${arg}` : 'unknown argument');
+  }
+  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in and --forget-sessions');
+  const mode = modes.size ? [...modes][0] : 'full';
+  return Object.values(ROLE_FLAGS).includes(mode) ? { mode, roles } : { mode };
+}
+
+// The process watchdog: --sign-in waits for a person, the other modes do not.
+export function runTimeoutMs(args) {
+  if (args && args.mode === 'sign-in') return args.roles.length * (SIGN_IN_TIMEOUT_MS + SIGN_IN_OVERHEAD_MS);
+  return RUN_TIMEOUT_MS;
+}
+
+export function parseConversation(env = {}) {
+  const raw = typeof env[CONVERSATION_ENV] === 'string' ? env[CONVERSATION_ENV].trim() : '';
+  const conversationId = raw || null;
+  return { conversationId, valid: conversationId === null || CONVERSATION_ID_PATTERN.test(conversationId) };
+}
+
+export function conversationChecks(conversation) {
+  if (conversation.conversationId === null) return [];
+  return [conversation.valid
+    ? pass(CHECKS.conversationEnv)
+    : fail(CHECKS.conversationEnv, `${CONVERSATION_ENV} is not a valid TalkJS conversation id`, { setup: true })];
+}
+
+// --- Saved sessions ----------------------------------------------------------
+
+export function resolveSessionDir(env = {}, home = homedir()) {
+  const raw = typeof env[SESSION_DIR_ENV] === 'string' ? env[SESSION_DIR_ENV].trim() : '';
+  if (!raw) return { dir: join(home, DEFAULT_SESSION_SUBDIR), fromEnv: false };
+  let expanded = raw;
+  if (raw === '~') expanded = home;
+  else if (raw.startsWith('~/')) expanded = join(home, raw.slice(2));
+  return { dir: resolve(expanded), fromEnv: true };
+}
+
+export function sessionFolder(sessionDir, role) {
+  if (!ROLES.includes(role)) throw new Error('unknown role');
+  return join(sessionDir, role);
+}
+
+function hasEntry(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The real path of the deepest folder that exists, with the missing rest put
+// back, so a folder that is not made yet can still be checked.
+function realPathOfNearest(dir) {
+  let current = resolve(dir);
+  const missing = [];
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...missing.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(dir);
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+// The nearest folder at or above `dir` with a `.git` entry (a folder, or the
+// file a linked worktree has), walked on the path as given and on its real
+// path, so a symlink cannot hide a work tree. null when there is none.
+export function findGitWorkTree(dir) {
+  for (const start of new Set([resolve(dir), realPathOfNearest(dir)])) {
+    let current = start;
+    for (;;) {
+      if (hasEntry(join(current, '.git'))) return current;
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return null;
+}
+
+export function evaluateSessionDir(dir, gitWorkTree) {
+  return gitWorkTree
+    ? fail(CHECKS.sessionDir, `${dir} is inside a git work tree; set ${SESSION_DIR_ENV} to a folder outside git`, { setup: true })
+    : pass(CHECKS.sessionDir);
+}
+
+// A saved session can never be committed: its folder is refused inside git.
+export function checkSessionDir(env = {}, home = homedir()) {
+  const { dir } = resolveSessionDir(env, home);
+  return { dir, result: evaluateSessionDir(dir, findGitWorkTree(dir)) };
+}
+
+// Chrome's profile lock on macOS and Linux: a symlink named SingletonLock
+// whose target is "<hostname>-<pid>".
+export function parseSingletonLock(target) {
+  const match = /^(.+)-(\d{1,10})$/.exec(String(target || ''));
+  if (!match) return null;
+  const pid = Number(match[2]);
+  return pid > 0 ? { host: match[1], pid } : null;
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === 'EPERM');
+  }
+}
+
+// In use when a live Chrome on this machine holds the lock. A stale lock left
+// by a Chrome that died is not: Chrome clears it on its next start.
+export function profileInUse(lock, { hostname = osHostname(), isAlive = pidAlive } = {}) {
+  return Boolean(lock && lock.host === hostname && isAlive(lock.pid));
+}
+
+async function readProfileLock(dir) {
+  try {
+    return parseSingletonLock(await readlink(join(dir, 'SingletonLock')));
+  } catch {
+    return null;
+  }
+}
+
+// Facts about one role folder. Entry names are read to find the marker and
+// are never printed.
+export async function inspectSessionFolder(dir, lockOptions = {}) {
+  let entries;
+  try {
+    entries = await readdir(dir);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return { exists: false, marked: false, empty: true, inUse: false };
+    // A file, or a folder this user cannot read: not a saved session.
+    return { exists: true, marked: false, empty: false, inUse: false };
+  }
+  return {
+    exists: true,
+    marked: entries.includes(SESSION_MARKER),
+    empty: entries.length === 0,
+    inUse: profileInUse(await readProfileLock(dir), lockOptions),
+  };
+}
+
+const UNMARKED_REASON = 'the folder was not made by --sign-in, so it is left alone';
+const IN_USE_REASON = 'another Chrome has this saved session open; quit it and run again';
+
+export function evaluateSavedSession(role, facts) {
+  const name = CHECKS.session(role);
+  if (!facts.exists) return fail(name, `not signed in yet (run --sign-in ${role})`, { setup: true });
+  if (!facts.marked) return fail(name, UNMARKED_REASON, { setup: true });
+  if (facts.inUse) return fail(name, IN_USE_REASON, { setup: true });
+  return pass(name);
+}
+
+// Makes (or reuses) one role's profile folder for --sign-in: mode 0700, with
+// the marker. A non-empty folder without the marker is refused, never reused.
+export async function prepareSignInFolder(sessionDir, role, lockOptions = {}) {
+  const dir = sessionFolder(sessionDir, role);
+  const facts = await inspectSessionFolder(dir, lockOptions);
+  if (facts.exists && !facts.marked && !facts.empty) return { error: fail(CHECKS.session(role), UNMARKED_REASON, { setup: true }) };
+  if (facts.inUse) return { error: fail(CHECKS.session(role), IN_USE_REASON, { setup: true }) };
+  await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700);
+  if (!facts.marked) await writeFile(join(dir, SESSION_MARKER), SESSION_MARKER_TEXT, { mode: 0o600 });
+  return { dir, createdNow: !facts.exists };
+}
+
+// Deletes one role's saved profile, and only when this script made it (the
+// marker is there) and no Chrome has it open. Returns what happened.
+export async function deleteSavedSession(sessionDir, role, lockOptions = {}) {
+  const dir = sessionFolder(sessionDir, role);
+  const facts = await inspectSessionFolder(dir, lockOptions);
+  if (!facts.exists) return 'none';
+  if (!facts.marked) return 'unmarked';
+  if (facts.inUse) return 'in-use';
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  return 'deleted';
+}
+
+// --- Roles -------------------------------------------------------------------
+
+function planRolesOf(member) {
+  const connections = member && Array.isArray(member.planConnections) ? member.planConnections : [];
+  return connections
+    .filter((connection) => connection && (connection.status === 'ACTIVE' || connection.status === 'TRIALING'))
+    .map((connection) => PLAN_ROLES[connection.planId])
+    .filter(Boolean);
+}
+
+// The same rule as roleFamily() in v3/messages.js: active plans collapse to
+// 'brand' or 'talent', and a cross-family conflict is null.
+export function roleFamily(member) {
+  const roles = planRolesOf(member);
+  const isBrand = roles.includes('brand-free') || roles.includes('brand-paid');
+  const isTalent = roles.includes('talent');
+  if (isBrand && isTalent) return null;
+  if (isBrand) return 'brand';
+  if (isTalent) return 'talent';
+  return null;
+}
+
+// The Starter must be Talent. The Brand must hold a paid Brand plan, because
+// the /messages route guard turns Brand Free members away.
+export function memberFitsRole(role, member) {
+  const family = roleFamily(member);
+  if (role === 'starter') return family === 'talent';
+  if (role === 'brand') return family === 'brand' && planRolesOf(member).includes('brand-paid');
+  return false;
+}
+
+export function signInPrompt(role) {
+  return `Sign in as ${ROLE_ACCOUNT_LABELS[role]} in the Chrome window that just opened. Waiting up to ${SIGN_IN_TIMEOUT_MS / 60000} minutes.`;
+}
+
+// --sign-in: the account a person signed in with. Fixed reasons only, so no
+// id, email, name or plan id can reach the output.
+export function evaluateSignInMember(role, member) {
+  if (memberFitsRole(role, member)) return pass(CHECKS.signInSaved(role));
+  return fail(CHECKS.signIn(role), `signed-in account is not a ${ROLE_PLAN_LABELS[role]} member`);
+}
+
+// Full run: the member a saved session restores.
+export function evaluateSavedMember(role, member) {
+  const name = CHECKS.signedIn(role);
+  if (!member) return fail(name, `saved session expired (run --sign-in ${role})`);
+  if (!memberFitsRole(role, member)) {
+    return fail(name, `the saved account is not a ${ROLE_PLAN_LABELS[role]} member (run --forget-sessions ${role}, then --sign-in ${role})`);
+  }
+  if (typeof member.id !== 'string' || !MEMBER_ID_PATTERN.test(member.id)) return fail(name, 'getCurrentMember() returned no valid member id');
+  return pass(name);
+}
+
+export function resolveChromePath(env = {}) {
+  const override = typeof env[CHROME_ENV] === 'string' ? env[CHROME_ENV].trim() : '';
+  return { path: override || DEFAULT_CHROME_PATH, fromEnv: Boolean(override) };
+}
+
+async function chromeCheck(chrome) {
+  try {
+    await access(chrome.path, fsConstants.X_OK);
+    return pass(CHECKS.chromeFound);
+  } catch {
+    return fail(CHECKS.chromeFound, chrome.fromEnv
+      ? `${CHROME_ENV} does not point to an executable Chrome`
+      : `Google Chrome is not at the default macOS path; set ${CHROME_ENV}`, { setup: true });
+  }
+}
+
+// --- Staging host guard ------------------------------------------------------
+
+export function isStagingUrl(value) {
+  let url;
+  try {
+    url = new URL(String(value));
+  } catch {
+    return false;
+  }
+  return url.protocol === 'https:'
+    && url.hostname === STAGING_HOST
+    && url.port === ''
+    && url.username === ''
+    && url.password === '';
+}
+
+// Resolves a path (or URL) against staging and refuses anything else.
+export function stagingUrl(pathOrUrl) {
+  const url = new URL(String(pathOrUrl), STAGING_ORIGIN);
+  if (!isStagingUrl(url.href)) throw new Error('refusing a URL outside the staging site');
+  return url.href;
+}
+
+export function messagesUrlFor({ conversationId = null, counterpartId = null } = {}) {
+  const url = new URL(MESSAGES_PATH, STAGING_ORIGIN);
+  if (conversationId) {
+    if (!CONVERSATION_ID_PATTERN.test(conversationId)) throw new Error('the conversation id has an invalid shape');
+    url.searchParams.set('conversation', conversationId);
+  } else if (counterpartId) {
+    if (!MEMBER_ID_PATTERN.test(counterpartId)) throw new Error('the counterpart member id has an invalid shape');
+    url.searchParams.set('with', counterpartId);
+  } else {
+    throw new Error('a conversation id or a counterpart member id is required');
+  }
+  return stagingUrl(url.href);
+}
+
+// --- Canary ------------------------------------------------------------------
+
+export function evaluateCanary({ status = null, body = '', error = null } = {}) {
+  const noResponse = Boolean(error) || status === null;
+  const results = [];
+  if (noResponse) results.push(fail(CHECKS.canaryStatus, error ? `request failed: ${error}` : 'no response'));
+  else results.push(status === 200 ? pass(CHECKS.canaryStatus) : fail(CHECKS.canaryStatus, `got HTTP ${status}`));
+  for (const text of FORBIDDEN_CANARY_TEXT) {
+    const name = CHECKS.canaryText(text);
+    if (noResponse) results.push(fail(name, 'no page body to check'));
+    else results.push(String(body).includes(text) ? fail(name, `the page contains "${text}"`) : pass(name));
+  }
+  return results;
+}
+
+// Same request as `curl -sS <staging>/messages`: one GET, redirects not followed.
+export async function fetchCanary(fetchImpl = globalThis.fetch) {
+  try {
+    const response = await fetchImpl(stagingUrl(MESSAGES_PATH), {
+      redirect: 'manual',
+      headers: { 'cache-control': 'no-cache' },
+      signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+    });
+    return evaluateCanary({ status: response.status, body: await response.text() });
+  } catch (error) {
+    return evaluateCanary({ error: errorReason(error) });
+  }
+}
+
+// --- Smoke -------------------------------------------------------------------
+
+export function nextPointsToMessages(next) {
+  if (typeof next !== 'string' || !next.startsWith('/') || next.startsWith('//')) return false;
+  try {
+    const url = new URL(next, STAGING_ORIGIN);
+    return isStagingUrl(url.href) && url.pathname === MESSAGES_PATH;
+  } catch {
+    return false;
+  }
+}
+
+export function evaluateSmoke(finalHref) {
+  let url = null;
+  try {
+    url = new URL(String(finalHref));
+  } catch {
+    // Reported below as off the staging site.
+  }
+  if (!url || !isStagingUrl(url.href)) {
+    return [fail(CHECKS.smokeLogin, 'the page ended off the staging site'), fail(CHECKS.smokeNext, 'no login URL to check')];
+  }
+  if (url.pathname !== LOGIN_PATH) {
+    return [fail(CHECKS.smokeLogin, `the page ended on ${url.pathname}`), fail(CHECKS.smokeNext, 'no login URL to check')];
+  }
+  const next = url.searchParams.get('next');
+  return [
+    pass(CHECKS.smokeLogin),
+    nextPointsToMessages(next)
+      ? pass(CHECKS.smokeNext)
+      : fail(CHECKS.smokeNext, next ? `next does not point to ${MESSAGES_PATH}` : 'the login URL has no next parameter'),
+  ];
+}
+
+// --- Signed-in /messages checks (pure evaluation of page state) --------------
+
+export function isTalkJsHost(host) {
+  const value = String(host || '').toLowerCase();
+  return value === 'talkjs.com' || value.endsWith('.talkjs.com');
+}
+
+const onMessagesPage = (state) => Boolean(state && state.onStaging && state.path === MESSAGES_PATH);
+
+function offPageReason(state) {
+  if (!state) return 'the page state could not be read';
+  if (!state.onStaging) return 'the page left the staging site';
+  return `the page is on ${state.path}, not ${MESSAGES_PATH}`;
+}
+
+export function inboxSettled(state) {
+  if (!onMessagesPage(state)) return false;
+  const probe = state.probe || {};
+  return Boolean(state.alert || probe.mountFailed || (probe.mounted && state.frameHosts.some(isTalkJsHost)));
+}
+
+export function authorizeSettled(state) {
+  return onMessagesPage(state) && Boolean(state.probe && (state.probe.authorizedId || state.probe.authorizeFailed));
+}
+
+// Settled once the page's select(authorized id) rejected, or once it asked for
+// the authorized id and TalkJS reported that conversation selected.
+export function selectionSettled(state) {
+  if (!onMessagesPage(state) || !state.probe || !state.probe.authorizedId) return false;
+  const probe = state.probe;
+  return Boolean(probe.selectFailed
+    || (probe.selectRequestedId === probe.authorizedId && probe.selectedId === probe.authorizedId));
+}
+
+export function evaluateInboxMount(role, state) {
+  const name = CHECKS.inboxMounted(role);
+  if (!onMessagesPage(state)) return fail(name, offPageReason(state));
+  if (state.alert) return fail(name, 'the page shows its "Messages could not load" notice');
+  if (!state.hasContainer) return fail(name, `no #talkjs-container on ${MESSAGES_PATH}`);
+  const probe = state.probe;
+  if (!probe) return fail(name, 'the test probe is missing on the page');
+  if (probe.mountFailed) return fail(name, 'inbox.mount() rejected');
+  if (!probe.mounted) {
+    if (probe.inboxCreated) return fail(name, 'inbox.mount() did not resolve');
+    if (probe.openSessionFailed) return fail(name, 'openSession() rejected');
+    if (probe.ownerAssigned) return fail(name, 'the page did not create a TalkJS inbox');
+    return fail(name, 'the TalkJS session owner never loaded');
+  }
+  if (!state.frameHosts.some(isTalkJsHost)) return fail(name, 'no TalkJS iframe in #talkjs-container');
+  return pass(name);
+}
+
+export function evaluateAuthorized(role, state, { conversationId = null } = {}) {
+  const name = CHECKS.authorized(role);
+  if (!onMessagesPage(state)) return fail(name, offPageReason(state));
+  const probe = state.probe;
+  if (!probe) return fail(name, 'the test probe is missing on the page');
+  if (probe.authorizedId) {
+    if (conversationId && probe.authorizedId !== conversationId) {
+      return fail(name, `the page authorized a different conversation than ${CONVERSATION_ENV}`);
+    }
+    return pass(name);
+  }
+  if (probe.authorizeFailed) return fail(name, 'authorizeConversation() rejected');
+  return fail(name, probe.authorizeCalls
+    ? 'authorizeConversation() did not resolve'
+    : 'the page did not call authorizeConversation()');
+}
+
+export function evaluateSelected(role, state) {
+  const name = CHECKS.selected(role);
+  if (!onMessagesPage(state)) return fail(name, offPageReason(state));
+  const probe = state.probe;
+  if (!probe || !probe.authorizedId) return fail(name, 'no authorized conversation to compare with');
+  if (probe.selectFailed) return fail(name, 'inbox.select() rejected');
+  // TalkJS may already show the shared conversation as the most recent one, so
+  // the selection event alone does not prove the deep link selected it.
+  if (probe.selectRequestedId !== probe.authorizedId) {
+    return fail(name, probe.selectCalls
+      ? 'inbox.select() was not called with the authorized conversation'
+      : 'the page did not call inbox.select()');
+  }
+  if (probe.selectedId === probe.authorizedId) return pass(name);
+  if (!probe.selectedId) return fail(name, 'inbox.select() ran but the inbox reported no selected conversation');
+  return fail(name, 'the inbox selected a different conversation than the authorized one');
+}
+
+// Compared in Node; the ids themselves are never printed.
+export function evaluateSharedConversation(starterSelectedId, brandSelectedId) {
+  const name = CHECKS.sameConversation;
+  if (!starterSelectedId || !brandSelectedId) return fail(name, 'a role has no selected conversation');
+  return starterSelectedId === brandSelectedId
+    ? pass(name)
+    : fail(name, 'the Starter and the Brand selected different conversations');
+}
+
+// --- Functions that run inside the page --------------------------------------
+// Serialized with Function.prototype.toString, so each one must be
+// self-contained: no references to anything in this module.
+
+// Test-only probe, installed with Page.addScriptToEvaluateOnNewDocument before
+// /messages loads. It observes v3/messages.js through the public surface it
+// uses (StartersTalkJsSessionOwner.openSession/authorizeConversation, then the
+// session's createInbox and the inbox's mount/select/onConversationSelected)
+// and records what happened on a non-enumerable window property. Every wrapper
+// returns the original result and rethrows the original error; TalkJS
+// internals are never patched.
+export function installMessagesProbe(win, origin, key, clientOwner) {
+  if (!win || win.top !== win || !win.location || win.location.origin !== origin) return;
+  if (Object.prototype.hasOwnProperty.call(win, key)) return;
+
+  const state = {
+    ownerAssigned: false,
+    openSessionCalls: 0,
+    sessionOpened: false,
+    openSessionFailed: false,
+    inboxCreated: false,
+    mountCalls: 0,
+    mounted: false,
+    mountFailed: false,
+    authorizeCalls: 0,
+    authorizedId: null,
+    authorizeFailed: false,
+    selectCalls: 0,
+    selectRequestedId: null,
+    selectFailed: false,
+    selectionEvents: 0,
+    selectedId: null,
+  };
+  Object.defineProperty(win, key, { value: state, enumerable: false, configurable: false, writable: false });
+
+  const seen = new WeakSet();
+  const lastSelected = new WeakMap();
+  let mainInbox = null;
+
+  const isObject = (value) => value !== null && (typeof value === 'object' || typeof value === 'function');
+  const quiet = (fn) => (value) => {
+    try {
+      fn(value);
+    } catch (error) {
+      // Recording must never disturb the page.
+    }
+  };
+
+  // Watches a call's outcome without changing it: the same value is returned.
+  function observe(result, onValue, onError) {
+    if (isObject(result) && typeof result.then === 'function') {
+      try {
+        result.then(quiet(onValue), quiet(onError));
+      } catch (error) {
+        // A thenable that refuses a second listener is left alone.
+      }
+    } else {
+      quiet(onValue)(result);
+    }
+    return result;
+  }
+
+  function wrap(target, name, makeWrapper) {
+    if (!isObject(target) || typeof target[name] !== 'function') return;
+    const own = Object.getOwnPropertyDescriptor(target, name);
+    try {
+      Object.defineProperty(target, name, {
+        value: makeWrapper(target[name]),
+        configurable: true,
+        writable: true,
+        enumerable: own ? own.enumerable : false,
+      });
+    } catch (error) {
+      // Frozen or non-configurable: unobserved, so the checks fail loudly.
+    }
+  }
+
+  function watchInbox(inbox) {
+    if (!isObject(inbox) || seen.has(inbox)) return;
+    seen.add(inbox);
+    state.inboxCreated = true;
+    wrap(inbox, 'mount', (original) => function mount(container) {
+      const main = Boolean(container && container.id === 'talkjs-container');
+      if (main) {
+        mainInbox = inbox;
+        state.mountCalls += 1;
+        if (lastSelected.has(inbox)) state.selectedId = lastSelected.get(inbox);
+      }
+      let result;
+      try {
+        result = original.apply(this, arguments);
+      } catch (error) {
+        if (main) state.mountFailed = true;
+        throw error;
+      }
+      if (!main) return result;
+      return observe(result, () => { state.mounted = true; }, () => { state.mountFailed = true; });
+    });
+    wrap(inbox, 'select', (original) => function select(conversation) {
+      const main = inbox === mainInbox;
+      if (main) {
+        // The latest call wins: what v3/messages.js asked TalkJS to show.
+        state.selectCalls += 1;
+        state.selectFailed = false;
+        state.selectRequestedId = null;
+        quiet(() => {
+          const id = isObject(conversation) ? conversation.id : conversation;
+          if (typeof id === 'string' && id) state.selectRequestedId = id;
+        })();
+      }
+      let result;
+      try {
+        result = original.apply(this, arguments);
+      } catch (error) {
+        if (main) state.selectFailed = true;
+        throw error;
+      }
+      if (!main) return result;
+      return observe(result, () => {}, () => { state.selectFailed = true; });
+    });
+    // Registered before mount, like v3/messages.js, so the first selection is seen.
+    if (typeof inbox.onConversationSelected === 'function') {
+      try {
+        inbox.onConversationSelected(quiet((event) => {
+          const conversation = event && event.conversation;
+          const id = conversation && typeof conversation.id === 'string' ? conversation.id : null;
+          lastSelected.set(inbox, id);
+          if (inbox === mainInbox) {
+            state.selectedId = id;
+            state.selectionEvents += 1;
+          }
+        }));
+      } catch (error) {
+        // No listener means no selection is recorded, so the check fails.
+      }
+    }
+  }
+
+  function watchSession(session) {
+    if (!isObject(session) || seen.has(session)) return;
+    seen.add(session);
+    wrap(session, 'createInbox', (original) => function createInbox() {
+      const inbox = original.apply(this, arguments);
+      quiet(watchInbox)(inbox);
+      return inbox;
+    });
+  }
+
+  function watchOwner(owner) {
+    if (!isObject(owner) || seen.has(owner)) return;
+    seen.add(owner);
+    state.ownerAssigned = true;
+    wrap(owner, 'openSession', (original) => function openSession() {
+      state.openSessionCalls += 1;
+      let result;
+      try {
+        result = original.apply(this, arguments);
+      } catch (error) {
+        state.openSessionFailed = true;
+        throw error;
+      }
+      return observe(result, (session) => {
+        state.sessionOpened = true;
+        watchSession(session);
+      }, () => { state.openSessionFailed = true; });
+    });
+    wrap(owner, 'authorizeConversation', (original) => function authorizeConversation(options) {
+      const ours = Boolean(options && options.clientOwner === clientOwner);
+      if (ours) state.authorizeCalls += 1;
+      let result;
+      try {
+        result = original.apply(this, arguments);
+      } catch (error) {
+        if (ours) state.authorizeFailed = true;
+        throw error;
+      }
+      if (!ours) return result;
+      return observe(result, (receipt) => {
+        const id = receipt && receipt.conversationId;
+        if (typeof id === 'string' && id) state.authorizedId = id;
+        else state.authorizeFailed = true;
+      }, () => { state.authorizeFailed = true; });
+    });
+  }
+
+  // Stays undefined until the page assigns it, so the
+  // `if (window.StartersTalkJsSessionOwner) return` guard in
+  // v3/talkjs-auth-session.js behaves exactly as without the probe.
+  const existing = win.StartersTalkJsSessionOwner;
+  let owner;
+  Object.defineProperty(win, 'StartersTalkJsSessionOwner', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return owner;
+    },
+    set(value) {
+      owner = value;
+      quiet(watchOwner)(value);
+    },
+  });
+  if (existing !== undefined) {
+    owner = existing;
+    quiet(watchOwner)(existing);
+  }
+}
+
+export const PROBE_SOURCE = `(${installMessagesProbe.toString()})(window, ${JSON.stringify(STAGING_ORIGIN)}, ${JSON.stringify(PROBE_KEY)}, ${JSON.stringify(MESSAGES_CLIENT_OWNER)});`;
+
+export function pageMessagesState(origin, key) {
+  const probe = Object.prototype.hasOwnProperty.call(window, key) ? window[key] : null;
+  const container = document.getElementById('talkjs-container');
+  const frameHosts = [];
+  if (container) {
+    const frames = container.querySelectorAll('iframe');
+    for (let i = 0; i < frames.length; i += 1) {
+      let host = '';
+      try {
+        host = new URL(frames[i].src || 'about:blank', location.href).hostname;
+      } catch (error) {
+        host = '';
+      }
+      frameHosts.push(host);
+    }
+  }
+  return {
+    onStaging: location.origin === origin,
+    path: location.pathname,
+    hasContainer: Boolean(container),
+    alert: Boolean(container && container.querySelector('[role="alert"]')),
+    frameHosts,
+    probe: probe ? Object.assign({}, probe) : null,
+  };
+}
+
+export function pageProbeInstalled(key) {
+  const descriptor = Object.getOwnPropertyDescriptor(window, key);
+  return Boolean(descriptor && !descriptor.enumerable && descriptor.value && typeof descriptor.value.mounted === 'boolean');
+}
+
+// Reads the signed-in member, and only on the staging origin: Memberstack is
+// never called on any other page. Only the member id and each plan
+// connection's planId and status come back: no email, name, custom fields or
+// tokens. Node holds the id as a sensitive value and never prints a plan id.
+export async function pageCurrentMember(origin) {
+  if (location.origin !== origin) return { onStaging: false, ready: false, member: null };
+  const memberstack = window.$memberstackDom;
+  if (!memberstack || typeof memberstack.getCurrentMember !== 'function') return { onStaging: true, ready: false, member: null };
+  const response = await memberstack.getCurrentMember();
+  const data = response && response.data;
+  const id = data && typeof data.id === 'string' && data.id ? data.id : null;
+  if (!id) return { onStaging: true, ready: true, member: null };
+  const planConnections = [];
+  const connections = Array.isArray(data.planConnections) ? data.planConnections : [];
+  for (let i = 0; i < connections.length; i += 1) {
+    const connection = connections[i];
+    if (connection && typeof connection.planId === 'string') {
+      planConnections.push({ planId: connection.planId, status: typeof connection.status === 'string' ? connection.status : '' });
+    }
+  }
+  return { onStaging: true, ready: true, member: { id, planConnections } };
+}
+
+export function pageLocation() {
+  return location.href;
+}
+
+// --- Chrome and the DevTools Protocol ----------------------------------------
+
+// --sign-in runs the same flags without --headless. Both keep the mock
+// keychain and the password-store flag, so a headless run can read the
+// cookies a headed sign-in saved.
+export function chromeArgs(userDataDir, { headless = true } = {}) {
+  const args = [
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-extensions',
+    '--disable-sync',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--use-mock-keychain',
+    '--password-store=basic',
+    '--mute-audio',
+    'about:blank',
+  ];
+  return headless ? ['--headless', ...args] : args;
+}
+
+const isLocalDevToolsUrl = (value) => /^ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/devtools\/browser\/[A-Za-z0-9-]+$/.test(value);
+
+export function parseDevToolsActivePort(text) {
+  const [port = '', path = ''] = String(text).split(/\r?\n/).map((line) => line.trim());
+  if (!/^\d+$/.test(port)) return null;
+  const url = `ws://127.0.0.1:${port}${path}`;
+  return isLocalDevToolsUrl(url) ? url : null;
+}
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+class CdpConnection {
+  static connect(url, timeoutMs = CDP_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      const socket = new WebSocket(url);
+      const timer = setTimeout(() => {
+        try {
+          socket.close();
+        } catch {
+          // Already closed.
+        }
+        reject(new Error('the DevTools connection timed out'));
+      }, timeoutMs);
+      socket.addEventListener('open', () => {
+        clearTimeout(timer);
+        resolve(new CdpConnection(socket));
+      }, { once: true });
+      socket.addEventListener('error', () => {
+        clearTimeout(timer);
+        reject(new Error('the DevTools connection failed'));
+      }, { once: true });
+    });
+  }
+
+  constructor(socket) {
+    this.socket = socket;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.closed = false;
+    socket.addEventListener('message', (event) => this.onMessage(event.data));
+    socket.addEventListener('close', () => this.onClose());
+  }
+
+  // Never logs: params and results can carry member data.
+  send(method, params = {}, sessionId = undefined, timeoutMs = CDP_TIMEOUT_MS) {
+    if (this.closed) return Promise.reject(new Error(`${method}: the DevTools connection is closed`));
+    const id = this.nextId;
+    this.nextId += 1;
+    const message = { id, method, params };
+    if (sessionId) message.sessionId = sessionId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`${method} timed out`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer, method });
+      this.socket.send(JSON.stringify(message));
+    });
+  }
+
+  onMessage(data) {
+    let message;
+    try {
+      message = JSON.parse(typeof data === 'string' ? data : String(data));
+    } catch {
+      return;
+    }
+    if (message.id === undefined) return;
+    const entry = this.pending.get(message.id);
+    if (!entry) return;
+    this.pending.delete(message.id);
+    clearTimeout(entry.timer);
+    if (message.error) entry.reject(new Error(`${entry.method} failed: ${message.error.message || 'unknown error'}`));
+    else entry.resolve(message.result || {});
+  }
+
+  onClose() {
+    this.closed = true;
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`${entry.method}: the DevTools connection closed`));
+    }
+    this.pending.clear();
+  }
+
+  close() {
+    try {
+      this.socket.close();
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
+// Chrome processes still open (with their profile folders), for cleanup on
+// any exit.
+const liveBrowsers = new Set();
+
+function tempFolderRoots() {
+  const roots = [tmpdir()];
+  try {
+    roots.push(realpathSync(tmpdir()));
+  } catch {
+    // The temp folder as given is enough.
+  }
+  return roots;
+}
+
+// A throwaway profile is a mkdtemp folder directly in the OS temp folder whose
+// name starts with THROWAWAY_PREFIX. A session folder (<session dir>/starter
+// or /brand) never matches.
+export function isThrowawayProfileDir(dir, tempRoots = tempFolderRoots()) {
+  if (typeof dir !== 'string' || !isAbsolute(dir)) return false;
+  const resolved = resolve(dir);
+  const name = basename(resolved);
+  return name.startsWith(THROWAWAY_PREFIX)
+    && name.length > THROWAWAY_PREFIX.length
+    && tempRoots.some((root) => dirname(resolved) === resolve(root));
+}
+
+// The only folders any cleanup (normal or emergency) may delete: throwaway
+// profiles. A saved session is never one of them, even if a browser record
+// were mislabelled as throwaway.
+export function throwawayFoldersOf(browsers, tempRoots = tempFolderRoots()) {
+  return browsers
+    .filter((browser) => browser && browser.throwaway === true && isThrowawayProfileDir(browser.userDataDir, tempRoots))
+    .map((browser) => browser.userDataDir);
+}
+
+// Chrome writes its DevTools address to DevToolsActivePort in the profile.
+// Its stderr is not piped here: Chrome's crash handler inherits stderr and
+// can outlive Chrome when two run at once, which kept this process from
+// exiting. `staleActivePort` is what the file held before this launch: a
+// saved profile can keep it from an earlier run, and that port is dead.
+function waitForDevToolsUrl(child, userDataDir, timeoutMs, staleActivePort = null) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let poll = null;
+    let timer = null;
+    const finish = (error, url) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(poll);
+      if (error) reject(error);
+      else resolve(url);
+    };
+    child.once('error', (error) => finish(new Error(`Chrome did not start (${error.code || 'spawn error'})`)));
+    child.once('exit', (code, signal) => finish(new Error(`Chrome exited before DevTools was ready (${signal || code})`)));
+    poll = setInterval(async () => {
+      try {
+        const text = await readFile(join(userDataDir, 'DevToolsActivePort'), 'utf8');
+        const url = text === staleActivePort ? null : parseDevToolsActivePort(text);
+        if (url) finish(null, url);
+      } catch {
+        // Not written yet.
+      }
+    }, 200);
+    timer = setTimeout(() => finish(new Error('Chrome DevTools did not become ready')), timeoutMs);
+  });
+}
+
+function hasExited(child) {
+  return !child || child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
+}
+
+function waitForExit(child, timeoutMs) {
+  return new Promise((resolve) => {
+    if (hasExited(child)) {
+      resolve(true);
+      return;
+    }
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
+// With `profileDir` (a saved session) Chrome runs on that profile, which is
+// never deleted here. Without it Chrome gets a throwaway profile in the OS
+// temp folder, removed on exit. `headless: false` is only for --sign-in.
+async function launchChrome(chromePath, { profileDir = null, headless = true } = {}) {
+  const throwaway = profileDir === null;
+  const userDataDir = throwaway ? await mkdtemp(join(tmpdir(), THROWAWAY_PREFIX)) : profileDir;
+  const browser = { child: null, cdp: null, userDataDir, throwaway, closed: false };
+  liveBrowsers.add(browser);
+  try {
+    const staleActivePort = throwaway ? null : await readFile(join(userDataDir, 'DevToolsActivePort'), 'utf8').catch(() => null);
+    browser.child = spawn(chromePath, chromeArgs(userDataDir, { headless }), { stdio: 'ignore' });
+    const url = await waitForDevToolsUrl(browser.child, userDataDir, CHROME_START_TIMEOUT_MS, staleActivePort);
+    browser.cdp = await CdpConnection.connect(url);
+    return browser;
+  } catch (error) {
+    await closeChrome(browser);
+    throw error;
+  }
+}
+
+function sendSignal(child, signal) {
+  try {
+    if (!hasExited(child)) child.kill(signal);
+  } catch {
+    // Already gone.
+  }
+}
+
+// Browser.close first, so Chrome shuts down cleanly and writes its profile.
+// Then SIGTERM (Chrome's own clean shutdown), and SIGKILL only when Chrome
+// still has not exited after that.
+async function stopChrome(browser, graceMs) {
+  const { child, cdp } = browser;
+  if (cdp) {
+    if (!cdp.closed) await cdp.send('Browser.close', {}, undefined, 5000).catch(() => {});
+    cdp.close();
+  }
+  if (await waitForExit(child, cdp ? graceMs : 0)) return;
+  sendSignal(child, 'SIGTERM');
+  if (await waitForExit(child, graceMs)) return;
+  sendSignal(child, 'SIGKILL');
+  await waitForExit(child, 5000);
+}
+
+async function removeThrowawayFolders(browser, retries) {
+  for (const dir of throwawayFoldersOf([browser])) {
+    await rm(dir, { recursive: true, force: true, maxRetries: retries, retryDelay: 200 }).catch(() => {});
+  }
+}
+
+async function closeChrome(browser) {
+  if (!browser || browser.closed) return;
+  browser.closed = true;
+  await stopChrome(browser, browser.throwaway ? THROWAWAY_CLOSE_MS : SAVED_PROFILE_CLOSE_MS);
+  await removeThrowawayFolders(browser, 5);
+  liveBrowsers.delete(browser);
+}
+
+// For signals, the run watchdog and crashes. Each Chrome still gets
+// Browser.close before any kill, so a saved profile is not corrupted. Chrome's
+// helper processes keep writing to a profile for a moment after the browser
+// process dies, so a throwaway folder is deleted with retries. Saved session
+// folders are never deleted. Capped so the process always ends.
+const EMERGENCY_CLEANUP_MS = 15000;
+
+function emergencyCleanupThenExit(code) {
+  const browsers = [...liveBrowsers];
+  const cleanup = Promise.all(browsers.map(async (browser) => {
+    browser.closed = true;
+    await stopChrome(browser, 4000);
+    await removeThrowawayFolders(browser, 10);
+    liveBrowsers.delete(browser);
+  }));
+  const cap = new Promise((done) => setTimeout(done, EMERGENCY_CLEANUP_MS).unref());
+  Promise.race([cleanup, cap]).finally(() => process.exit(code));
+}
+
+// Synchronous last resort on process exit; normally nothing is left by then.
+// A Chrome on a saved profile gets SIGTERM (a clean shutdown), never SIGKILL.
+function emergencyCleanup() {
+  for (const browser of liveBrowsers) {
+    sendSignal(browser.child, browser.throwaway ? 'SIGKILL' : 'SIGTERM');
+    for (const dir of throwawayFoldersOf([browser])) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        // Best effort; the folder is in the OS temp directory.
+      }
+    }
+  }
+  liveBrowsers.clear();
+}
+
+// A page in the profile's default context, where a saved session's cookies
+// and storage live (Target.createBrowserContext would start an empty one).
+// Reuses the tab Chrome opened on about:blank.
+async function openPage(cdp) {
+  const { targetInfos = [] } = await cdp.send('Target.getTargets');
+  const pages = targetInfos.filter((info) => info.type === 'page');
+  const existing = pages.find((info) => info.url === 'about:blank') || pages[0];
+  const { targetId } = existing || await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  await cdp.send('Page.enable', {}, sessionId);
+  return { targetId, sessionId };
+}
+
+// The ids of every target Chrome has open, or null when the read failed or
+// timed out. A failed read says nothing about whether the window is open.
+async function readTargetIds(cdp) {
+  try {
+    const { targetInfos = [] } = await cdp.send('Target.getTargets', {}, undefined, 5000);
+    return targetInfos.map((info) => info && info.targetId);
+  } catch {
+    return null;
+  }
+}
+
+// How many successful target reads in a row must miss the sign-in tab before
+// --sign-in counts the window as closed.
+export const TAB_MISSING_READS = 2;
+
+// --sign-in ends the wait as "window closed" only on hard evidence: Chrome
+// exited, the DevTools connection closed, or the sign-in tab was missing from
+// TAB_MISSING_READS successful target reads in a row. A slow or failed read
+// (targetIds null) neither counts as missing nor resets the count, so one bad
+// DevTools call can never throw away a sign-in in progress.
+export function makeWindowWatch(targetId) {
+  let misses = 0;
+  return ({ exited = false, connectionClosed = false, targetIds = null } = {}) => {
+    if (exited || connectionClosed) return true;
+    if (!Array.isArray(targetIds)) return false;
+    misses = targetIds.includes(targetId) ? 0 : misses + 1;
+    return misses >= TAB_MISSING_READS;
+  };
+}
+
+async function navigate(cdp, page, pathOrUrl) {
+  const url = stagingUrl(pathOrUrl);
+  const { errorText } = await cdp.send('Page.navigate', { url }, page.sessionId);
+  if (errorText) throw new Error(`navigation failed (${errorText})`);
+}
+
+// Calls one of the page functions above in the page's main world. Arguments
+// travel as CDP call arguments, so values are never spliced into source text.
+async function callInPage(cdp, page, fn, args = [], timeoutMs = EVAL_TIMEOUT_MS) {
+  const objectGroup = 'staging-messages-e2e';
+  const { result: win } = await cdp.send('Runtime.evaluate', { expression: 'window', objectGroup }, page.sessionId, timeoutMs);
+  if (!win || !win.objectId) throw new Error('the page window is not available');
+  try {
+    const response = await cdp.send('Runtime.callFunctionOn', {
+      functionDeclaration: fn.toString(),
+      objectId: win.objectId,
+      arguments: args.map((value) => ({ value })),
+      awaitPromise: true,
+      returnByValue: true,
+      silent: true,
+    }, page.sessionId, timeoutMs);
+    if (response.exceptionDetails) throw new Error(`${fn.name} threw in the page`);
+    return response.result ? response.result.value : undefined;
+  } finally {
+    cdp.send('Runtime.releaseObjectGroup', { objectGroup }, page.sessionId).catch(() => {});
+  }
+}
+
+// Polls a page function until isDone(value) or the timeout. Errors while the
+// page navigates are expected and retried.
+async function pollPage(cdp, page, fn, args, isDone, { timeoutMs = CHECK_TIMEOUT_MS, onValue = () => {} } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let value = null;
+  for (;;) {
+    try {
+      value = await callInPage(cdp, page, fn, args);
+      onValue(value);
+      if (isDone(value)) return { value, timedOut: false };
+    } catch {
+      // Navigation in progress or context replaced; try again.
+    }
+    if (Date.now() >= deadline) return { value, timedOut: true };
+    await sleep(POLL_MS);
+  }
+}
+
+// --- Runs --------------------------------------------------------------------
+
+const holdMemberId = (sensitive) => (value) => {
+  const id = value && value.member && value.member.id;
+  if (typeof id === 'string' && id) sensitive.add(id);
+};
+
+// Full run: opens /login on the saved profile and reads who Memberstack says
+// is signed in. Done once a member shows up, or once Memberstack has reported
+// nobody for LOGGED_OUT_SETTLE_MS. The run itself never signs anyone in.
+async function checkSavedSignIn(cdp, page, role, sensitive) {
+  await navigate(cdp, page, LOGIN_PATH);
+  let loggedOutSince = null;
+  const read = await pollPage(cdp, page, pageCurrentMember, [STAGING_ORIGIN], (value) => {
+    if (!value || !value.onStaging || !value.ready) {
+      loggedOutSince = null;
+      return false;
+    }
+    if (value.member) return true;
+    if (loggedOutSince === null) loggedOutSince = Date.now();
+    return Date.now() - loggedOutSince >= LOGGED_OUT_SETTLE_MS;
+  }, { onValue: holdMemberId(sensitive) });
+  const value = read.value;
+  const name = CHECKS.signedIn(role);
+  if (value && !value.onStaging) return { result: fail(name, 'the page left the staging site') };
+  if (!value || !value.ready) {
+    return { result: fail(name, `Memberstack did not become ready on ${LOGIN_PATH} (waited ${CHECK_TIMEOUT_MS / 1000} s)`) };
+  }
+  const result = evaluateSavedMember(role, value.member);
+  return { result, memberId: result.ok ? value.member.id : null };
+}
+
+// --sign-in: waits for a person to sign in by hand in the visible window.
+// Reads the page only while it is on the staging origin. Returns { member },
+// { closed: true } (see makeWindowWatch) or { timedOut: true }. The options
+// exist for the unit tests.
+export async function waitForSignIn(browser, page, sensitive, { timeoutMs = SIGN_IN_TIMEOUT_MS, pollMs = SIGN_IN_POLL_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const hold = holdMemberId(sensitive);
+  const windowClosed = makeWindowWatch(page.targetId);
+  for (;;) {
+    const gone = hasExited(browser.child) || browser.cdp.closed;
+    const targetIds = gone ? null : await readTargetIds(browser.cdp);
+    if (windowClosed({ exited: hasExited(browser.child), connectionClosed: browser.cdp.closed, targetIds })) return { closed: true };
+    try {
+      const value = await callInPage(browser.cdp, page, pageCurrentMember, [STAGING_ORIGIN]);
+      hold(value);
+      if (value && value.onStaging && value.member) return { member: value.member };
+    } catch {
+      // Navigating, a page that is mid-login, or a slow DevTools call; try again.
+    }
+    if (Date.now() >= deadline) return { timedOut: true };
+    await sleep(pollMs);
+  }
+}
+
+// One role of --sign-in: prepare the folder, open Chrome headed on it, wait
+// for the person, check the account's plan, close Chrome cleanly, report.
+async function signInRole(chrome, sessionDir, role, report, sensitive) {
+  const prepared = await prepareSignInFolder(sessionDir, role);
+  if (prepared.error) {
+    report(prepared.error);
+    return false;
+  }
+  // A folder this run made that never held a verified sign-in is removed, so
+  // a retry starts clean and a full run never mistakes it for a session.
+  const discardIfNew = async () => {
+    if (prepared.createdNow) await deleteSavedSession(sessionDir, role);
+  };
+
+  const browser = await startChrome(chrome, report, { role, profileDir: prepared.dir, headless: false });
+  if (!browser) {
+    await discardIfNew();
+    return false;
+  }
+  let outcome;
+  try {
+    const page = await openPage(browser.cdp);
+    await navigate(browser.cdp, page, SIGN_IN_PATH);
+    console.log(signInPrompt(role));
+    outcome = await waitForSignIn(browser, page, sensitive);
+    if (outcome.member) await sleep(SIGN_IN_SETTLE_MS);
+  } catch (error) {
+    outcome = { error };
+  } finally {
+    await closeChrome(browser);
+  }
+
+  if (outcome.member) {
+    const result = evaluateSignInMember(role, outcome.member);
+    // The wrong account: drop the whole profile so a retry starts clean.
+    if (!result.ok) await deleteSavedSession(sessionDir, role);
+    report(result);
+    return result.ok;
+  }
+  await discardIfNew();
+  let reason = 'the Chrome window was closed before sign-in finished';
+  if (outcome.timedOut) reason = `no sign-in within ${SIGN_IN_TIMEOUT_MS / 60000} minutes`;
+  else if (outcome.error) reason = errorReason(outcome.error);
+  report(fail(CHECKS.signIn(role), reason));
+  return false;
+}
+
+async function runSignIn(env, roles, report, sensitive) {
+  const session = checkSessionDir(env);
+  report(session.result);
+  const chrome = resolveChromePath(env);
+  const found = await chromeCheck(chrome);
+  report(found);
+  if (!session.result.ok || !found.ok) return;
+
+  for (let index = 0; index < roles.length; index += 1) {
+    if (await signInRole(chrome, session.dir, roles[index], report, sensitive)) continue;
+    // Stop at the first failure so the person can read it before another
+    // window opens.
+    for (const later of roles.slice(index + 1)) {
+      report(fail(CHECKS.signIn(later), `not run: ${roles[index]} sign-in did not finish`));
+    }
+    return;
+  }
+}
+
+// --forget-sessions [starter|brand]: deletes the named role's saved session,
+// or both, through deleteSavedSession (marked folders only).
+async function runForget(env, roles, report) {
+  const session = checkSessionDir(env);
+  if (!session.result.ok) {
+    report(session.result);
+    return;
+  }
+  for (const role of roles) {
+    const outcome = await deleteSavedSession(session.dir, role);
+    if (outcome === 'deleted') report(pass(CHECKS.forgotten(role)));
+    else if (outcome === 'none') report(pass(CHECKS.nothingToForget(role)));
+    else report(fail(CHECKS.forgotten(role), outcome === 'in-use' ? IN_USE_REASON : UNMARKED_REASON, { setup: true }));
+  }
+}
+
+async function checkMessages(cdp, page, role, target, expectedConversationId, report, sensitive) {
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PROBE_SOURCE }, page.sessionId);
+  await navigate(cdp, page, messagesUrlFor(target));
+
+  const read = (isDone) => pollPage(cdp, page, pageMessagesState, [STAGING_ORIGIN, PROBE_KEY], isDone, {
+    onValue: (state) => {
+      const probe = state && state.probe;
+      if (!probe) return;
+      for (const id of [probe.authorizedId, probe.selectRequestedId, probe.selectedId]) {
+        if (id) sensitive.add(String(id));
+      }
+    },
+  });
+
+  const mount = await read(inboxSettled);
+  const mounted = withWait(evaluateInboxMount(role, mount.value), mount.timedOut);
+  report(mounted);
+  if (!mounted.ok) return { selectedId: null, skipped: 'not run: the inbox did not mount' };
+
+  const authorized = await read(authorizeSettled);
+  const authorizedResult = withWait(evaluateAuthorized(role, authorized.value, { conversationId: expectedConversationId }), authorized.timedOut);
+  report(authorizedResult);
+  if (!authorizedResult.ok) return { selectedId: null, skipped: 'not run: the conversation was not authorized' };
+
+  const selected = await read(selectionSettled);
+  const selectedResult = withWait(evaluateSelected(role, selected.value), selected.timedOut);
+  report(selectedResult);
+  return { selectedId: selectedResult.ok ? selected.value.probe.selectedId : null };
+}
+
+// One headless Chrome per role, each on that role's saved profile (`profiles`),
+// and only one open at a time: with two open at once, Chrome's crash handler
+// stayed running after the run. Each role's Chrome opens twice, once to check
+// the saved session and once for /messages, and is closed cleanly each time.
+async function runSignedIn(chrome, profiles, conversationId, report, sensitive) {
+  const roles = {};
+  for (const role of ROLES) {
+    roles[role] = {
+      memberId: null,
+      selectedId: null,
+      pending: new Set([CHECKS.signedIn(role), CHECKS.inboxMounted(role), CHECKS.authorized(role), CHECKS.selected(role)]),
+    };
+  }
+  const reportFor = (role) => (result) => {
+    roles[role].pending.delete(result.name);
+    report(result);
+  };
+  const failRest = (role, reason) => {
+    for (const name of roles[role].pending) report(fail(name, reason));
+    roles[role].pending.clear();
+  };
+
+  // Check both saved sessions first: without a fixed conversation id, each
+  // role needs the other's member id for /messages?with=.
+  for (const role of ROLES) {
+    const browser = await startChrome(chrome, report, { role, profileDir: profiles[role] });
+    if (!browser) return;
+    try {
+      const page = await openPage(browser.cdp);
+      const outcome = await checkSavedSignIn(browser.cdp, page, role, sensitive);
+      if (outcome.result.ok) roles[role].memberId = outcome.memberId;
+      reportFor(role)(outcome.result);
+    } catch (error) {
+      reportFor(role)(fail(CHECKS.signedIn(role), errorReason(error)));
+    } finally {
+      await closeChrome(browser);
+    }
+  }
+
+  // One role at a time, Starter first, so a ?with= pair is provisioned once.
+  for (const role of ROLES) {
+    const other = role === 'starter' ? 'brand' : 'starter';
+    if (!roles[role].memberId) {
+      failRest(role, `not run: ${role} did not sign in`);
+      continue;
+    }
+    let target;
+    if (conversationId) target = { conversationId };
+    else if (roles[other].memberId) target = { counterpartId: roles[other].memberId };
+    else {
+      failRest(role, `not run: ${other} did not sign in, so there is no conversation partner`);
+      continue;
+    }
+    let browser = null;
+    try {
+      browser = await launchChrome(chrome.path, { profileDir: profiles[role] });
+      const page = await openPage(browser.cdp);
+      const outcome = await checkMessages(browser.cdp, page, role, target, conversationId, reportFor(role), sensitive);
+      roles[role].selectedId = outcome.selectedId;
+      if (outcome.skipped) failRest(role, outcome.skipped);
+    } catch (error) {
+      failRest(role, browser
+        ? errorReason(error)
+        : `Chrome did not start again: ${await launchFailureReason(profiles[role], error)}`);
+    } finally {
+      await closeChrome(browser);
+    }
+    failRest(role, 'not run');
+  }
+
+  report(evaluateSharedConversation(roles.starter.selectedId, roles.brand.selectedId));
+}
+
+// A launch that fails because another Chrome holds the saved profile says so.
+async function launchFailureReason(profileDir, error) {
+  if (profileDir && profileInUse(await readProfileLock(profileDir))) return IN_USE_REASON;
+  return errorReason(error);
+}
+
+async function startChrome(chrome, report, { role = null, profileDir = null, headless = true } = {}) {
+  const name = role ? CHECKS.roleChromeStarted(role) : CHECKS.chromeStarted;
+  try {
+    const browser = await launchChrome(chrome.path, { profileDir, headless });
+    report(pass(name));
+    return browser;
+  } catch (error) {
+    report(fail(name, await launchFailureReason(profileDir, error), { setup: true }));
+    return null;
+  }
+}
+
+async function runFull(env, report, sensitive) {
+  const conversation = parseConversation(env);
+  if (conversation.conversationId) sensitive.add(conversation.conversationId);
+  const setup = conversationChecks(conversation);
+  const session = checkSessionDir(env);
+  setup.push(session.result);
+  if (session.result.ok) {
+    for (const role of ROLES) {
+      setup.push(evaluateSavedSession(role, await inspectSessionFolder(sessionFolder(session.dir, role))));
+    }
+  }
+  const chrome = resolveChromePath(env);
+  setup.push(await chromeCheck(chrome));
+  for (const result of setup) report(result);
+  if (setup.some((result) => !result.ok)) return;
+
+  for (const result of await fetchCanary()) report(result);
+
+  // The run never deletes or rewrites a saved profile; Chrome itself may
+  // update it.
+  const profiles = {};
+  for (const role of ROLES) profiles[role] = sessionFolder(session.dir, role);
+  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive);
+}
+
+async function runSmoke(env, report) {
+  const chrome = resolveChromePath(env);
+  const found = await chromeCheck(chrome);
+  report(found);
+  if (!found.ok) return;
+
+  const browser = await startChrome(chrome, report);
+  if (!browser) return;
+  const pending = new Set([CHECKS.smokeLogin, CHECKS.smokeNext, CHECKS.smokeProbe]);
+  const reportSmoke = (result) => {
+    pending.delete(result.name);
+    report(result);
+  };
+  try {
+    const page = await openPage(browser.cdp);
+    // The same probe the signed-in run uses: the redirect checks below then
+    // also prove the page behaves normally with it in place.
+    await browser.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PROBE_SOURCE }, page.sessionId);
+    await navigate(browser.cdp, page, MESSAGES_PATH);
+    const landed = await pollPage(browser.cdp, page, pageLocation, [], (href) => {
+      try {
+        return new URL(href).pathname === LOGIN_PATH;
+      } catch {
+        return false;
+      }
+    });
+    for (const result of evaluateSmoke(landed.value)) reportSmoke(withWait(result, landed.timedOut));
+    const installed = await callInPage(browser.cdp, page, pageProbeInstalled, [PROBE_KEY]);
+    reportSmoke(installed === true
+      ? pass(CHECKS.smokeProbe)
+      : fail(CHECKS.smokeProbe, 'the probe object is missing or enumerable on the staging page'));
+  } catch (error) {
+    for (const name of pending) report(fail(name, errorReason(error)));
+  } finally {
+    await closeChrome(browser);
+  }
+}
+
+export async function main(argv = process.argv.slice(2), env = process.env) {
+  const sensitive = new Set();
+  activeSensitive = sensitive;
+  const results = [];
+  const report = (result) => {
+    results.push(result);
+    console.log(formatLine(result, sensitive));
+  };
+
+  let args;
+  try {
+    args = parseArgs(argv);
+  } catch (error) {
+    report(fail('arguments', errorReason(error), { setup: true }));
+    console.log(USAGE);
+    return EXIT_CODES.setup;
+  }
+  if (args.mode === 'help') {
+    console.log(USAGE);
+    return EXIT_CODES.passed;
+  }
+
+  try {
+    if (args.mode === 'canary') {
+      for (const result of await fetchCanary()) report(result);
+    } else if (args.mode === 'smoke') {
+      await runSmoke(env, report);
+    } else if (args.mode === 'sign-in') {
+      await runSignIn(env, args.roles, report, sensitive);
+    } else if (args.mode === 'forget') {
+      await runForget(env, args.roles, report);
+    } else {
+      await runFull(env, report, sensitive);
+    }
+  } catch (error) {
+    report(fail(CHECKS.run, errorReason(error)));
+  }
+  console.log(formatSummary(results));
+  return exitCodeFor(results);
+}
+
+function isDirectRun() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
+  // Anything that ends the process before main() settles counts as a failure.
+  process.exitCode = EXIT_CODES.failed;
+  process.once('exit', emergencyCleanup);
+  for (const [signal, code] of [['SIGHUP', 129], ['SIGINT', 130], ['SIGTERM', 143]]) {
+    process.once(signal, () => emergencyCleanupThenExit(code));
+  }
+  // Replaces Node's default crash print (stack and error properties) with one
+  // redacted line, so no error path writes unredacted text.
+  let crashed = false;
+  const onCrash = (error) => {
+    if (crashed) return;
+    crashed = true;
+    const line = `FAIL ${CHECKS.run}: ${sanitize(errorReason(error), activeSensitive) || 'crashed'}\n`;
+    process.stdout.write(line, () => emergencyCleanupThenExit(EXIT_CODES.failed));
+  };
+  process.on('uncaughtException', onCrash);
+  process.on('unhandledRejection', onCrash);
+  let timeoutMs = RUN_TIMEOUT_MS;
+  try {
+    timeoutMs = runTimeoutMs(parseArgs(process.argv.slice(2)));
+  } catch {
+    // main() reports the bad argument.
+  }
+  const watchdog = setTimeout(() => {
+    const line = `FAIL ${CHECKS.run}: stopped after ${timeoutMs / 60000} min\n`;
+    process.stdout.write(line, () => emergencyCleanupThenExit(EXIT_CODES.failed));
+  }, timeoutMs);
+  watchdog.unref();
+  main().then((code) => {
+    process.exitCode = code;
+  }, (error) => {
+    console.log(`FAIL ${CHECKS.run}: ${sanitize(errorReason(error), activeSensitive)}`);
+    process.exitCode = EXIT_CODES.failed;
+  });
+}
