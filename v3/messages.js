@@ -67,9 +67,10 @@
  * Call request row (US-004, staging only): for a Starter (talent) member on
  * the exact hosts the-starters-3-0.webflow.io, localhost or 127.0.0.1, this
  * module loads v3/call-request-adapter.js and v3/messages-call-request.js from
- * the same jsDelivr ref as itself and installs the row after the mount. On
- * every other host, and for every Brand, it requests neither file. Any failure
- * there leaves the inbox as it is. Wiring:
+ * the same jsDelivr ref as itself, with its own query string (so a refresh
+ * value on the page tag refreshes them too), and installs the row after the
+ * mount. On every other host, and for every Brand, it requests neither file.
+ * Any failure there leaves the inbox as it is. Wiring:
  * docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action-row-and-time-picker
  */
 ;(function () {
@@ -1082,7 +1083,30 @@
     return url.origin + url.pathname.replace(/messages\.js$/, '')
   }
 
-  function loadCallRequestScript(base, file, ready) {
+  // A query the call request files may carry: a leading `?` and then only
+  // letters, digits and `.`, `_`, `~`, `-`, `=`, `&`, at most 128 characters.
+  const CALL_REQUEST_QUERY = /^\?[A-Za-z0-9._~=&-]{1,127}$/
+
+  /**
+   * The query string of this file's own URL (for example `?v=1.59.732&s=...`),
+   * to put on the call request files so a cache-busting value on the page tag
+   * refreshes them too: browsers keep jsDelivr files for 7 days, and jsDelivr
+   * ignores the query for its own cache. Only called once callRequestScriptBase
+   * has allowed the load. '' (load without a query) when it is missing or
+   * outside CALL_REQUEST_QUERY.
+   * @returns {string}
+   */
+  function callRequestQuery(scriptSrc) {
+    let search = ''
+    try {
+      search = new URL(String(scriptSrc || '')).search
+    } catch {
+      return ''
+    }
+    return CALL_REQUEST_QUERY.test(search) ? search : ''
+  }
+
+  function loadCallRequestScript(base, file, query, ready) {
     if (ready()) return Promise.resolve()
     return new Promise((resolve, reject) => {
       const script = document.createElement('script')
@@ -1099,7 +1123,7 @@
         finish(new Error(file + ' did not load in time'))
       }, CALL_REQUEST_LOAD_TIMEOUT_MS)
       script.async = true
-      script.src = base + file
+      script.src = base + file + query
       script.dataset.startersCallRequest = 'true'
       script.onload = () => {
         finish(ready() ? null : new Error(file + ' is invalid'))
@@ -1120,23 +1144,25 @@
    */
   function prepareCallRequest(member) {
     let base = ''
+    let query = ''
     try {
       base = callRequestScriptBase(
         MESSAGES_SCRIPT_SRC,
         window.location && window.location.hostname,
       )
       if (!base || roleFamily(member) !== 'talent') return null
+      query = callRequestQuery(MESSAGES_SCRIPT_SRC)
     } catch {
       return null
     }
     const loading = Promise.all([
-      loadCallRequestScript(base, 'call-request-adapter.js', () =>
+      loadCallRequestScript(base, 'call-request-adapter.js', query, () =>
         Boolean(
           window.StartersCallRequestAdapter &&
             typeof window.StartersCallRequestAdapter.create === 'function',
         ),
       ),
-      loadCallRequestScript(base, 'messages-call-request.js', () =>
+      loadCallRequestScript(base, 'messages-call-request.js', query, () =>
         Boolean(
           window.StartersMessagesCallRequest &&
             typeof window.StartersMessagesCallRequest.install === 'function',

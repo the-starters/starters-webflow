@@ -22,7 +22,9 @@
 // tree. A full run reuses both saved profiles in headless Chrome. Optional
 // STAGING_MESSAGES_CONVERSATION_ID opens that conversation for both roles;
 // without it each role opens /messages?with=<the other role's member id>.
-// CHROME_PATH overrides the Chrome binary.
+// CHROME_PATH overrides the Chrome binary. Every page it opens has Chrome's
+// HTTP cache off (see pageSetupCommands), so a run always tests what staging
+// and jsDelivr serve now, never a saved profile's cached copy.
 //
 // Output is one `PASS <check>` or `FAIL <check>: <reason>` line per check, then
 // a SUMMARY line. It never prints member ids, emails, names, plan ids, tokens,
@@ -2293,16 +2295,35 @@ function emergencyCleanup() {
   liveBrowsers.clear();
 }
 
+// Sent, in this order, to every page the checker opens, before its first
+// navigation. Chrome's HTTP cache is off for the page (DevTools
+// Network.setCacheDisabled, the same as "Disable cache" in DevTools), so every
+// run tests what staging and jsDelivr serve now. jsDelivr sends the Messages
+// files with `cache-control: max-age=604800` and the staging page tag URL never
+// changes, so a saved profile would otherwise run week-old code.
+// setCacheDisabled only acts while the Network domain is on, hence
+// Network.enable first. It changes no cookie or storage, and --local-code's
+// Fetch interception still serves its four files: a request that skips the
+// cache still reaches the paused URL patterns.
+export function pageSetupCommands() {
+  return [
+    { method: 'Page.enable', params: {} },
+    { method: 'Network.enable', params: {} },
+    { method: 'Network.setCacheDisabled', params: { cacheDisabled: true } },
+  ];
+}
+
 // A page in the profile's default context, where a saved session's cookies
 // and storage live (Target.createBrowserContext would start an empty one).
-// Reuses the tab Chrome opened on about:blank.
-async function openPage(cdp) {
+// Reuses the tab Chrome opened on about:blank. A failed setup command fails
+// the open, so a run never goes on with the cache on.
+export async function openPage(cdp) {
   const { targetInfos = [] } = await cdp.send('Target.getTargets');
   const pages = targetInfos.filter((info) => info.type === 'page');
   const existing = pages.find((info) => info.url === 'about:blank') || pages[0];
   const { targetId } = existing || await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-  await cdp.send('Page.enable', {}, sessionId);
+  for (const { method, params } of pageSetupCommands()) await cdp.send(method, params, sessionId);
   return { targetId, sessionId };
 }
 

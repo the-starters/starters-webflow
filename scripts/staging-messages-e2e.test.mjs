@@ -95,6 +95,8 @@ import {
   memberFitsRole,
   messagesUrlFor,
   nextPointsToMessages,
+  openPage,
+  pageSetupCommands,
   pageCurrentMember,
   pageMessagesState,
   pageProbeInstalled,
@@ -755,6 +757,57 @@ test('waitForSignIn: closed only when Chrome quits, DevTools drops, or the tab i
   const dropped = fakeSignInWindow([{ connectionClosed: true, member: signedIn }]);
   assert.deepEqual(await waitForSignIn(dropped.browser, dropped.page, new Set(), FAST_WAIT), { closed: true });
   assert.equal(dropped.cdp.targetReads, 0);
+});
+
+// A DevTools connection that records what openPage sends. `fails` names a
+// method that rejects.
+function fakePageCdp({ targets = [{ targetId: 'blank-tab', type: 'page', url: 'about:blank' }], fails = null } = {}) {
+  const sent = [];
+  return {
+    sent,
+    async send(method, params = {}, sessionId = undefined) {
+      sent.push({ method, params, sessionId });
+      if (method === fails) throw new Error(`${method} failed`);
+      if (method === 'Target.getTargets') return { targetInfos: targets };
+      if (method === 'Target.createTarget') return { targetId: 'new-tab' };
+      if (method === 'Target.attachToTarget') return { sessionId: `session-for-${params.targetId}` };
+      return {};
+    },
+  };
+}
+
+test('every page the checker opens has the HTTP cache off before its first navigation', async () => {
+  assert.deepEqual(pageSetupCommands(), [
+    { method: 'Page.enable', params: {} },
+    { method: 'Network.enable', params: {} },
+    { method: 'Network.setCacheDisabled', params: { cacheDisabled: true } },
+  ]);
+
+  // The about:blank tab Chrome opened, another tab, or a new one.
+  for (const [targets, targetId] of [
+    [[{ targetId: 'other-tab', type: 'page', url: 'https://example.com/' }, { targetId: 'blank-tab', type: 'page', url: 'about:blank' }], 'blank-tab'],
+    [[{ targetId: 'worker', type: 'service_worker', url: '' }, { targetId: 'only-tab', type: 'page', url: 'chrome://newtab/' }], 'only-tab'],
+    [[], 'new-tab'],
+  ]) {
+    const cdp = fakePageCdp({ targets });
+    const page = await openPage(cdp);
+    const sessionId = `session-for-${targetId}`;
+    assert.deepEqual(page, { targetId, sessionId });
+    const attach = cdp.sent.findIndex((call) => call.method === 'Target.attachToTarget');
+    assert.deepEqual(cdp.sent[attach].params, { targetId, flatten: true });
+    // Exactly the setup commands, in order, on the page's own session, and
+    // nothing after them: the caller navigates only once openPage returns.
+    assert.deepEqual(cdp.sent.slice(attach + 1), pageSetupCommands().map((command) => ({ ...command, sessionId })));
+    assert.equal(cdp.sent.some((call) => call.method === 'Page.navigate'), false);
+  }
+});
+
+test('a page whose cache cannot be turned off is never used', async () => {
+  for (const fails of ['Network.enable', 'Network.setCacheDisabled']) {
+    const cdp = fakePageCdp({ fails });
+    await assert.rejects(openPage(cdp), new RegExp(`${fails.replace('.', '\\.')} failed`));
+    assert.equal(cdp.sent.at(-1).method, fails);
+  }
 });
 
 test('waitForSignIn: times out when nobody signs in, even if every read fails', async () => {

@@ -22,9 +22,12 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   `--read-time` check (21 of 21). See
   [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time).
 - The Starter's call request row (US-004) is built and unit tested, and it
-  passes live on staging with this branch's code served by the checker
-  (`--local-code --call-request-row`, 29 of 29 on 2026-12-15). Staging serves
-  it only after the merge and a jsDelivr `@main` purge. See
+  passed live on staging with this branch's code served by the checker
+  (`--local-code --call-request-row`, 29 of 29 on 2026-12-15). It is merged
+  to `main` (PR #1220) and jsDelivr `@main` was purged, so staging serves it.
+  A browser that loaded `/messages` in the 7 days before keeps its cached
+  `messages.js` until the planned refresh marker is on the staging tag (see
+  [How staging loads Messages](#how-staging-loads-messages)). See
   [Starter action row and time picker](#starter-action-row-and-time-picker).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15; thestarters.com still loads releases (see
@@ -186,6 +189,17 @@ waits up to 10 minutes per role instead.
 When a step fails, the checks after it for that role print `FAIL ...: not run`
 with the reason, so every run that gets Chrome started prints the same list.
 
+Every page the checker opens has Chrome's HTTP cache off (DevTools
+`Network.enable`, then `Network.setCacheDisabled { cacheDisabled: true }`,
+sent before the first navigation; the same as DevTools' "Disable cache"). The
+saved profiles are reused run after run, and jsDelivr lets a browser keep the
+Messages files for 7 days, so without it a run would test a week-old
+`messages.js` (see [How staging loads Messages](#how-staging-loads-messages)).
+It changes no cookie or storage, and `--local-code` still serves its four
+files: a request that skips the cache still reaches the paused URLs. If Chrome
+refuses either command, the page is not used and the role's checks fail.
+`scripts/staging-messages-e2e.test.mjs` covers the commands and their order.
+
 The browser checks read the page through a test-only probe. Before `/messages`
 loads, the script installs it with `Page.addScriptToEvaluateOnNewDocument`. It
 waits for the page to assign `window.StartersTalkJsSessionOwner`, then wraps
@@ -293,11 +307,47 @@ host. A small inline script writes the two Messages script tags:
   files as before. The switch was published to the staging address only, so
   the live page still has the old static `@latest` tags. The next live publish,
   by anyone, carries the switch there, and it loads the same `@latest` files.
-- **Purge after a merge.** jsDelivr caches `@main`. After merging Messages
-  changes to `main`, purge each changed file so staging picks it up, for
-  example
-  `https://purge.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js`.
-  Then rerun the staging check.
+- **Purge after a merge.** jsDelivr caches `@main` on its CDN and ignores the
+  query string for that cache. After merging Messages changes to `main`, purge
+  each changed file so jsDelivr serves the new copy, for example
+  `https://purge.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js`
+  (for US-004 also `v3/messages-call-request.js` and
+  `v3/call-request-adapter.js`). Then rerun the staging check.
+- **Browsers keep the files for 7 days.** jsDelivr serves these files with
+  `cache-control: public, max-age=604800`. The purge refreshes jsDelivr, not
+  the browsers that already loaded `/messages`: the tag URL
+  (`@main/v3/messages.js?v=1.59.732`) never changes, so a browser that loaded
+  it in the last 7 days runs its cached copy without asking jsDelivr. Found on
+  2026-12-15: after the US-004 merge and purge, jsDelivr served `main` byte for
+  byte, but the checker's saved profiles still ran the pre-US-004
+  `messages.js` and showed no row. The same goes for the team's browsers.
+  - The staging check now turns Chrome's HTTP cache off in every page it
+    opens (see [Checks](#checks)), so it always tests what staging serves.
+  - A person can get the new code now with a hard reload of `/messages`
+    (Cmd+Shift+R) or DevTools' "Disable cache".
+  - `messages.js` puts its own query string on the two call request files it
+    loads (staging and localhost only; below), so a new value on the tag
+    refreshes them too. Before this, they were requested with no query and
+    stayed cached for 7 days after each merge even when `messages.js` was
+    fresh.
+- **Planned: a refresh marker on the staging tag (not installed).** The
+  orchestrator plans, after the owner says yes, to have the staging branch of
+  the switch add `&s=<Date.now()>` to the `messages.js` tag on the staging host
+  only, so every staging load asks for fresh files and a merge plus purge
+  reaches every browser at once. `messages.js` then carries
+  `?v=1.59.732&s=<time>` onto `call-request-adapter.js` and
+  `messages-call-request.js`. Live thestarters.com keeps the plain `?v=` tag
+  and browser caching as it is. For example (staging branch only):
+
+  ```js
+  var refresh = staging ? '&s=' + Date.now() : '';
+  document.write('<script defer src="' + base + '/v3/messages.js?v=1.59.732' + refresh + '"><\/script>');
+  ```
+
+  `messages-calls.js` is loaded by the page head itself, so the marker only
+  refreshes it if the switch puts one on that tag too (for example
+  `?s=<Date.now()>` on staging). Until the marker is installed, use a hard
+  reload after each merge and purge.
 - **Rollback.** The HQ operator keeps a copy of the head code from before the
   switch (`messages-head-before-staging-switch-2026-12-15.html`). Paste it
   back into the Messages page head and publish to staging.
@@ -307,7 +357,9 @@ host. A small inline script writes the two Messages script tags:
   change. US-004 loads the adapter and the Starter row that way, and only on
   the staging site (see
   [Starter action row and time picker](#starter-action-row-and-time-picker)).
-  A file the page head must load itself goes into the switch instead.
+  Such a file should also carry `messages.js`'s own query, as the row files
+  do, so a refresh value on the tag reaches it. A file the page head must
+  load itself goes into the switch instead.
 
 **Host gate rule for later stories.** The team cuts releases (`@latest`) from
 `main` often, so anything merged to `main` can reach thestarters.com soon
@@ -343,6 +395,9 @@ Live runs on staging with the owner, 2026-12-15:
 | US-004 overlay, forced by hand for one run (not committed) | 29 passed, 0 failed with the panel switched off in the local file: the row drawn over the chat, suggestion after 2.3 s. Screenshots of both looked right after two layout fixes (the panel frame is wider than TalkJS shows it, so the row now fits itself to the visible width; the overlay, picker and tip sit in the chat column on the right). |
 | US-004 `--canary-only`, full (deployed `@main`, without the row) | 3 and 18 passed, exit 0 each. |
 | US-004 `--local-code --send-suggested-request` (owner's go, once, reviewed code) | 32 passed, 0 failed, exit 0. The row suggested Thursday 5pm 2.5 s after the inbox mount, the Starter's own Send in the picker posted one card through the adapter, the row then showed Request sent for that time, and the newest open card in the conversation is at the suggested time. No row and no read-time call for the Brand. |
+| US-004 after the merge (PR #1220) and the `@main` purge: `--call-request-row` without `--local-code`, before the cache fix | Failed: `the page has no call request row (messages-call-request.js did not load)`. jsDelivr served `main`, but the saved profiles ran their 7-day cached pre-US-004 `messages.js`. |
+| Cache fix (checker cache off; `messages.js` carries its query onto the row files): `--call-request-row` on the deployed `@main` code | 23 passed, 3 failed, exit 1. The deployed row now loads and shows as a TalkJS panel; one read-time call on open (`agreed`) and none after; no row and no read-time call for the Brand. The 3 failures are the suggestion, its 5 s timing and the picker: the row shows Request sent for, because the owner-approved suggested send above left an open card at that Thursday 5pm, and the row does not suggest an open request's own time. No message sent. |
+| Same day: `--local-code --call-request-row` (this fix's `messages.js`) | 26 passed, 3 failed, exit 1. All four local files served to the Starter, the two Messages files to the Brand (the checker matches a file by its path, query or not; that the row files carry the tag's query is covered by `v3/messages.test.js`). The same 3 failures for the same reason (row state sent, read-time `agreed`). No message sent. |
 
 ## Hand-off contract and adapter
 
@@ -533,11 +588,13 @@ The Starter's "Send call request" row above the message box (US-004), in
 suggests the time the two people agreed on and sends it in two clicks:
 Send call request, then Send to the Brand.
 
-- **Status:** built and unit tested. Passes live on staging with this
-  branch's code (`--local-code --call-request-row`, 29 of 29). Staging serves
-  it once the branch is merged to `main` and jsDelivr `@main` is purged. The
-  live send (e2e 3) waits for the owner's go; see
-  [Suggested send check](#suggested-send-check-owner-go-needed).
+- **Status:** built and unit tested. Passed live on staging with the branch's
+  code (`--local-code --call-request-row`, 29 of 29), and the owner-approved
+  live send (e2e 3) passed 32 of 32; see
+  [Suggested send check](#suggested-send-check-owner-go-needed). Merged to
+  `main` (PR #1220) and purged: staging serves it, and the checker sees the
+  deployed row. Browsers that loaded `/messages` before keep the old code up
+  to 7 days (see [How staging loads Messages](#how-staging-loads-messages)).
 - **Staging only.** Nothing here runs on thestarters.com, and nothing there
   even downloads it (below).
 
@@ -555,6 +612,14 @@ Send call request, then Send to the Brand.
   `gh/the-starters/starters-webflow@<ref>/v3/` (staging serves `@main`), or
   the page's own server on localhost. Any other source loads nothing. No
   Webflow change is needed.
+- Both files carry `messages.js`'s own query string (for example
+  `?v=1.59.732`, or `?v=1.59.732&s=<time>` with the planned staging refresh
+  marker), so a new value on the page tag refreshes them in the browser too.
+  The query is used only when it is a `?` and then at most 127 letters,
+  digits, `.`, `_`, `~`, `-`, `=` or `&`; anything else (a `/`, `:`, `%`,
+  a second `?`, or longer) loads the files without a query. This runs only
+  after the host and source checks above allow the load, so thestarters.com
+  is unchanged.
 - The download starts during the TalkJS start-up. `messages.js` records the
   conversation TalkJS selects before the row arrives, then calls
   `StartersMessagesCallRequest.install({ inbox, session, member, container,
@@ -702,10 +767,20 @@ The checker reads the panel by attaching DevTools to the page's frames and
 running fixed source in an isolated world of the panel page, and presses the
 row's buttons the same way, so it uses the row exactly as a person would. It
 prints `PASS`/`FAIL` lines with fixed labels only: never ids, names, chat
-text or bearer tokens. After the merge, purge jsDelivr `@main` for
+text or bearer tokens. After a merge, purge jsDelivr `@main` for
 `v3/messages.js`, `v3/messages-call-request.js` and
 `v3/call-request-adapter.js`, then run `--call-request-row` without
-`--local-code`.
+`--local-code`; the checker's cache is off, so it runs the purged code.
+
+The suggestion, its 5 s timing and the picker checks need the shared
+conversation to have no open request at the agreed Thursday 5pm. Since the
+owner-approved suggested send on 2026-12-15 left one open, the row correctly
+shows Request sent for that time, and those 3 checks fail with
+`the row shows Request sent for, not the suggestion` (see the
+[Verification log](#verification-log)). Getting them to pass again needs the
+conversation back in the suggestion state, through new chat messages (owner's
+go) or a cancel once JP's backend exists (client mode cannot cancel). That is
+the owner's call; the checks themselves are unchanged.
 
 Unit tests: `node --test v3/messages-call-request.test.js v3/messages.test.js`
 (the gate, the text match, read-time answers and fallbacks, the panel page,

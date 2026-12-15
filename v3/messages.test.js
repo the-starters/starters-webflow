@@ -1846,8 +1846,8 @@ test('a Starter on the staging site loads the adapter and the row from messages.
 
   const scripts = callRequestScripts(loaded)
   assert.deepEqual(scripts.map((script) => script.src), [
-    MAIN_BASE + 'call-request-adapter.js',
-    MAIN_BASE + 'messages-call-request.js',
+    MAIN_BASE + 'call-request-adapter.js?v=1.59.732',
+    MAIN_BASE + 'messages-call-request.js?v=1.59.732',
   ])
   assert.ok(scripts.every((script) => script.async === true))
   assert.equal(loaded.calls.mounted.length, 1)
@@ -1902,18 +1902,126 @@ test('localhost QA loads the call request files from the page\'s own server', as
   await settle()
 })
 
-test('thestarters.com never requests the call request files, not even for a Starter with STARTERS_DEBUG', async () => {
-  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'hirethestarters.com']) {
+// Browsers keep jsDelivr files for 7 days and the staging tag URL is fixed, so
+// a refresh value on the tag must reach the two files messages.js loads.
+const REFRESH_SRC = MAIN_SRC + '&s=1734300000000'
+
+test('on staging the call request files carry messages.js\'s own query, refresh marker included', async () => {
+  for (const [hostname, currentScriptSrc, base, query] of [
+    [STAGING_HOST, REFRESH_SRC, MAIN_BASE, '?v=1.59.732&s=1734300000000'],
+    [STAGING_HOST, MAIN_BASE + 'messages.js?s=1734300000000', MAIN_BASE, '?s=1734300000000'],
+    ['localhost', 'http://localhost:8080/v3/messages.js?v=dev&s=42', 'http://localhost:8080/v3/', '?v=dev&s=42'],
+  ]) {
+    const loaded = loadMessages({ member: withPlans([TALENT_PLAN]), search: '', hostname, currentScriptSrc })
+    await settle()
+    assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
+      base + 'call-request-adapter.js' + query,
+      base + 'messages-call-request.js' + query,
+    ], currentScriptSrc)
+    deliverCallRequest(loaded, () => {})
+    await settle()
+    assert.deepEqual(loaded.errors, [], currentScriptSrc)
+  }
+})
+
+test('an unsafe or overlong query on messages.js is dropped: the call request files load without one', async () => {
+  for (const currentScriptSrc of [
+    MAIN_BASE + 'messages.js?',
+    MAIN_BASE + 'messages.js?v=1.59.732&next=https://evil.example/x.js',
+    MAIN_BASE + 'messages.js?v=1.59.732/../../evil',
+    MAIN_BASE + 'messages.js?v=%22%3E%3Cscript%3E',
+    MAIN_BASE + 'messages.js?v=<script>',
+    MAIN_BASE + 'messages.js?v=1 2',
+    MAIN_BASE + 'messages.js?v=1?s=2',
+    MAIN_BASE + 'messages.js?v=1;s=2',
+    MAIN_BASE + 'messages.js?' + 'v=' + 'a'.repeat(126),
+  ]) {
     const loaded = loadMessages({
       member: withPlans([TALENT_PLAN]),
       search: '',
-      hostname,
-      currentScriptSrc: 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
+      hostname: STAGING_HOST,
+      currentScriptSrc,
     })
-    loaded.window.STARTERS_DEBUG = true
     await settle()
-    assert.deepEqual(callRequestScripts(loaded), [], hostname)
-    assert.equal(loaded.calls.mounted.length, 1, hostname)
+    assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
+      MAIN_BASE + 'call-request-adapter.js',
+      MAIN_BASE + 'messages-call-request.js',
+    ], currentScriptSrc)
+    deliverCallRequest(loaded, () => {})
+    await settle()
+  }
+  // The longest query allowed, 128 characters with its `?`, is kept.
+  const longest = '?v=' + 'a'.repeat(125)
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '',
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_BASE + 'messages.js' + longest,
+  })
+  await settle()
+  assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
+    MAIN_BASE + 'call-request-adapter.js' + longest,
+    MAIN_BASE + 'messages-call-request.js' + longest,
+  ])
+  deliverCallRequest(loaded, () => {})
+  await settle()
+})
+
+test('a refresh marker on the tag changes nothing on thestarters.com: the whole page does the same as without it', async () => {
+  const LATEST_SRC = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732'
+  // Mounted with the session owner already on the page; and downloading
+  // TalkJS and the auth helper itself, so its script URLs are compared too.
+  const setups = [
+    ['mounted', {}],
+    ['downloads', { talk: false, sessionOwner: false, localStorage: memberstackSessionHint }],
+  ]
+  for (const hostname of ['thestarters.com', 'www.thestarters.com']) {
+    for (const [setupLabel, setup] of setups) {
+      const runs = {}
+      for (const [label, currentScriptSrc] of [['plain', LATEST_SRC], ['marker', LATEST_SRC + '&s=1734300000000']]) {
+        const loaded = loadMessages({
+          member: withPlans([TALENT_PLAN]),
+          search: '?with=' + OTHER_ID,
+          hostname,
+          currentScriptSrc,
+          ...setup,
+        })
+        await settle()
+        runs[label] = {
+          scripts: loaded.calls.scripts.map((script) => script.src),
+          timers: loaded.calls.timers.map((timer) => timer.ms),
+          selectionListeners: loaded.calls.conversationSelected.length,
+          mounted: loaded.calls.mounted.length,
+          selected: loaded.calls.selected.length,
+          errors: loaded.errors,
+        }
+      }
+      const where = hostname + ' (' + setupLabel + ')'
+      assert.deepEqual(runs.marker, runs.plain, where)
+      assert.ok(runs.marker.scripts.every((src) => src.indexOf('s=1734300000000') === -1), where)
+      assert.ok(runs.marker.scripts.every((src) => !/call-request/.test(src)), where)
+    }
+  }
+})
+
+test('thestarters.com never requests the call request files, not even for a Starter with STARTERS_DEBUG', async () => {
+  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'hirethestarters.com']) {
+    for (const currentScriptSrc of [
+      'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
+      'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732&s=1734300000000',
+      REFRESH_SRC,
+    ]) {
+      const loaded = loadMessages({
+        member: withPlans([TALENT_PLAN]),
+        search: '',
+        hostname,
+        currentScriptSrc,
+      })
+      loaded.window.STARTERS_DEBUG = true
+      await settle()
+      assert.deepEqual(callRequestScripts(loaded), [], hostname + ' ' + currentScriptSrc)
+      assert.equal(loaded.calls.mounted.length, 1, hostname)
+    }
   }
 })
 
