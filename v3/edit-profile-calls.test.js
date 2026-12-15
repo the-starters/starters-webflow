@@ -925,7 +925,7 @@ function googleStarter() {
   }
 }
 
-test('Disconnect asks to confirm, removes the Google grant, makes the platform calendar and reads the settings again', async () => {
+test('Disconnect asks to confirm, removes the Google grant, makes the platform calendar, keeps the Paid call and reads the settings again', async () => {
   const page = await ready({ starter: googleStarter(), paid: { services: [paidService()], readiness: { ...READY } } })
   assert.equal(page.paidToggle.checked, true)
   const before = page.calls.length
@@ -935,14 +935,65 @@ test('Disconnect asks to confirm, removes the Google grant, makes the platform c
   assert.equal(page.confirms.length, 1)
   assert.deepEqual(page.assigned, [], 'no redirect to the dashboard')
   const urls = page.calls.slice(before).map((c) => c.url).filter((u) => !u.includes('/auth/trade-token/'))
-  assert.deepEqual(urls.slice(0, 4), [STARTER, DELETE, ENSURE, STARTER])
+  assert.deepEqual(urls.slice(0, 8), [STARTER, PAID_GET, DELETE, ENSURE, PAID_GET, PAID_UPSERT, PAID_GET, STARTER])
   assert.deepEqual(page.writesTo(DELETE)[0].body, { in_grant_id: 'grant-g1' })
   const ensure = page.writesTo(ENSURE)[0].body
   assert.equal(ensure.in_timezone, 'Asia/Manila')
   assert.ok(ensure.availability.items.general, 'the hours on screen are sent')
   assert.ok(urls.includes(FREE_GET) && urls.includes(PAID_GET), 'call settings are read again')
-  assert.equal(page.paidToggle.checked, false, 'the paid switch shows the server state after the grant is removed')
+  assert.equal(page.paidToggle.checked, true, 'the paid call is on again on the platform calendar')
+  assert.equal(page.server.paid.services.filter((s) => s.active).length, 1)
   assert.equal(page.root.querySelector('[data-calls-step-element="calendar-connected"]').hidden, true)
+})
+
+test('Disconnect: a Paid call that cannot be put back shows off and says so', async () => {
+  const page = await ready({ starter: googleStarter(), paid: { services: [paidService()], readiness: { ...READY } }, fail: { [PAID_UPSERT]: 500 } })
+  page.disconnect.click()
+  await page.tick()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 2)
+  assert.equal(page.paidToggle.checked, false)
+  const line = page.root.querySelector('[data-calls-step-output="calendar-error"]') || page.error
+  assert.match(line.textContent, /couldn’t turn your paid call back on/)
+})
+
+test('Disconnect: if the Paid call cannot be read, Google stays', async () => {
+  const page = await ready({ starter: googleStarter() })
+  page.server.fail[PAID_GET] = 500
+  page.disconnect.click()
+  await page.tick()
+  assert.equal(page.writesTo(DELETE).length, 0)
+  assert.equal(page.server.starter.nylas_grant_id, 'grant-g1')
+})
+
+async function connectReturn(page, reason) {
+  const channels = []
+  page.win.BroadcastChannel = class { constructor() { channels.push(this) } close() { this.closed = true } }
+  page.connect.click()
+  await page.tick()
+  page.server.starter = { ...googleStarter() }
+  return async () => {
+    channels[0].onmessage({ data: { type: 'calendar-connected', memberId: 'mem_edit1', ...(reason ? { reason } : {}) } })
+    await page.tick()
+  }
+}
+
+test('Google connected: the settings are read again and a kept Paid call is not written again', async () => {
+  const page = await ready({ paid: { services: [paidService()], readiness: { ...READY } } })
+  const signal = await connectReturn(page)
+  const before = page.writesTo(PAID_GET).length
+  await signal()
+  assert.equal(page.writesTo(PAID_GET).length, before + 1)
+  assert.equal(page.writesTo(PAID_UPSERT).length, 0)
+})
+
+test('Google connected but the Paid call was not put back: the page saves it from its own fields', async () => {
+  const page = await ready({ paid: { services: [paidService()], readiness: { ...READY } } })
+  const signal = await connectReturn(page, 'paid-not-restored')
+  page.server.paid.services = []
+  await signal()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 1)
+  assert.equal(page.server.paid.services.length, 1)
+  assert.equal(page.paidToggle.checked, true)
 })
 
 test('Disconnect cancelled at the confirm writes nothing', async () => {

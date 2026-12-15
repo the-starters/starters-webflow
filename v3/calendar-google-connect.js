@@ -31,13 +31,19 @@
  *               4. onboarding/calendar/ensure-default/v3 (#12047) with the same
  *                  hours and timezone: manager "calendar" for a Google grant, Free config.
  *             A hosted return of the Starter's current grant skips 2.
+ *             Paid call (2026-12-15): grants/delete/v3 also deletes the Paid
+ *             call, and #12047 puts back only the Free call. So the active Paid
+ *             call is read before the delete (a failed read stops here, nothing
+ *             changed) and is created again after 4, as the dashboard did
+ *             (scheduling-availability-section.js). If that fails twice the
+ *             calendar still counts as connected, with reason 'paid-not-restored'.
  *             If the add fails after a delete, #12047 runs again to put the platform
  *             calendar back. If only 4 fails, it is tried once more and a
  *             success there counts as connected. A cancel at Google changes
  *             nothing.
  *             Result: BroadcastChannel 'starters-calendar-connect-return'
  *             {type: 'calendar-connected' | 'calendar-connect-failed',
- *             memberId, reason?: 'taken' | 'active-calls'}, then the popup closes (or says it can be closed).
+ *             memberId, reason?: 'taken' | 'active-calls' | 'paid-not-restored'}, then the popup closes (or says it can be closed).
  */
 ;(function (global) {
   'use strict'
@@ -52,6 +58,7 @@
   const COPY = {
     working: 'Connecting your Google Calendar…',
     done: 'Google Calendar connected. You can close this tab.',
+    'paid-not-restored': 'Google Calendar connected. Check that your paid call is on in Edit Profile, under Calls. You can close this tab.',
     failed: 'We couldn’t connect your Google Calendar. Close this tab and try again.',
     taken: 'This Google account is already connected to another Starter. Close this tab and use a different Google account.',
     'active-calls': 'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again. You can close this tab.',
@@ -70,6 +77,100 @@
   function isTaken(error) {
     const message = error && error.data && (error.data.message || error.data.error)
     return Boolean(error && error.status === 403 && typeof message === 'string' && message.indexOf(TAKEN_MESSAGE) !== -1)
+  }
+
+  // Keeps the Paid call across a grants/delete/v3 (#1660). capture() before the
+  // delete, restore() when the new calendar is ready. The same contract as the
+  // dashboard's capturePaidCallIntent / restorePaidCallIntent.
+  function createPaidCallKeeper(deps) {
+    const PAID_GET = '/starter/paid-call-settings/get/v3'
+    const PAID_UPSERT = '/starter/paid-call-settings/upsert/v3'
+
+    async function activePaidCall() {
+      let value
+      try {
+        value = await deps.get(PAID_GET)
+      } catch (error) {
+        // 404 = no Starter profile row yet (Build Profile), so no Paid call.
+        if (error && error.status === 404) return null
+        throw error
+      }
+      if (!value || !Array.isArray(value.services)) throw new Error('paid-call settings read returned an invalid response')
+      const active = value.services.filter(function (service) { return service && service.active === true })
+      if (active.length > 1) throw new Error('more than one active paid call')
+      return active[0] || null
+    }
+
+    function terms(service) {
+      return {
+        title: String(service.title || '').trim(),
+        price_cents: Number(service.price_cents),
+        duration_minutes: Number(service.duration),
+      }
+    }
+
+    function same(service, intent) {
+      const now = terms(service)
+      return now.title === intent.title && now.price_cents === intent.price_cents && now.duration_minutes === intent.duration_minutes
+    }
+
+    async function capture() {
+      const service = await activePaidCall()
+      if (!service) return null
+      const intent = terms(service)
+      // #2925 refuses anything else, so it could not be put back.
+      if (
+        intent.title.length < 3 || intent.title.length > 140 ||
+        !Number.isInteger(intent.price_cents) || intent.price_cents < 100 || intent.price_cents > 100000 || intent.price_cents % 100 !== 0 ||
+        [15, 30, 45, 60].indexOf(intent.duration_minutes) === -1
+      ) throw new Error('the paid call cannot be kept')
+      return intent
+    }
+
+    async function restoreOnce(intent) {
+      const existing = await activePaidCall()
+      if (existing) {
+        if (same(existing, intent)) return
+        throw new Error('another paid call is active')
+      }
+      await deps.post(PAID_UPSERT, {
+        config_id: null,
+        title: intent.title,
+        price_cents: intent.price_cents,
+        duration_minutes: intent.duration_minutes,
+        expected_revision: 0,
+        idempotency_key: 'paid-call-calendar-transition:' + newId(),
+      })
+      const saved = await activePaidCall()
+      if (!saved || !same(saved, intent)) throw new Error('the paid call did not match the readback')
+    }
+
+    // true = on again (or nothing to restore). The second try reads first, so a
+    // write that worked without an answer is not repeated.
+    async function restore(intent) {
+      if (!intent) return true
+      try {
+        await restoreOnce(intent)
+        return true
+      } catch (error) {
+        if (deps.warn) deps.warn('paid call restore failed, trying again', error && error.message)
+      }
+      try {
+        await restoreOnce(intent)
+        return true
+      } catch (error) {
+        if (deps.warn) deps.warn('paid call restore failed', error && error.message)
+        return false
+      }
+    }
+
+    return { capture, restore }
+  }
+
+  function newId() {
+    const crypto = global.crypto
+    if (crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+    return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)
   }
 
   // Taken once at load so the code never stays in the address bar or history.
@@ -105,6 +206,8 @@
   function createGoogleConnect(win, deps) {
     const post = deps.post
     const memberId = deps.memberId
+    // An older onboarding-calendar.js passes no get: the Paid call is then not kept.
+    const paidCall = typeof deps.get === 'function' ? createPaidCallKeeper({ get: deps.get, post, warn }) : null
     const callback = deps.callback === undefined ? captureCallback(win) : deps.callback
 
     function readIntent() {
@@ -144,6 +247,14 @@
       let deleted = false
       let added = false
       let defaults = null
+      let paidIntent = null
+      const ensureDefaults = async function () {
+        await post('/onboarding/calendar/ensure-default/v3', defaults)
+      }
+      // The calendar is connected: a Paid call that stays off is reported, not a failure.
+      const finishConnected = async function () {
+        return connected(id, paidCall ? await paidCall.restore(paidIntent) : true)
+      }
       try {
         id = await memberId()
         const intent = readIntent()
@@ -165,8 +276,8 @@
         }
         if (!callback.code && starter && starter.nylas_grant_id === callback.grantId) {
           added = true
-          await post('/onboarding/calendar/ensure-default/v3', defaults)
-          return connected(id)
+          await ensureDefaults()
+          return finishConnected()
         }
         const grantPayload = {
           member_id: id,
@@ -176,6 +287,7 @@
         if (callback.code) grantPayload.code = callback.code
         else grantPayload.in_grant_id = callback.grantId
         const removeCurrent = async function () {
+          if (paidCall) paidIntent = await paidCall.capture()
           const removed = await post('/grants/delete/v3', { in_grant_id: starter.nylas_grant_id })
           if (!removed || removed.connected !== false) throw new Error('grants/delete returned no disconnected state')
           deleted = true
@@ -201,20 +313,21 @@
         }
         if (!grant || !grant.grant_id) throw new Error('grants/add returned no grant')
         added = true
-        await post('/onboarding/calendar/ensure-default/v3', defaults)
-        return connected(id)
+        await ensureDefaults()
+        return finishConnected()
       } catch (error) {
         warn('google return failed', error && error.message)
         if (added) {
           try {
-            await post('/onboarding/calendar/ensure-default/v3', defaults)
-            return connected(id)
+            await ensureDefaults()
+            return finishConnected()
           } catch (retryError) {
             warn('google defaults retry failed', retryError && retryError.message)
           }
         } else if (deleted) {
           try {
-            await post('/onboarding/calendar/ensure-default/v3', defaults)
+            await ensureDefaults()
+            if (paidCall) await paidCall.restore(paidIntent)
           } catch (restoreError) {
             warn('platform restore failed', restoreError && restoreError.message)
           }
@@ -226,10 +339,11 @@
       }
     }
 
-    function connected(id) {
-      signal('calendar-connected', id)
-      showOverlay('done')
-      closeSoon()
+    function connected(id, paidKept) {
+      const reason = paidKept ? undefined : 'paid-not-restored'
+      signal('calendar-connected', id, reason)
+      showOverlay(reason || 'done')
+      if (paidKept) closeSoon()
       return true
     }
 
@@ -270,7 +384,7 @@
     return { start, returnPending, completeReturn }
   }
 
-  const exported = { captureCallback, pageRedirectUri, createGoogleConnect, RETURN_CHANNEL, INTENT_KEY }
+  const exported = { captureCallback, pageRedirectUri, createGoogleConnect, createPaidCallKeeper, RETURN_CHANNEL, INTENT_KEY }
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exported
     return

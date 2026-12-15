@@ -49,7 +49,7 @@
  *              2026-12-03): onboarding-calendar.js wireDisconnect(), the same
  *              flow as Build Profile: hours check, confirm, grants/delete/v3
  *              (#1660), then #12047 makes the platform calendar from the hours
- *              and keeps the Free call. The calendar status and the call
+ *              and keeps the Free call; the Paid call is created again. The calendar status and the call
  *              settings are read again (load()).
  *   Stripe     onboarding-v2-stripe.js + onboarding-stripe-view.js own the card
  *              ([data-onboarding-stripe="root"]); this module only listens to
@@ -521,6 +521,19 @@
       if (retryPaid) syncPaid()
     }
 
+    async function afterConnect() {
+      if (!loaded) return
+      try {
+        const results = await Promise.all([readFree(), readPaid()])
+        free = results[0]
+        paid = results[1]
+      } catch (error) {
+        warn('settings read after connect failed', error && error.message)
+        return
+      }
+      retryBlocked()
+    }
+
     function scheduleText(name, sync) {
       if (!loaded) return
       markChanged()
@@ -743,7 +756,11 @@
         // grants/delete/v3 can end services on the Google calendar: show what
         // the server has now (load() reads the hours, Free and Paid again).
         // A refused Disconnect changed nothing, so its message stays.
-        afterDisconnect: function (result) { if (result && result.removed) load() },
+        // The connect made new services on the new calendar. Read them again; a
+        // Paid switch that is on without a service saves once more and its row
+        // shows the reason if that fails.
+        afterConnect: afterConnect,
+        afterDisconnect: function (result) { return result && result.removed ? load() : null },
       })
       // This page is the Google pop-up return: the shared module finishes it.
       if (controller.setupGoogle()) return 'google-return'

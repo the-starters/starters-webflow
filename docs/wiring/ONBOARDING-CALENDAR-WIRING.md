@@ -4,6 +4,14 @@
 > onboarding). Jerico removed the calendar step from `/starter-onboarding-v2`; its Stripe step is now step 5.
 > The onboarding context below stays in the code for rollback only. See "Build Profile context".
 
+**Paid call across a calendar change (2026-12-15).** `grants/delete/v3` (#1660) also deletes the Paid call, and
+#12047 puts back only the Free call. Connect, Switch and Disconnect read the active Paid call
+(`starter/paid-call-settings/get/v3`) before the delete and create it again (`upsert/v3`, key
+`paid-call-calendar-transition:*`, `expected_revision: 0`) after #12047. A failed read stops before the delete.
+A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off; the return
+signal then has `reason: 'paid-not-restored'`. Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
+`edit-profile-calls.js` with the same tag: an older file on either side works but does not keep the Paid call.
+
 ## Build Profile context (JP 2026-11-12: 1a + 2a)
 
 - Pages: `/build-profile/consult-test`, `/build-profile/full-profile-test` (staff test, staff guard pinned);

@@ -340,3 +340,115 @@ test('a hosted-auth return of the grant already stored (same Google account) kee
   assert.deepEqual(backend.calls[1].body, { member_id: MEMBER, availability: { items: {} }, in_timezone: 'Europe/Amsterdam', offer_intro_call: true })
   assert.deepEqual(page.messages, [{ channel: 'starters-calendar-connect-return', type: 'calendar-connected', memberId: MEMBER }])
 })
+
+// ---- Paid call across the calendar change (2026-12-15) ----
+
+const PAID_GET = '/starter/paid-call-settings/get/v3'
+const PAID_UPSERT = '/starter/paid-call-settings/upsert/v3'
+const PAID_CALL = { config_id: 'p-1', title: 'Growth audit', price_cents: 25000, duration: 60, active: true, revision: 4 }
+
+// grants/delete/v3 deletes every call on the grant; #12047 makes only the Free call again.
+function withPaid(options = {}) {
+  const { service = PAID_CALL, upsertFails = 0, getError = null, loseAnswer = false } = options
+  const backend = makeBackend(options)
+  let services = service ? [{ ...service }] : []
+  let failures = upsertFails
+  const post = async (path, body) => {
+    if (path === PAID_UPSERT) {
+      backend.calls.push({ path, body })
+      if (failures > 0 && !loseAnswer) { failures -= 1; throw xanoError(path, 500, 'boom') }
+      services = [{ config_id: 'p-2', title: body.title, price_cents: body.price_cents, duration: body.duration_minutes, active: true, revision: 2 }]
+      if (loseAnswer) throw new Error('timeout')
+      return { ok: true }
+    }
+    const result = await backend.post(path, body)
+    if (path === '/grants/delete/v3') services = []
+    return result
+  }
+  const get = async (path) => {
+    backend.calls.push({ path })
+    if (getError) throw getError
+    return { services: services.map((s) => ({ ...s })), readiness: {} }
+  }
+  return { ...backend, post, get, active: () => services.filter((s) => s.active), upserts: () => backend.calls.filter((c) => c.path === PAID_UPSERT) }
+}
+
+const HOSTED = () => ({ code: '', grantId: 'g-google', success: 'true', state: MEMBER, hasError: false })
+const run = (page, backend, callback = HOSTED()) =>
+  createGoogleConnect(page.win, { post: backend.post, get: backend.get, memberId, callback }).completeReturn()
+
+test('a Google connect that removes the old calendar creates the Paid call again after the defaults', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = withPaid()
+  assert.equal(await run(page, backend), true)
+  assert.deepEqual(backend.paths(), [
+    '/starter/get_by_memberstack/v3', '/grants/add/v3', PAID_GET, '/grants/delete/v3', '/grants/add/v3',
+    '/onboarding/calendar/ensure-default/v3', PAID_GET, PAID_UPSERT, PAID_GET,
+  ])
+  const body = backend.upserts()[0].body
+  assert.match(body.idempotency_key, /^paid-call-calendar-transition:.{16,}/)
+  delete body.idempotency_key
+  assert.deepEqual(body, { config_id: null, title: 'Growth audit', price_cents: 25000, duration_minutes: 60, expected_revision: 0 })
+  assert.equal(page.messages[0].type, 'calendar-connected')
+  assert.equal(page.messages[0].reason, undefined)
+})
+
+test('no Paid call, or no Starter profile yet (404): nothing is created', async () => {
+  for (const options of [{ service: null }, { service: { ...PAID_CALL, active: false } }, { getError: xanoError(PAID_GET, 404, 'Starter profile was not found') }]) {
+    const backend = withPaid(options)
+    assert.equal(await run(makeWin({ intent: goodIntent() }), backend), true)
+    assert.equal(backend.upserts().length, 0)
+  }
+})
+
+test('if the Paid call cannot be read or kept, the calendar is not removed', async () => {
+  for (const options of [{ getError: xanoError(PAID_GET, 500, 'boom') }, { service: { ...PAID_CALL, price_cents: 25050 } }]) {
+    const page = makeWin({ intent: goodIntent() })
+    const backend = withPaid(options)
+    assert.equal(await run(page, backend), false)
+    assert.equal(backend.paths().includes('/grants/delete/v3'), false)
+    assert.equal(page.messages[0].type, 'calendar-connect-failed')
+  }
+})
+
+test('a Paid restore that fails once is tried again', async () => {
+  const backend = withPaid({ upsertFails: 1 })
+  const page = makeWin({ intent: goodIntent() })
+  assert.equal(await run(page, backend), true)
+  assert.equal(backend.upserts().length, 2)
+  assert.notEqual(backend.upserts()[0].body.idempotency_key, backend.upserts()[1].body.idempotency_key)
+  assert.equal(page.messages[0].reason, undefined)
+})
+
+test('a Paid save that worked but lost its answer is not sent twice', async () => {
+  const backend = withPaid({ loseAnswer: true })
+  assert.equal(await run(makeWin({ intent: goodIntent() }), backend), true)
+  assert.equal(backend.upserts().length, 1)
+  assert.equal(backend.active().length, 1)
+})
+
+test('a Paid call that stays off still counts as connected, with its reason, and the tab stays open', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = withPaid({ upsertFails: 2 })
+  assert.equal(await run(page, backend), true)
+  assert.equal(page.messages[0].type, 'calendar-connected')
+  assert.equal(page.messages[0].reason, 'paid-not-restored')
+  assert.match(page.body.children[0].textContent, /paid call is on/)
+  assert.equal(page.win.timers.length, 0)
+})
+
+test('when Google cannot be added after the delete, the platform calendar gets the Paid call back', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = withPaid({ fail: { '/grants/add/v3': true } })
+  assert.equal(await run(page, backend, { code: 'abc', grantId: '', success: '', state: MEMBER, hasError: false }), false)
+  assert.equal(backend.active()[0].price_cents, 25000)
+  assert.equal(page.messages[0].type, 'calendar-connect-failed')
+})
+
+test('the same Google account again, or a refused account, does not touch the Paid call', async () => {
+  const same = withPaid({ starter: { nylas_grant_id: 'g-google', availability: { manager: 'calendar', items: {} } } })
+  assert.equal(await run(makeWin({ intent: goodIntent() }), same), true)
+  const taken = withPaid({ taken: true })
+  assert.equal(await run(makeWin({ intent: goodIntent() }), taken), false)
+  for (const backend of [same, taken]) assert.equal(backend.paths().some((p) => p === PAID_GET || p === PAID_UPSERT), false)
+})

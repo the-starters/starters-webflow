@@ -9,6 +9,14 @@ Until go-live, the live `/starter-edit-profile` is not changed: it keeps `v3/fre
 `v3/paid-call-settings.js`. This module boots there only when the page loads the staff guard or carries the
 release marker (see "Release marker (go-live)").
 
+**Paid call across a calendar change (2026-12-15).** `grants/delete/v3` (#1660) also deletes the Paid call, and
+#12047 puts back only the Free call. Connect, Switch and Disconnect read the active Paid call
+(`starter/paid-call-settings/get/v3`) before the delete and create it again (`upsert/v3`, key
+`paid-call-calendar-transition:*`, `expected_revision: 0`) after #12047. A failed read stops before the delete.
+A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off; the return
+signal then has `reason: 'paid-not-restored'`. Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
+`edit-profile-calls.js` with the same tag: an older file on either side works but does not keep the Paid call.
+
 ## Status
 
 - Code only. Nothing is pinned in Webflow, and the Designer markup below is not complete yet.
