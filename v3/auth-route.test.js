@@ -380,6 +380,9 @@ function loadRouter(options = {}) {
     // of being handed every form regardless of what it asked for.
     querySelectorAll(selector) {
       if (document.readyState === 'loading') return []
+      // This harness renders no provider control; the Google hint has its own
+      // tests in auth-route-login-error-copy.test.js.
+      if (selector === '[data-ms-auth-provider="google"]') return []
       const kinds = (
         String(selector).match(/\[data-ms-form="([\w-]+)"\]/g) || []
       ).map((token) => token.slice('[data-ms-form="'.length, -2))
