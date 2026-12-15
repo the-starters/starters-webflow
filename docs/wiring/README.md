@@ -67,7 +67,7 @@ explain how source changes reach Webflow.
 
 ### Messages
 
-- [Messages call request](MESSAGES-CALL-REQUEST-WIRING.md) — call request front end in `/messages`, starting with the staging check for the test Starter and Brand.
+- [Messages call request](MESSAGES-CALL-REQUEST-WIRING.md) — call request front end in `/messages`, starting with the staging check for the test Starter and Brand. Its [hand-off contract](MESSAGES-CALL-REQUEST-CONTRACT.md) is what JP's booking backend builds against.
 
 ### Search and shared rendering
 

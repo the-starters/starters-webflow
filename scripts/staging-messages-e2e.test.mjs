@@ -11,9 +11,23 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
+  ADAPTER_KEY,
+  ADAPTER_PATH,
   CHECKS,
   CHECK_TIMEOUT_MS,
   CONVERSATION_ENV,
+  REQUEST_ID_PATTERN,
+  TEST_CARD_BRAND_TZ,
+  TEST_CARD_CALL_TYPES,
+  TEST_CARD_SENT_KEY,
+  adapterInjectionSource,
+  evaluateAdapterSource,
+  evaluateTestCardSeen,
+  evaluateTestCardSent,
+  pageListTestCards,
+  pageSendTestCard,
+  testCardReadSettled,
+  testCardStartUtc,
   EXIT_CODES,
   MESSAGES_CLIENT_OWNER,
   PLAN_ROLES,
@@ -834,11 +848,27 @@ test('parseArgs: --forget-sessions takes an optional role and defaults to both',
   assert.deepEqual(parseArgs(['--smoke']), { mode: 'smoke' });
 });
 
+test('parseArgs: --send-test-card is its own mode, by its exact flag only', () => {
+  assert.deepEqual(parseArgs(['--send-test-card']), { mode: 'send-test-card' });
+  // The plain run never selects it.
+  assert.deepEqual(parseArgs([]), { mode: 'full' });
+  assert.throws(() => parseArgs(['--send-test-card', '--smoke']), /only one/);
+  assert.throws(() => parseArgs(['--canary-only', '--send-test-card']), /only one/);
+  assert.throws(() => parseArgs(['--send-test-card', '--sign-in']), /only one/);
+  assert.throws(() => parseArgs(['--forget-sessions', '--send-test-card']), /only one/);
+  // No other spelling selects it, and it takes no value.
+  assert.throws(() => parseArgs(['--send-test-card=yes']), (error) => error.message === 'unknown argument');
+  assert.throws(() => parseArgs(['--send-test-cards']), /unknown argument --send-test-cards/);
+  assert.throws(() => parseArgs(['--send-test-card', 'starter']), (error) => error.message === 'unknown argument');
+});
+
 test('the watchdog gives --sign-in time for a person; other runs keep 6 minutes', () => {
   assert.equal(runTimeoutMs({ mode: 'full' }), 6 * 60 * 1000);
   assert.equal(runTimeoutMs({ mode: 'smoke' }), 6 * 60 * 1000);
   assert.ok(runTimeoutMs({ mode: 'sign-in', roles: ['starter'] }) > SIGN_IN_TIMEOUT_MS);
   assert.ok(runTimeoutMs({ mode: 'sign-in', roles: ['starter', 'brand'] }) > 2 * SIGN_IN_TIMEOUT_MS);
+  // --send-test-card is the full run plus the card step.
+  assert.equal(runTimeoutMs({ mode: 'send-test-card' }), 8 * 60 * 1000);
 });
 
 // Chrome's stderr is not read (its crash handler can hold the pipe open), so
@@ -1567,4 +1597,253 @@ test('main rejects unknown arguments with exit 2', async () => {
   const { code, lines } = await runMain(['--production'], {});
   assert.equal(code, EXIT_CODES.setup);
   assert.equal(lines[0], 'FAIL arguments: unknown argument --production');
+});
+
+// --- Test card (--send-test-card) --------------------------------------------
+// None of these sends anything: the page is a vm sandbox with a stand-in
+// TalkJS session, and main() stops at setup before any browser starts.
+
+const ADAPTER_SOURCE = readFileSync(ADAPTER_PATH, 'utf8');
+const REQUEST_ID = '6f1c2d4e-8a9b-4c3d-9e2f-1a2b3c4d5e6f';
+
+test('the test card starts 3 days ahead, on the hour', () => {
+  assert.equal(testCardStartUtc(Date.parse('2026-12-15T15:37:12.345Z')), '2026-12-18T15:00:00.000Z');
+  for (const now of [Date.parse('2026-12-31T23:59:59.999Z'), Date.parse('2027-03-28T01:00:00.000Z'), Date.parse('2026-06-01T12:00:00.001Z')]) {
+    const start = Date.parse(testCardStartUtc(now));
+    assert.equal(start % (3600 * 1000), 0);
+    assert.ok(start - now > 71 * 3600 * 1000 && start - now <= 72 * 3600 * 1000);
+  }
+});
+
+test('the adapter source check reads this checkout\'s adapter and refuses anything else', () => {
+  assert.equal(ADAPTER_PATH.endsWith(join('v3', 'call-request-adapter.js')), true);
+  assert.deepEqual(evaluateAdapterSource(ADAPTER_SOURCE), pass(CHECKS.adapterSource));
+  for (const source of [null, '', 'console.log("not the adapter")']) {
+    const result = evaluateAdapterSource(source);
+    assert.equal(result.ok, false);
+    assert.equal(result.setup, true);
+  }
+});
+
+test('the sent-card check passes an open call_request card and never echoes page values', () => {
+  const sent = { ok: true, reason: '', requestId: REQUEST_ID, type: 'call_request', status: 'open' };
+  assert.deepEqual(evaluateTestCardSent(sent), pass(CHECKS.testCardSent));
+  assert.equal(REQUEST_ID_PATTERN.test(REQUEST_ID), true);
+  const cases = [
+    [null, 'the page returned nothing'],
+    [{ ok: false, reason: 'client_mode_not_allowed' }, 'the adapter answered client_mode_not_allowed'],
+    [{ ok: false, reason: 'no_session' }, 'the adapter answered no_session'],
+    // A reason that is not a reason code is not printed.
+    [{ ok: false, reason: `${STARTER_ID} said no` }, 'the adapter answered an unknown reason'],
+    [{ ...sent, requestId: '' }, 'the adapter returned no valid requestId'],
+    [{ ...sent, requestId: 'has space' }, 'the adapter returned no valid requestId'],
+    [{ ...sent, type: 'kind' }, 'the sent card is not type call_request'],
+    [{ ...sent, status: 'booked' }, 'the sent card is not status open'],
+  ];
+  for (const [value, reason] of cases) {
+    assert.deepEqual(evaluateTestCardSent(value), fail(CHECKS.testCardSent, reason), JSON.stringify(value));
+  }
+  assert.equal(CHECKS.testCardSent, 'starter: test card sent');
+});
+
+test('the card read check wants the sent card newest, call_request and open, for each role', () => {
+  const read = { ok: true, count: 2, newest: { requestId: REQUEST_ID, type: 'call_request', status: 'open' } };
+  for (const role of ROLES) {
+    assert.deepEqual(evaluateTestCardSeen(role, read, REQUEST_ID), pass(CHECKS.testCardShows(role)));
+  }
+  assert.equal(CHECKS.testCardShows('brand'), 'brand: test card shows with call_request custom data');
+  const cases = [
+    [null, 'listCards returned nothing'],
+    [{ ok: false, reason: 'not_allowed' }, 'listCards answered not_allowed'],
+    [{ ok: true, count: 0, newest: null }, 'no call request card in the conversation'],
+    [{ ...read, newest: { ...read.newest, requestId: 'older-card' } }, 'the newest card is not the one the Starter sent'],
+    [{ ...read, newest: { ...read.newest, type: 'other' } }, 'the newest card is not type call_request'],
+    [{ ...read, newest: { ...read.newest, status: 'replaced' } }, 'the newest card is not status open'],
+  ];
+  for (const [value, reason] of cases) {
+    const result = evaluateTestCardSeen('brand', value, REQUEST_ID);
+    assert.deepEqual(result, fail(CHECKS.testCardShows('brand'), reason), JSON.stringify(value));
+    assert.equal(formatLine(result, [REQUEST_ID]).includes(REQUEST_ID), false);
+  }
+  // No sent card to compare with never passes.
+  assert.equal(evaluateTestCardSeen('brand', read, null).ok, false);
+});
+
+test('the card read keeps polling until the sent card shows or listCards gives a final answer', () => {
+  const ours = { ok: true, count: 1, newest: { requestId: REQUEST_ID, type: 'call_request', status: 'open' } };
+  assert.equal(testCardReadSettled(ours, REQUEST_ID), true);
+  for (const reason of ['not_allowed', 'invalid', 'off_staging', 'adapter_missing']) {
+    assert.equal(testCardReadSettled({ ok: false, reason }, REQUEST_ID), true, reason);
+  }
+  for (const value of [null, { ok: false, reason: 'no_session' }, { ok: false, reason: 'unavailable' },
+    { ok: true, count: 0, newest: null }, { ...ours, newest: { ...ours.newest, requestId: 'older-card' } }]) {
+    assert.equal(testCardReadSettled(value, REQUEST_ID), false, JSON.stringify(value));
+  }
+  assert.equal(testCardReadSettled(ours, null), false);
+});
+
+// A /messages page in a vm sandbox: the session owner, Memberstack and a
+// stand-in TalkJS session that records what is sent and serves it back to
+// subscribeMessages newest first.
+function cardPage({ origin = STAGING_ORIGIN, hostname = 'the-starters-3-0.webflow.io', inFrame = false, pageAdapter } = {}) {
+  const messages = [];
+  const opened = [];
+  const session = {
+    conversation(id) {
+      return {
+        async send(params) {
+          const message = { id: `msg_${messages.length + 1}`, conversationId: id, sender: { id: STARTER_ID }, text: params.text, custom: params.custom };
+          messages.unshift(message);
+          return { id: message.id };
+        },
+        subscribeMessages(callback) {
+          setTimeout(() => callback(messages.filter((message) => message.conversationId === id), true), 0);
+          return { unsubscribe() {} };
+        },
+      };
+    },
+  };
+  const sandbox = {
+    URL,
+    crypto: globalThis.crypto,
+    setTimeout,
+    clearTimeout,
+    console: { warn() {} },
+    location: { origin, hostname },
+    Talk: {},
+    $memberstackDom: { getCurrentMember: async () => ({ data: { id: STARTER_ID } }) },
+    StartersTalkJsSessionOwner: {
+      debugSnapshot: () => ({ clientOwners: [MESSAGES_CLIENT_OWNER] }),
+      openSession: async (options) => {
+        opened.push(options.clientOwner);
+        return session;
+      },
+    },
+  };
+  if (pageAdapter !== undefined) sandbox.StartersCallRequestAdapter = pageAdapter;
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  return {
+    sandbox,
+    messages,
+    opened,
+    inject: () => vm.runInContext(adapterInjectionSource(ADAPTER_SOURCE), sandbox),
+    compile: (fn) => vm.runInContext(`(${fn.toString()})`, sandbox),
+  };
+}
+
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const cardInput = () => ({
+  conversationId: CONVERSATION_ID,
+  startUtc: testCardStartUtc(Date.now()),
+  brandTz: TEST_CARD_BRAND_TZ,
+  callTypes: [...TEST_CARD_CALL_TYPES],
+});
+
+test('test card: the local adapter loads under a private key and sends exactly one open call_request card', async () => {
+  const page = cardPage();
+  assert.equal(page.inject(), true);
+  // Private and non-enumerable; the page's documented global is not created.
+  assert.equal(Object.keys(page.sandbox).includes(ADAPTER_KEY), false);
+  assert.equal(page.sandbox.StartersCallRequestAdapter, undefined);
+  const loaded = page.sandbox[ADAPTER_KEY];
+  assert.equal(page.inject(), true);
+  assert.equal(page.sandbox[ADAPTER_KEY], loaded);
+
+  const send = page.compile(pageSendTestCard);
+  const input = cardInput();
+  const sent = plain(await send(STAGING_ORIGIN, ADAPTER_KEY, TEST_CARD_SENT_KEY, input));
+  assert.deepEqual(evaluateTestCardSent(sent), pass(CHECKS.testCardSent));
+  // Only the fields the checks need come back: no message text.
+  assert.deepEqual(Object.keys(sent).sort(), ['ok', 'reason', 'requestId', 'status', 'type']);
+  assert.equal(page.messages.length, 1);
+  const [message] = page.messages;
+  assert.equal(message.conversationId, CONVERSATION_ID);
+  assert.deepEqual(plain(message.custom), {
+    type: 'call_request',
+    requestId: sent.requestId,
+    status: 'open',
+    startUtc: input.startUtc,
+    closesUtc: new Date(Date.parse(input.startUtc) - 2 * 3600 * 1000).toISOString(),
+    starterTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    brandTz: 'America/New_York',
+    callTypes: 'free',
+  });
+  // Through the page's own /messages session, never a new one.
+  assert.deepEqual(page.opened, [MESSAGES_CLIENT_OWNER]);
+
+  // A second call in the same page refuses and sends nothing.
+  assert.equal((await send(STAGING_ORIGIN, ADAPTER_KEY, TEST_CARD_SENT_KEY, cardInput())).reason, 'already_sent');
+  assert.equal(page.messages.length, 1);
+});
+
+test('test card: listCards reads the newest card for either role, without its text', async () => {
+  const page = cardPage();
+  page.inject();
+  const sent = plain(await page.compile(pageSendTestCard)(STAGING_ORIGIN, ADAPTER_KEY, TEST_CARD_SENT_KEY, cardInput()));
+  const list = page.compile(pageListTestCards);
+  for (const role of ROLES) {
+    const read = plain(await list(STAGING_ORIGIN, ADAPTER_KEY, CONVERSATION_ID, role));
+    assert.deepEqual(read, { ok: true, count: 1, newest: { requestId: sent.requestId, type: 'call_request', status: 'open' } });
+    assert.equal(testCardReadSettled(read, sent.requestId), true);
+    assert.deepEqual(evaluateTestCardSeen(role, read, sent.requestId), pass(CHECKS.testCardShows(role)));
+  }
+  assert.equal(page.messages.length, 1);
+  const empty = plain(await list(STAGING_ORIGIN, ADAPTER_KEY, 'conv_other', 'brand'));
+  assert.deepEqual(empty, { ok: true, count: 0, newest: null });
+});
+
+test('test card: the page\'s own adapter global is neither used nor replaced', async () => {
+  const pageAdapter = { create() { throw new Error('the page copy was used') } };
+  const page = cardPage({ pageAdapter });
+  assert.equal(page.inject(), true);
+  assert.equal(page.sandbox.StartersCallRequestAdapter, pageAdapter);
+  const sent = plain(await page.compile(pageSendTestCard)(STAGING_ORIGIN, ADAPTER_KEY, TEST_CARD_SENT_KEY, cardInput()));
+  assert.equal(sent.ok, true);
+  assert.equal(page.messages.length, 1);
+});
+
+test('test card: nothing loads or sends off the staging origin, in a frame, or without the adapter', async () => {
+  for (const options of [{ origin: 'https://www.thestarters.com', hostname: 'www.thestarters.com' }, { inFrame: true }]) {
+    const page = cardPage(options);
+    assert.equal(page.inject(), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(page.sandbox, ADAPTER_KEY), false);
+    const sent = await page.compile(pageSendTestCard)(STAGING_ORIGIN, ADAPTER_KEY, TEST_CARD_SENT_KEY, cardInput());
+    assert.equal(sent.reason, 'off_staging');
+    const read = await page.compile(pageListTestCards)(STAGING_ORIGIN, ADAPTER_KEY, CONVERSATION_ID, 'brand');
+    assert.equal(read.reason, 'off_staging');
+    assert.equal(page.messages.length, 0);
+  }
+  const bare = cardPage();
+  const sent = await bare.compile(pageSendTestCard)(STAGING_ORIGIN, ADAPTER_KEY, TEST_CARD_SENT_KEY, cardInput());
+  assert.equal(sent.reason, 'adapter_missing');
+  // Refused before the one-send flag is set.
+  assert.equal(Object.prototype.hasOwnProperty.call(bare.sandbox, TEST_CARD_SENT_KEY), false);
+  assert.equal(bare.messages.length, 0);
+});
+
+test('main --send-test-card checks the local adapter at setup and stops before any browser without sessions', async (t) => {
+  const sessionDir = await tempDir(t);
+  const { code, lines } = await runMain(['--send-test-card'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.deepEqual(lines, [
+    'PASS setup: session folder',
+    'FAIL setup: starter session: not signed in yet (run --sign-in starter)',
+    'FAIL setup: brand session: not signed in yet (run --sign-in brand)',
+    'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
+    'PASS setup: call request adapter source',
+    'SUMMARY 2 passed, 3 failed',
+  ]);
+  assert.deepEqual(await readdir(sessionDir), []);
+
+  for (const role of ROLES) await fakeSavedSession(sessionDir, role);
+  const env = { [SESSION_DIR_ENV]: sessionDir, [CONVERSATION_ENV]: CONVERSATION_ID, CHROME_PATH: NO_CHROME };
+  const withSessions = await runMain(['--send-test-card'], env);
+  assert.equal(withSessions.code, EXIT_CODES.setup);
+  assert.equal(withSessions.lines.includes('PASS setup: call request adapter source'), true);
+  assert.equal(withSessions.lines.join('\n').includes(CONVERSATION_ID), false);
+  for (const role of ROLES) {
+    assert.deepEqual((await readdir(join(sessionDir, role))).sort(), ['Local State', SESSION_MARKER].sort());
+  }
 });
