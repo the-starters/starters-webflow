@@ -1114,15 +1114,21 @@
   /**
    * Start downloading the call request files for a Starter on a staging host,
    * before TalkJS is ready. Returns the download, or null when nothing loads.
+   * The host is checked first, so on every other host nothing else runs, and
+   * it never throws: the inbox mount must not depend on it.
    * @returns {Promise|null}
    */
   function prepareCallRequest(member) {
-    if (roleFamily(member) !== 'talent') return null
-    const base = callRequestScriptBase(
-      MESSAGES_SCRIPT_SRC,
-      window.location && window.location.hostname,
-    )
-    if (!base) return null
+    let base = ''
+    try {
+      base = callRequestScriptBase(
+        MESSAGES_SCRIPT_SRC,
+        window.location && window.location.hostname,
+      )
+      if (!base || roleFamily(member) !== 'talent') return null
+    } catch {
+      return null
+    }
     const loading = Promise.all([
       loadCallRequestScript(base, 'call-request-adapter.js', () =>
         Boolean(

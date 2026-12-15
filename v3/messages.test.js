@@ -1917,6 +1917,43 @@ test('thestarters.com never requests the call request files, not even for a Star
   }
 })
 
+test('on thestarters.com a Starter\'s page adds nothing: no file, listener, timer or install, even with the row code already on the page', async () => {
+  const SELECTED = { conversation: { id: 'conv_shared' }, others: [{ id: OTHER_ID, name: 'Brand' }], me: { id: MY_ID } }
+  for (const hostname of ['thestarters.com', 'www.thestarters.com']) {
+    const used = []
+    const runs = {}
+    // A Starter, and a member with no mapped plan (who never gets the row on
+    // any host): on production their pages must do exactly the same things.
+    for (const [label, plans] of [['starter', [TALENT_PLAN]], ['no plan', []]]) {
+      const loaded = loadMessages({
+        member: withPlans(plans),
+        search: '?with=' + OTHER_ID,
+        hostname,
+        currentScriptSrc: 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
+      })
+      loaded.window.STARTERS_DEBUG = true
+      loaded.window.StartersCallRequestAdapter = { create() { used.push('adapter') } }
+      loaded.window.StartersMessagesCallRequest = { install() { used.push('install') } }
+      await settle()
+      for (const handler of loaded.calls.conversationSelected) handler(SELECTED)
+      await settle()
+      runs[label] = {
+        scripts: loaded.calls.scripts.map((script) => script.src),
+        timers: loaded.calls.timers.map((timer) => timer.ms),
+        selectionListeners: loaded.calls.conversationSelected.length,
+        mounted: loaded.calls.mounted.length,
+        selected: loaded.calls.selected.length,
+        errors: loaded.errors,
+      }
+    }
+    assert.deepEqual(runs.starter, runs['no plan'], hostname)
+    assert.equal(runs.starter.selectionListeners, 1, hostname + ': only the identity listener')
+    assert.equal(runs.starter.mounted, 1, hostname)
+    assert.equal(runs.starter.selected, 1, hostname + ': the deep link still opens')
+    assert.deepEqual(used, [], hostname)
+  }
+})
+
 test('only the exact staging host counts: lookalikes and other webflow.io sites load nothing', async () => {
   for (const hostname of [
     'the-starters-3-0.webflow.io.evil.example',

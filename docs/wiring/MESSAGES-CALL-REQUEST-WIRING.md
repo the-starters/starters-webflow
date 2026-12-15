@@ -13,7 +13,8 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
 - The staging check below exists and passes live on staging, signed-in part
   included (18 of 18 on 2026-12-15; see the [Verification log](#verification-log)).
 - The hand-off contract and the call request adapter exist and are unit
-  tested (US-002), but `/messages` does not load the adapter yet. Client mode
+  tested (US-002). `/messages` loads the adapter only with the Starter's row
+  (US-004), for Starters on the staging site. Client mode
   is proven live: `--send-test-card` sent one card on 2026-12-15 and both roles
   read it back with `call_request` custom data (22 of 22).
 - The Xano endpoint that reads the agreed call time exists on staging
@@ -338,6 +339,7 @@ Live runs on staging with the owner, 2026-12-15:
 | `--seed-thursday-5pm` (owner's go, once) | 23 passed, 0 failed, exit 0. The Starter's and the Brand's messages were each sent once from their own page and show for both people. |
 | `--read-time --expect-thursday-5pm` | 23 passed, 0 failed, exit 0. `agreed` for the coming Thursday 17:00 in the Starter's timezone, then the same answer from the cache; made-up conversation 403. |
 | US-004 `--local-code --call-request-row` (this branch, before merge) | First run: 26 passed, 3 failed. The row showed as a TalkJS panel, but the suggestion never reached it and the checker could not read it. The likely cause: TalkJS loaded the panel page a second time and the row only answered the first load. Fixed so the newest load wins (unit tested). The second run, before that fix, already passed 29 of 29; every run since has passed 29 of 29 (five more, the last on the final code): TalkJS panel, the agreed Thursday 5pm suggested 2.8 to 3.6 s after the inbox mount, one read-time call on open and none in the 6 s after, picker set to Thursday 17:00 with Send on (call types `free`), and no row and no read-time call for the Brand. No message sent. |
+| US-004 review: `--canary-only`, full, `--local-code --call-request-row` | 3, 18 and 29 passed, exit 0 each. The row check ran the review's code (the host is now checked before the plan, and the loader cannot throw): TalkJS panel, Thursday 5pm suggested 2.3 s after the inbox mount, one read-time call on open and none after, picker ready (`free`), no row and no read-time call for the Brand. No message sent; no checker Chrome left running. |
 | US-004 overlay, forced by hand for one run (not committed) | 29 passed, 0 failed with the panel switched off in the local file: the row drawn over the chat, suggestion after 2.3 s. Screenshots of both looked right after two layout fixes (the panel frame is wider than TalkJS shows it, so the row now fits itself to the visible width; the overlay, picker and tip sit in the chat column on the right). |
 | US-004 `--canary-only`, full (deployed `@main`, without the row) | 3 and 18 passed, exit 0 each. |
 
@@ -667,8 +669,10 @@ members' own messages: system messages and `call_request` cards do not count.
   the booking tables (`nylas_bookings_v3` and the booking command and outbox
   tables), the Brand's Memberstack fields and TalkJS user data. The fallback:
   the IANA timezone read-time answers with when it differs from the
-  Starter's (the zone the time was meant in, for example "9am EST"), else
-  the Starter's own. read-time gets the Starter's timezone as `brand_tz`.
+  Starter's (the zone the time was meant in, for example "9am EST"), else,
+  for Change, the open card's `brandTz`, else the Starter's own. read-time
+  gets the Starter's timezone as `brand_tz`, so it reads a Brand's "5pm"
+  with no zone named in the Starter's zone.
   This is an open issue for the owner and JP: storing the Brand's browser
   timezone (for example at sign-in) would let read-time read the Brand's
   "5pm" in the Brand's zone and the card show the Brand's time.

@@ -1198,6 +1198,65 @@ test('nothing is ever sent without the Starter pressing Send', async () => {
   assert.equal(p.calls.sends.length, 0)
 })
 
+test('a double press on Send sends one card: the second press is ignored while the first is in flight', async () => {
+  const p = await overlayPage()
+  rowButton(p, 'open-picker').click()
+  await settle()
+  const send = p.container.querySelector('[data-starters-call-request-send]')
+  // Raw events, so the fake button's disabled state cannot hide a missing guard.
+  send.dispatch('click')
+  send.dispatch('click')
+  await settle()
+  assert.equal(p.calls.sends.length, 1)
+  assert.equal(p.controller.snapshot().view.mode, 'sent')
+})
+
+test('a read-time call that hangs gives up after 20 s, and a second 401 is not retried: both fall back to the text match', async () => {
+  const hanging = page({ readTime: () => new Promise(() => {}) })
+  hanging.ready()
+  hanging.deliver(CONVERSATION, SEED)
+  await settle()
+  assert.equal(hanging.controller.snapshot().readTime.lastOutcome, '')
+  assert.ok([...hanging.timers.values()].some((timer) => timer.ms === 20000))
+  hanging.fireTimers(20000)
+  await settle()
+  assert.equal(hanging.controller.snapshot().readTime.lastOutcome, 'text-match')
+  assert.equal(hanging.lastPanelView().label, THURSDAY_LABEL)
+
+  const refused = page({ readTime: () => json(401, {}) })
+  refused.ready()
+  refused.deliver(CONVERSATION, SEED)
+  await settle()
+  assert.equal(refused.calls.readTime.length, 2)
+  assert.deepEqual(refused.calls.bearers, [false, true])
+  assert.equal(refused.controller.snapshot().readTime.lastOutcome, 'text-match')
+})
+
+test('the AI quote and reason and the Brand\'s name never reach the row as markup', async () => {
+  const markup = '<img src=x onerror=alert(1)>'
+  const answer = json(200, { ...AGREED, quote: markup + 'Yes, Thursday 5pm works for me', reason: '<script>alert(2)</script>' })
+  const selection = { conversation: { id: CONVERSATION }, others: [{ id: BRAND, name: markup }] }
+
+  // The panel page gets the view only: a mode, the time label, a flag.
+  const panelled = page({ readTime: answer, selection })
+  panelled.ready()
+  panelled.deliver(CONVERSATION, SEED)
+  await settle()
+  const posted = JSON.stringify(panelled.panelWindow.messages)
+  assert.ok(!posted.includes('<img') && !posted.includes('<script') && !posted.includes('alert('))
+  assert.deepEqual(Object.keys(panelled.lastPanelView()).sort(), ['label', 'mode', 'proposed', 'startUtc'])
+  assert.ok(!JSON.stringify(panelled.controller.snapshot()).includes('alert('))
+
+  // The overlay and the picker set text, never HTML: the name stays text.
+  const drawn = await overlayPage({ readTime: answer, selection })
+  rowButton(drawn, 'open-picker').click()
+  await settle()
+  assert.equal(drawn.container.querySelector('[data-starters-call-request-send]').textContent, 'Send to ' + markup)
+  assert.equal(drawn.container.querySelectorAll('img').length, 0)
+  assert.equal(drawn.container.querySelectorAll('script').length, 0)
+  assert.ok(!drawn.container.textContent.includes('alert(2)'))
+})
+
 test('the snapshot never carries member or conversation ids', async () => {
   const p = page()
   p.ready()
