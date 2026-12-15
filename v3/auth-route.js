@@ -562,6 +562,7 @@
       })
     bindAttemptClicks()
     bindLoginErrorCopy()
+    addGoogleLoginHints()
   }
 
   function bindAttemptSubmit(form, onAttempt) {
@@ -659,7 +660,7 @@
       pattern: /login with your email|log in with (your )?email/i,
       lines: [
         [
-          'This account uses an email and password, not Google. Log in with your email below, or ',
+          'This account uses an email and password, not Google. Enter them above to log in, or ',
           { link: 'reset your password' },
           '.',
         ],
@@ -742,6 +743,46 @@
     }
     text.style.display = 'none'
     text.parentNode.insertBefore(copy, text.nextSibling)
+    if (entry.code === 'use_email_login') focusLoginField(banner)
+  }
+
+  // After a Google click on a password account, put the cursor where the member
+  // has to continue: the email field, or the password field when the email is
+  // already filled. A field the member is already using keeps the focus.
+  function focusLoginField(banner) {
+    var form = banner.closest('[data-ms-form="login"]')
+    if (!form) return
+    var active = document.activeElement
+    if (active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) return
+    var email = form.querySelector('[data-ms-member="email"]')
+    var password = form.querySelector('[data-ms-member="password"]')
+    var field = email && !email.value ? email : password
+    if (field && typeof field.focus === 'function') field.focus()
+  }
+
+  /* --------------------------- Google login hint --------------------------- */
+  // Most members who click Google here have a password account (2026-12-15: 134
+  // of 171 people in 30 days). Say who the button is for before the click.
+  var GOOGLE_HINT_ATTRIBUTE = 'data-starters-google-login-hint'
+  var GOOGLE_HINT_TEXT = 'Only for accounts created with Google.'
+
+  function addGoogleLoginHints() {
+    document
+      .querySelectorAll('[data-ms-auth-provider="google"]')
+      .forEach(function (button, index) {
+        if (!button.closest('[data-ms-form="login"]')) return
+        if (button.getAttribute('aria-describedby')) return
+        var hint = document.createElement('p')
+        var id = 'starters-google-login-hint-' + index
+        hint.setAttribute('id', id)
+        hint.setAttribute(GOOGLE_HINT_ATTRIBUTE, '')
+        hint.style.margin = '0'
+        hint.style.fontSize = '0.875rem'
+        hint.style.textAlign = 'center'
+        hint.textContent = GOOGLE_HINT_TEXT
+        button.setAttribute('aria-describedby', id)
+        button.parentNode.insertBefore(hint, button.nextSibling)
+      })
   }
 
   // The banners this page watches, so a new attempt needs no DOM query.
