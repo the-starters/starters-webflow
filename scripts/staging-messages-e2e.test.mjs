@@ -2389,6 +2389,16 @@ test('Thursday seed: a conversation that already has a seed message refuses anot
   replied.add(CONVERSATION_ID, BRAND_ID, `  ${SEED_MESSAGES.brand}  `);
   assert.equal((await seedPage(replied, STARTER_ID).run(seedSendInput('starter'))).reason, 'already_seeded');
 
+  // A snapshot with only content blocks (no plaintext) is still recognised.
+  const blocks = seedConversation();
+  const message = blocks.add(CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter);
+  delete message.plaintext;
+  message.content = [{ type: 'text', children: ['Does Thursday ', { type: 'bold', children: ['at 5pm'] }, ' work for a call?'] }];
+  const blocksPage = seedPage(blocks, STARTER_ID);
+  assert.equal((await blocksPage.run(seedSendInput('starter'))).reason, 'already_seeded');
+  assert.deepEqual(blocksPage.sends, []);
+  assert.equal((await blocksPage.run(seedReadInput())).found[0].count, 1);
+
   // The Brand answers once: its guard is its own reply.
   store.add(CONVERSATION_ID, BRAND_ID, SEED_MESSAGES.brand);
   const brand = seedPage(store, BRAND_ID);

@@ -1502,10 +1502,20 @@ export async function pageThursdaySeed(origin, clientOwner, sentKey, input) {
   }
   if (!talk || typeof talk.conversation !== 'function') return { ok: false, reason: 'no_session' };
 
+  // MessageSnapshot.plaintext; else .text; else the text leaves of .content,
+  // so the already-seeded guard still sees a message whatever the SDK gives.
+  const leaves = (node, depth) => {
+    if (typeof node === 'string') return node;
+    if (depth > 8 || !node || typeof node !== 'object') return '';
+    if (Array.isArray(node)) return node.map((child) => leaves(child, depth + 1)).join('');
+    if (typeof node.text === 'string') return node.text;
+    return leaves(node.children, depth + 1);
+  };
   const textOf = (message) => {
     if (!message) return '';
     if (typeof message.plaintext === 'string') return message.plaintext.trim();
     if (typeof message.text === 'string') return message.text.trim();
+    if (Array.isArray(message.content)) return leaves(message.content, 0).trim();
     return '';
   };
   const read = await new Promise((resolve) => {
