@@ -182,7 +182,55 @@ test('reverse moves the session back and deletes the shared cookie', () => {
   const b = browser({ cookies: { '_ms-mid': token, starters_signed_out: '1' } })
   assert.equal(b.load('reverse'), undefined)
   assert.equal(b.storeOf(www)['_ms-mid'], token)
-  assert.equal(b.jar.size, 0)
+  assert.equal(b.cookie('_ms-mid'), null)
+})
+
+test('reverse drops sessions from before the app sign-out, on every load', () => {
+  const marker = NOW - 60
+  for (const iat of [NOW - DAY, marker]) {
+    const old = jwt('mem_a', { iat })
+    for (const cookies of [{}, { '_ms-mid': old }]) {
+      for (const store of [{}, { '_ms-mid': old, '_ms-mem': '{"id":"mem_a"}' }]) {
+        const b = browser({
+          cookies: { ...cookies, starters_signed_out: String(marker) },
+          stores: { [www]: { ...store } },
+        })
+        b.load('reverse')
+        assert.deepEqual(b.storeOf(www), {})
+        assert.equal(b.cookie('_ms-mid'), null)
+        assert.equal(b.cookie('starters_signed_out'), String(marker))
+
+        b.storeOf(www)['_ms-mid'] = old
+        b.load('reverse')
+        assert.deepEqual(b.storeOf(www), {})
+      }
+    }
+  }
+})
+
+test('reverse keeps a sign-in from after the app sign-out', () => {
+  const old = jwt('mem_a')
+  const fresh = jwt('mem_b', { iat: NOW - 30 })
+  for (const [cookie, local] of [[fresh, old], [old, fresh], [null, fresh], [fresh, null]]) {
+    const b = browser({
+      cookies: { starters_signed_out: String(NOW - 60), ...(cookie && { '_ms-mid': cookie }) },
+      stores: { [www]: { '_ms-mem': '{"id":"mem_b"}', ...(local && { '_ms-mid': local }) } },
+    })
+    b.load('reverse')
+    b.load('reverse')
+    assert.deepEqual(b.storeOf(www), { '_ms-mid': fresh, '_ms-mem': '{"id":"mem_b"}' })
+    assert.equal(b.cookie('_ms-mid'), null)
+  }
+})
+
+test('reverse does not keep the cached member of another account', () => {
+  const token = jwt('mem_b')
+  const b = browser({
+    cookies: { '_ms-mid': token },
+    stores: { [www]: { '_ms-mem': '{"id":"mem_a"}' } },
+  })
+  b.load('reverse')
+  assert.deepEqual(b.storeOf(www), { '_ms-mid': token })
 })
 
 test('reverse keeps a newer local session, and does nothing when signed out', () => {

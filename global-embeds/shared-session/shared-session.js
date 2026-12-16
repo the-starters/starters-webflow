@@ -10,11 +10,16 @@
 //   reverse  ROLLBACK. Moves the session back to localStorage. Do not roll back
 //            by removing this script: Memberstack would still read the shared
 //            cookie but could no longer delete it, so a sign-out would not hold.
+//            A token from before the app's last sign-out (starters_signed_out) is
+//            dropped, from both stores. That marker is kept, so the rule also
+//            holds on later loads; a later sign-in is newer and stays.
 //
 // Why a helper is needed (Memberstack script, client 1.2.0, read 2026-12-16):
 //   - it reads localStorage before the cookie and never moves an old token;
 //   - it writes the cookie at sign-in only, and Safari ends a script-written
 //     cookie after 7 days. Writing it on each page load renews it.
+// Accepted limit: Safari also ends starters_signed_out after 7 days, so a www
+// token from before the release can come back if www is first opened after that.
 // The app has the same rules in starters-app src/lib/auth/shared-session.ts.
 // Keep the two in step.
 ;(function () {
@@ -70,6 +75,22 @@
     return Boolean(a) && (!b || a.iat > b.iat)
   }
 
+  // The cached member is per host, so it can be stale after a sign-out or an
+  // account change on the other site.
+  function dropStaleMember(store) {
+    var left = readCookie(TOKEN) || store.getItem(TOKEN)
+    var leftClaims = left && claims(left)
+    var member = null
+    try {
+      member = JSON.parse(store.getItem(MEMBER) || 'null')
+    } catch (error) {
+      member = null
+    }
+    if (!left || (member && leftClaims && leftClaims.id && member.id !== leftClaims.id)) {
+      store.removeItem(MEMBER)
+    }
+  }
+
   try {
     var store = window.localStorage
     var now = Date.now() / 1000
@@ -77,13 +98,19 @@
     var local = store.getItem(TOKEN)
     var cookieClaims = cookie && claims(cookie)
     var localClaims = local && claims(local)
+    var signedOutAt = Number(readCookie(SIGNED_OUT)) || 0
 
     if (mode === 'reverse') {
-      if (cookie && (!local || newer(cookieClaims, localClaims))) {
+      if (localClaims && localClaims.iat <= signedOutAt) {
+        store.removeItem(TOKEN)
+        local = localClaims = null
+      }
+      var cookieEnded = cookieClaims && cookieClaims.iat <= signedOutAt
+      if (cookie && !cookieEnded && (!local || newer(cookieClaims, localClaims))) {
         store.setItem(TOKEN, cookie)
       }
       removeCookie(TOKEN)
-      removeCookie(SIGNED_OUT)
+      dropStaleMember(store)
       return
     }
 
@@ -92,7 +119,6 @@
     if (readCookie('starters_cookie_test') !== '1') return
     removeCookie('starters_cookie_test')
 
-    var signedOutAt = Number(readCookie(SIGNED_OUT)) || 0
     var token = cookie
     var tokenClaims = cookieClaims
     if (local) {
@@ -111,19 +137,7 @@
     // Memberstack still finds the member in localStorage.
     if (local && (readCookie(TOKEN) === token || !usable)) store.removeItem(TOKEN)
 
-    // The cached member is per host, so it can be stale after a sign-out or an
-    // account change on the other site.
-    var left = readCookie(TOKEN) || store.getItem(TOKEN)
-    var leftClaims = left && claims(left)
-    var member = null
-    try {
-      member = JSON.parse(store.getItem(MEMBER) || 'null')
-    } catch (error) {
-      member = null
-    }
-    if (!left || (member && leftClaims && leftClaims.id && member.id !== leftClaims.id)) {
-      store.removeItem(MEMBER)
-    }
+    dropStaleMember(store)
 
     window.memberstackConfig = Object.assign({}, window.memberstackConfig, {
       useCookies: true,
