@@ -624,7 +624,8 @@
           let id = ''
           let removed = false
           let paidIntent = null
-          let paidKept = true
+          let googleGone = false
+          let resumed = false
           let saveFailed = false
           try {
             id = await memberId()
@@ -642,12 +643,11 @@
                 warn('the grant is gone although the delete failed', error && error.message)
               }
               removed = true
-              paidKept = !paidIntent
             } else if (paidCall) {
               // An earlier try may have removed Google but stopped before the Paid call.
               paidIntent = paidCall.kept(id)
-              paidKept = !paidIntent
             }
+            googleGone = true
             try {
               await save(editor, root)
             } catch (error) {
@@ -656,7 +656,7 @@
             }
             editor.setStatus({ hoursSaved: true })
             clearHoursDraft(root)
-            if (paidIntent) paidKept = await paidCall.restore(id, paidIntent)
+            if (paidIntent) resumed = await paidCall.restore(id, paidIntent)
           } catch (error) {
             warn('disconnect google failed', error && error.message)
             showCalendarError(root, isActiveCalls(error) ? DISCONNECT_ACTIVE_CALLS : removed ? SAVE_ERROR : DISCONNECT_ERROR)
@@ -665,9 +665,9 @@
             await refreshStatus(editor)
             setLoading(button, false)
             state.busy = false
-            if (typeof settings.afterDisconnect === 'function') await settings.afterDisconnect({ removed: removed || Boolean(paidIntent) })
-            // Last: the page reload above can clear the message line.
-            if (!paidKept) showCalendarError(root, saveFailed ? SAVE_ERROR + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
+            if (typeof settings.afterDisconnect === 'function') await settings.afterDisconnect({ removed: removed || resumed })
+            // Last: the page reload above can clear the message line or turn the Paid call on.
+            if (googleGone && paidCall && paidCall.kept(id)) showCalendarError(root, saveFailed ? SAVE_ERROR + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
           }
         })
       })
@@ -711,7 +711,7 @@
       let kept = null
       try { kept = await recoverPaidCall() } catch (error) { warn('paid call recovery failed', error && error.message) }
       if (typeof settings.afterConnect === 'function') await settings.afterConnect({ paidKept: kept !== false })
-      if (kept === false) showCalendarError(root, message ? message + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
+      if (kept === false && paidKeeper().kept(await memberId())) showCalendarError(root, message ? message + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
     }
 
     function watchReturn(tab, id, editor, root) {

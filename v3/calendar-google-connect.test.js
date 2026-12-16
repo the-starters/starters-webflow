@@ -480,11 +480,11 @@ test('a delete that worked but answered with an error puts the platform calendar
   assert.equal(page.storage.has(KEEP), false)
 })
 
-test('a failed connect that leaves the Paid call off says so and keeps its terms', async () => {
+test('a failed connect that leaves the Paid call off keeps its terms', async () => {
   const page = makeWin({ intent: goodIntent() })
   const backend = withPaid({ fail: { '/grants/add/v3': true }, upsertFails: 2 })
   assert.equal(await run(page, backend, CODE()), false)
-  assert.equal(page.messages[0].paidKept, false)
+  assert.equal(page.messages[0].type, 'calendar-connect-failed')
   assert.deepEqual(JSON.parse(page.storage.get(KEEP)).intent, { title: 'Growth audit', price_cents: 25000, duration_minutes: 60 })
 })
 
@@ -492,7 +492,7 @@ test('defaults that fail twice keep the Paid terms; the next connect of the same
   const page = makeWin({ intent: goodIntent() })
   const first = withPaid({ fail: { '/onboarding/calendar/ensure-default/v3': true } })
   assert.equal(await run(page, first), false)
-  assert.equal(page.messages[0].paidKept, false)
+  assert.equal(page.messages[0].type, 'calendar-connect-failed')
   page.storage.set(INTENT_KEY, JSON.stringify(goodIntent()))
   const second = withPaid({ service: null, starter: { nylas_grant_id: 'g-google', availability: { manager: 'calendar', items: {} } } })
   assert.equal(await run(page, second), true)
@@ -522,7 +522,6 @@ test('a refusal for active calls keeps nothing for later', async () => {
   const backend = withPaid({ activeCalls: 'Resolve pending and upcoming calls before disconnecting' })
   assert.equal(await run(page, backend), false)
   assert.equal(page.storage.has(KEEP), false)
-  assert.equal(page.messages[0].paidKept, undefined)
 })
 
 test('recover: one try from the kept terms; nothing kept, an old or a broken entry does nothing', async () => {

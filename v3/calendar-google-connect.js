@@ -36,8 +36,7 @@
  *             call is read before the delete (a failed read stops here, nothing
  *             changed) and is created again after 4, as the dashboard did
  *             (scheduling-availability-section.js). If that fails twice the
- *             calendar still counts as connected, with reason 'paid-not-restored';
- *             a failed connect that leaves it off sends paidKept: false.
+ *             calendar still counts as connected, with reason 'paid-not-restored'.
  *             If the add fails after a delete, #12047 runs again to put the platform
  *             calendar back. If only 4 fails, it is tried once more and a
  *             success there counts as connected. A cancel at Google changes
@@ -311,7 +310,6 @@
       let added = false
       let defaults = null
       let paidIntent = null
-      let paidKept = true
       const ensureDefaults = async function () {
         await post('/onboarding/calendar/ensure-default/v3', defaults)
       }
@@ -397,18 +395,16 @@
           } catch (retryError) {
             warn('google defaults retry failed', retryError && retryError.message)
           }
-          paidKept = !paidIntent
         } else if (deleted) {
-          paidKept = !paidIntent
           try {
             await ensureDefaults()
-            if (paidCall) paidKept = await paidCall.restore(id, paidIntent)
+            if (paidCall) await paidCall.restore(id, paidIntent)
           } catch (restoreError) {
             warn('platform restore failed', restoreError && restoreError.message)
           }
         }
         const reason = isTaken(error) ? 'taken' : hasActiveCalls(error) ? 'active-calls' : undefined
-        if (id) signal('calendar-connect-failed', id, reason, paidKept)
+        if (id) signal('calendar-connect-failed', id, reason)
         showOverlay(reason || 'failed')
         return false
       }
@@ -422,13 +418,11 @@
       return true
     }
 
-    function signal(type, id, reason, paidKept) {
+    function signal(type, id, reason) {
       if (typeof win.BroadcastChannel !== 'function') return
       try {
         const channel = new win.BroadcastChannel(RETURN_CHANNEL)
-        const message = reason ? { type, memberId: id, reason } : { type, memberId: id }
-        if (paidKept === false) message.paidKept = false
-        channel.postMessage(message)
+        channel.postMessage(reason ? { type, memberId: id, reason } : { type, memberId: id })
         channel.close()
       } catch (_error) { /* the first tab also re-reads on focus */ }
     }

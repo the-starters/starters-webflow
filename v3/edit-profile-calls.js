@@ -293,12 +293,16 @@
       return value
     }
 
+    function paidState(current) {
+      return { enabled: Boolean(current), title: current ? String(current.title || '') : undefined, price: wholeDollars(current) }
+    }
+
     async function load() {
       root.setAttribute('data-edit-calls-state', 'loading')
       try {
         const id = await controller.memberId()
         // A calendar change that stopped halfway can have left the Paid call off.
-        await controller.recoverPaidCall().catch(function (error) { warn('paid call recovery failed', error && error.message) })
+        const recovered = await controller.recoverPaidCall().catch(function (error) { warn('paid call recovery failed', error && error.message) })
         const results = await Promise.all([controller.post(STARTER_PATH, { member_id: id }), readFree(), readPaid()])
         const starter = results[0] || {}
         free = results[1]
@@ -307,9 +311,10 @@
         const parsed = remember(availability.items)
         const freeService = activeService(free, 'free-call')
         const paidService = activeService(paid, 'paid-call')
+        if (recovered === false && paidService) await controller.forgetPaidCall()
         const state = {
           free: { enabled: Boolean(freeService), description: String(free.public_description || '') },
-          paid: { enabled: Boolean(paidService), title: paidService ? String(paidService.title || '') : undefined, price: wholeDollars(paidService) },
+          paid: paidState(paidService),
         }
         if (parsed.hours) Object.assign(state, parsed.hours)
         if (starter.timezone) state.timezone = starter.timezone
@@ -525,10 +530,13 @@
       if (retryPaid) syncPaid()
     }
 
-    // After a Google pop-up: read the new services. paidKept false = the Paid
-    // call could not be put back, so do not save it again at once.
+    // After a Google pop-up: read the new services and show a Paid call that came
+    // back, unless the switch is already on (its title and price can be unsaved
+    // edits). paidKept false = the Paid call could not be put back, so do not
+    // save it again at once.
     async function afterConnect(result) {
       if (!loaded) return
+      const before = activeService(paid, 'paid-call')
       try {
         const results = await Promise.all([readFree(), readPaid()])
         free = results[0]
@@ -537,7 +545,16 @@
         warn('settings read after connect failed', error && error.message)
         return
       }
-      if (result && result.paidKept === false) return setRow('paid', 'error', COPY.paidFailed)
+      const current = activeService(paid, 'paid-call')
+      const toggle = field('paid', 'enabled')
+      if (current && !before && toggle && !toggle.checked) {
+        editor.load({ paid: paidState(current) })
+        setRow('paid', 'saved', COPY.saved)
+      }
+      if (result && result.paidKept === false) {
+        if (!current) return setRow('paid', 'error', COPY.paidFailed)
+        await controller.forgetPaidCall()
+      }
       retryBlocked()
     }
 
@@ -703,6 +720,9 @@
         return
       }
       if (name === 'paid') {
+        if (loaded && key === 'enabled' && !target.checked) {
+          controller.forgetPaidCall().catch(function (error) { warn('paid call terms not cleared', error && error.message) })
+        }
         if (key === 'enabled' || key === 'title' || key === 'price') flushText('paid', syncPaid)
         return
       }

@@ -14,7 +14,7 @@ call is on again or the Starter saves or turns off Paid. So a timeout, a failed 
 by the first tab, the next Edit Profile load or the next calendar change. A Stripe status older than 24 h is read
 again first (`stripe_connect/status/v3`), because fn 280 takes a Paid call with an old status off the public
 profile. A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off
-(signal `reason: 'paid-not-restored'`, or `paidKept: false` on a failed connect). Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
+(signal `reason: 'paid-not-restored'` on `calendar-connected`). Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
 `edit-profile-calls.js` with the same tag: an older file on either side works but does not keep the Paid call.
 
 ## Build Profile context (JP 2026-11-12: 1a + 2a)
