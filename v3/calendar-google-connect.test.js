@@ -557,6 +557,30 @@ test('terms cleared between two restore tries: there is no second save', async (
   assert.equal(page.messages[0].reason, undefined)
 })
 
+test('recover: a Paid call that is still on is not saved again and its terms stay', async () => {
+  const page = makeWin()
+  const entry = JSON.stringify({ v: 1, at: Date.now() - 1000, intent: { title: 'Growth audit', price_cents: 25000, duration_minutes: 60 } })
+  page.storage.set(KEEP, entry)
+  const backend = withPaid()
+  const keeper = createPaidCallKeeper(page.win, { get: backend.get, post: backend.post, wait: backend.wait })
+  assert.notEqual(await keeper.recover(MEMBER), false)
+  assert.equal(backend.upserts().length, 0)
+  assert.equal(page.storage.get(KEEP), entry)
+})
+
+test('a page load while the pop-up deletes the old calendar does not stop the restore', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = withPaid()
+  const post = backend.post
+  backend.post = async (path, body) => {
+    if (path === '/grants/delete/v3') await createPaidCallKeeper(page.win, { get: backend.get, post, wait: backend.wait }).recover(MEMBER)
+    return post(path, body)
+  }
+  assert.equal(await run(page, backend), true)
+  assert.equal(backend.active()[0].price_cents, 25000)
+  assert.equal(page.storage.has(KEEP), false)
+})
+
 test('recover: one try from the kept terms; nothing kept, an old or a broken entry does nothing', async () => {
   const intent = { title: 'Growth audit', price_cents: 25000, duration_minutes: 30 }
   const entry = (value) => {

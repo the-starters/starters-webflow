@@ -1115,7 +1115,7 @@ test('Disconnect: a Paid call that comes back while the settings reload shows no
     assert.equal(page.server.paid.services.filter((s) => s.active).length, 1)
     assert.equal(page.paidToggle.checked, true)
     assert.equal(/paid call back on/.test(calendarMessage(page)), false)
-    assert.equal(page.storage.has(KEEP), false)
+    assert.equal(page.storage.has(KEEP), late)
   }
 })
 
@@ -1127,7 +1127,7 @@ test('a pop-up recovery that saved but answered with an error shows the Paid cal
   await signal()
   assert.equal(page.paidToggle.checked, true)
   assert.equal(/paid call back on/.test(calendarMessage(page)), false)
-  assert.equal(page.storage.has(KEEP), false)
+  assert.equal(page.storage.has(KEEP), true)
 })
 
 test('a refused or failed Disconnect with a Paid call keeps unsaved edits and its message', async () => {
@@ -1173,6 +1173,59 @@ test('a refused Disconnect keeps the terms that an earlier calendar change left'
   await page.tick()
   assert.match(calendarMessage(page), /Requested or Confirmed calls/)
   assert.equal(page.storage.has(KEEP), true)
+})
+
+test('a Paid save that ends during the Disconnect delete: the Paid call comes back with the saved price', async () => {
+  const page = await ready({ starter: googleStarter(), paid: { services: [paidService()], readiness: { ...READY } } })
+  const real = page.win.fetch
+  page.win.fetch = async (url, init) => {
+    if (url === DELETE) {
+      page.price.value = '300'
+      page.price.dispatch('change')
+      await settle()
+    }
+    return real(url, init)
+  }
+  page.disconnect.click()
+  for (let i = 0; i < 4; i++) await page.tick()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 2)
+  assert.deepEqual(page.server.paid.services.filter((s) => s.active).map((s) => s.price_cents), [30000])
+  assert.equal(page.paidToggle.checked, true)
+  assert.equal(page.storage.has(KEEP), false)
+})
+
+test('a Paid save replaces kept terms with the same expiry, and keeps nothing when nothing was kept', async () => {
+  const page = await ready({ paid: { services: [paidService()], readiness: { ...READY } } })
+  page.price.value = '300'
+  await page.controller.syncPaid()
+  assert.equal(page.storage.has(KEEP), false)
+  const entry = JSON.parse(kept(30))
+  page.storage.set(KEEP, JSON.stringify(entry))
+  page.price.value = '400'
+  await page.controller.syncPaid()
+  assert.deepEqual(JSON.parse(page.storage.get(KEEP)), { v: 1, at: entry.at, intent: { title: 'Strategy call', price_cents: 40000, duration_minutes: 60 } })
+})
+
+test('a Paid call still on at page load or after a closed pop-up keeps its terms, so a late delete is repaired', async () => {
+  const page = makePage({ paid: { services: [paidService()], readiness: { ...READY } } })
+  page.storage.set(KEEP, kept())
+  assert.equal(await page.controller.mount(), 'ready')
+  assert.equal(page.storage.has(KEEP), true)
+  let poll = null
+  page.win.setInterval = (fn) => { poll = fn; return 1 }
+  page.connect.click()
+  await page.tick()
+  page.tab.closed = true
+  poll()
+  await page.tick()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 0)
+  assert.equal(page.storage.has(KEEP), true)
+  assert.equal(/paid call back on/.test(calendarMessage(page)), false)
+  page.server.paid.services = []
+  await page.controller.load()
+  assert.equal(page.server.paid.services[0].title, 'Growth audit')
+  assert.equal(page.paidToggle.checked, true)
+  assert.equal(page.storage.has(KEEP), false)
 })
 
 test('Disconnect that finishes an earlier interrupted change reads the settings again', async () => {

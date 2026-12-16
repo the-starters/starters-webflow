@@ -302,7 +302,7 @@
       try {
         const id = await controller.memberId()
         // A calendar change that stopped halfway can have left the Paid call off.
-        const recovered = await controller.recoverPaidCall().catch(function (error) { warn('paid call recovery failed', error && error.message) })
+        await controller.recoverPaidCall().catch(function (error) { warn('paid call recovery failed', error && error.message) })
         const results = await Promise.all([controller.post(STARTER_PATH, { member_id: id }), readFree(), readPaid()])
         const starter = results[0] || {}
         free = results[1]
@@ -311,7 +311,6 @@
         const parsed = remember(availability.items)
         const freeService = activeService(free, 'free-call')
         const paidService = activeService(paid, 'paid-call')
-        if (recovered === false && paidService) await controller.forgetPaidCall()
         const state = {
           free: { enabled: Boolean(freeService), description: String(free.public_description || '') },
           paid: paidState(paidService),
@@ -489,6 +488,7 @@
           if (intent.error) return setRow('paid', 'invalid', intent.error)
           if (current && current.title === intent.title && Number(current.price_cents) === intent.price_cents &&
               minutesOf(current) === intent.duration_minutes) {
+            await controller.updatePaidCall(intent)
             return setRow('paid', 'saved', COPY.saved)
           }
           setRow('paid', 'saving')
@@ -507,7 +507,7 @@
             throw new Error('paid-call settings did not match the readback')
           }
           paid = canonical
-          await controller.forgetPaidCall()
+          await controller.updatePaidCall(intent)
           setRow('paid', 'saved', COPY.saved)
         } catch (error) {
           warn('paid call save failed', error && error.message)
@@ -533,7 +533,7 @@
     // After a Google pop-up: read the new services and show a Paid call that came
     // back, unless the switch is already on (its title and price can be unsaved
     // edits). paidKept false = the Paid call could not be put back, so do not
-    // save it again at once.
+    // save it again at once. Returns true when a Paid call is on.
     async function afterConnect(result) {
       if (!loaded) return
       const before = activeService(paid, 'paid-call')
@@ -551,11 +551,12 @@
         editor.load({ paid: paidState(current) })
         setRow('paid', 'saved', COPY.saved)
       }
-      if (result && result.paidKept === false) {
-        if (!current) return setRow('paid', 'error', COPY.paidFailed)
-        await controller.forgetPaidCall()
+      if (result && result.paidKept === false && !current) {
+        setRow('paid', 'error', COPY.paidFailed)
+        return false
       }
       retryBlocked()
+      return Boolean(current)
     }
 
     function scheduleText(name, sync) {
@@ -783,7 +784,11 @@
         // grants/delete/v3 can end services on the Google calendar: show what
         // the server has now (load() reads the hours, Free and Paid again).
         // A refused Disconnect changed nothing, so its message stays.
-        afterDisconnect: function (result) { return result && result.removed ? load() : null },
+        // Returns true when a Paid call is on.
+        afterDisconnect: async function (result) {
+          if (result && result.removed && !(await load())) return false
+          return Boolean(activeService(paid, 'paid-call'))
+        },
         // A Google pop-up ended: the new calendar has new services.
         afterConnect,
       })

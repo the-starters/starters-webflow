@@ -665,9 +665,9 @@
             await refreshStatus(editor)
             setLoading(button, false)
             state.busy = false
-            if (typeof settings.afterDisconnect === 'function') await settings.afterDisconnect({ removed: removed || resumed })
+            const paidOn = typeof settings.afterDisconnect === 'function' && await settings.afterDisconnect({ removed: removed || resumed })
             // Last: the page reload above can clear the message line or turn the Paid call on.
-            if (googleGone && paidCall && paidCall.kept(id)) showCalendarError(root, saveFailed ? SAVE_ERROR + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
+            if (googleGone && !paidOn && paidCall && paidCall.kept(id)) showCalendarError(root, saveFailed ? SAVE_ERROR + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
           }
         })
       })
@@ -699,7 +699,13 @@
       return paidCall ? paidCall.recover(await memberId()) : null
     }
 
-    // The Starter saved or turned off the Paid call: there is nothing to put back.
+    // The Starter saved the Paid call: terms that wait to be put back follow it.
+    async function updatePaidCall(intent) {
+      const paidCall = paidKeeper()
+      if (paidCall) paidCall.update(await memberId(), intent)
+    }
+
+    // The Starter turned off the Paid call: there is nothing to put back.
     async function forgetPaidCall() {
       const paidCall = paidKeeper()
       if (paidCall) paidCall.forget(await memberId())
@@ -710,8 +716,8 @@
     async function afterReturn(root, message) {
       let kept = null
       try { kept = await recoverPaidCall() } catch (error) { warn('paid call recovery failed', error && error.message) }
-      if (typeof settings.afterConnect === 'function') await settings.afterConnect({ paidKept: kept !== false })
-      if (kept === false && paidKeeper().kept(await memberId())) showCalendarError(root, message ? message + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
+      const paidOn = typeof settings.afterConnect === 'function' && await settings.afterConnect({ paidKept: kept !== false })
+      if (kept === false && !paidOn && paidKeeper().kept(await memberId())) showCalendarError(root, message ? message + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
     }
 
     function watchReturn(tab, id, editor, root) {
@@ -791,7 +797,7 @@
       return count
     }
 
-    return { mount, save, refreshStatus, wireStep, wireConnect, wireDisconnect, setupGoogle, recoverPaidCall, forgetPaidCall, request, post, get, memberId }
+    return { mount, save, refreshStatus, wireStep, wireConnect, wireDisconnect, setupGoogle, recoverPaidCall, updatePaidCall, forgetPaidCall, request, post, get, memberId }
   }
 
   const exported = { bootAllowed, to24h, toItems, fromItems, createController }

@@ -85,7 +85,7 @@
   // Keeps the Paid call across a grants/delete/v3 (#1660). capture() before the
   // delete, restore() when the new calendar is ready; the dashboard does the same
   // (capturePaidCallIntent / restorePaidCallIntent). The terms also stay in this
-  // browser until the call is on again, so a timeout, a failed step or a closed
+  // browser for up to one hour, so a timeout, a failed step or a closed
   // pop-up can finish later: recover() on the first tab or the next page load,
   // capture() on the next calendar change.
   function createPaidCallKeeper(win, deps) {
@@ -104,6 +104,13 @@
 
     function keep(id, intent) {
       win.localStorage.setItem(PAID_KEEP_KEY + id, JSON.stringify({ v: 1, at: Date.now(), intent }))
+    }
+
+    function update(id, intent) {
+      if (!readKept(id)) return
+      const entry = JSON.parse(win.localStorage.getItem(PAID_KEEP_KEY + id))
+      const next = { title: intent.title, price_cents: intent.price_cents, duration_minutes: intent.duration_minutes }
+      win.localStorage.setItem(PAID_KEEP_KEY + id, JSON.stringify({ v: 1, at: entry.at, intent: next }))
     }
 
     function forget(id) {
@@ -168,15 +175,17 @@
       return true
     }
 
-    async function restoreOnce(id, intent) {
+    // true = a Paid call was already on, so nothing was saved.
+    async function restoreOnce(id) {
       const before = await readPaid()
-      if (before.active) return
+      if (before.active) return true
       if (!before.fresh) {
         // #2925 saves with a Stripe status older than 24 h, but then fn 280 takes
         // the Paid call off the public profile. Read Stripe again first.
         try { await deps.post(STRIPE_STATUS, {}) } catch (error) { if (deps.warn) deps.warn('stripe status read failed', error && error.message) }
       }
-      if (!readKept(id)) return
+      const intent = readKept(id)
+      if (!intent) return false
       await deps.post(PAID_UPSERT, {
         config_id: null,
         title: intent.title,
@@ -186,6 +195,7 @@
         idempotency_key: 'paid-call-calendar-transition:' + newId(),
       })
       if (!(await isOn(intent))) throw new Error('the paid call did not read back')
+      return false
     }
 
     // true = on again (or nothing to restore). After a failed save, #2925 refuses
@@ -194,7 +204,7 @@
       if (!intent) return true
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          await restoreOnce(id, intent)
+          await restoreOnce(id)
           forget(id)
           return true
         } catch (error) {
@@ -211,12 +221,12 @@
     }
 
     // One quick try. null = nothing was waiting; false = still off, kept for later.
+    // A call that is already on can be the old one, with its delete still running:
+    // the terms stay.
     async function recover(id) {
-      const intent = readKept(id)
-      if (!intent) return null
+      if (!readKept(id)) return null
       try {
-        await restoreOnce(id, intent)
-        forget(id)
+        if (!(await restoreOnce(id))) forget(id)
         return true
       } catch (error) {
         if (deps.warn) deps.warn('paid call recovery failed', error && error.message)
@@ -224,7 +234,7 @@
       }
     }
 
-    return { capture, refused, restore, recover, forget, kept: readKept }
+    return { capture, refused, restore, recover, update, forget, kept: readKept }
   }
 
   // true only when the server says this grant is no longer the Starter's calendar.

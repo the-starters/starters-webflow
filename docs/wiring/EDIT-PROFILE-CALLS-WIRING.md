@@ -14,8 +14,13 @@ release marker (see "Release marker (go-live)").
 (`starter/paid-call-settings/get/v3`) before the delete and create it again (`upsert/v3`, key
 `paid-call-calendar-transition:*`, `expected_revision: 0`) after #12047. A failed read stops before the delete.
 The terms
-(title, price, length) also stay in localStorage `starters-paid-call-keep:<member>` for up to one hour, until the
-call is on again or the Starter saves or turns off Paid. So a timeout, a failed step or a closed pop-up is finished
+(title, price, length) also stay in localStorage `starters-paid-call-keep:<member>` for up to one hour. They
+are cleared only when the Starter turns Paid off on this page, when this code has put the call back and read it
+again, after one hour, or when the delete is refused for active calls and this try read the terms from an active
+Paid call. A Paid save with Paid on replaces kept terms with the saved ones (same expiry). A Paid call that is
+already on when the page loads or the pop-up ends does not clear them, because the delete can still be running. So
+a Paid call turned off on another page or device within that hour can come back when Edit Profile opens in the
+first browser (accepted, 2026-12-16). So a timeout, a failed step or a closed pop-up is finished
 by the first tab, the next Edit Profile load or the next calendar change. A Stripe status older than 24 h is read
 again first (`stripe_connect/status/v3`), because fn 280 takes a Paid call with an old status off the public
 profile. A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off
