@@ -50,6 +50,8 @@ function makeBackend({ starter = { nylas_grant_id: 'v-1', nylas_grant_email: MEM
   const calls = []
   let currentGrant = starter && starter.nylas_grant_id
   async function post(path, body) {
+    // fn 4946 checks its setting first. Off here: the tests below cover the older way.
+    if (path === '/grants/add/v3' && body.in_preserve_bookings) throw xanoError(path, 500, 'Calendar preservation is not enabled for this account')
     calls.push({ path, body })
     if (fail[path] === true || fail[path] > 0) {
       if (fail[path] !== true) fail[path] -= 1
@@ -638,4 +640,128 @@ test('recover: one try from the kept terms; nothing kept, an old or a broken ent
     assert.equal(await none.keeper.recover(MEMBER), null)
     assert.equal(none.backend.calls.length, 0)
   }
+})
+
+// Switch with the calls kept (fn 4946 through #1457 in_preserve_bookings).
+const NOT_ENABLED = 'Calendar preservation is not enabled for this account'
+const NEEDS_RECONCILE = 'Calendar switch needs reconciliation. Existing calls and connections have been retained.'
+const SWITCH_STORE = 'starters-calendar-switch:' + MEMBER
+
+// answers: one entry per preserve call: 'ok', 'lost' (no answer), or [status, message].
+function switchBackend(answers, options = {}) {
+  const base = makeBackend(options)
+  const preserve = []
+  const post = async (path, body) => {
+    if (path !== '/grants/add/v3' || !body.in_preserve_bookings) return base.post(path, body)
+    base.calls.push({ path: path + '#keep', body })
+    preserve.push(body)
+    const answer = answers[Math.min(preserve.length - 1, answers.length - 1)]
+    if (answer === 'lost') throw new Error('timeout')
+    if (Array.isArray(answer)) throw xanoError(path, answer[0], answer[1])
+    return {
+      transition_id: body.in_transition_id, grant_id: body.in_grant_id, replaced_grant_id: body.in_replace_grant_id,
+      previous_grant_retained: true, default_selected: true, services_ready: true, ...(answer === 'ok' ? {} : answer),
+    }
+  }
+  return { ...base, post, preserve }
+}
+
+function hostedReturn(page, backend) {
+  return createGoogleConnect(page.win, {
+    post: backend.post, memberId, wait: async () => {},
+    callback: { code: '', grantId: 'g-google', success: 'true', state: MEMBER, hasError: false },
+  }).completeReturn()
+}
+const refusal = 'Resolve pending and upcoming calls before disconnecting or switching the calendar.'
+
+test('switch: a Starter with open calls connects Google; nothing is deleted or saved again', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { activeCalls: refusal })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.deepEqual(backend.paths(), ['/starter/get_by_memberstack/v3', '/grants/add/v3', '/grants/add/v3#keep'])
+  const body = backend.preserve[0]
+  assert.equal(body.in_replace_grant_id, 'v-1')
+  assert.equal(body.in_grant_id, 'g-google')
+  assert.match(body.in_transition_id, /^[A-Za-z0-9_-]{1,128}$/)
+  assert.equal(page.messages[0].type, 'calendar-connected')
+  assert.equal(page.storage.has(SWITCH_STORE), false)
+})
+
+test('switch: an account of another Starter is refused before a switch starts', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { taken: true })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(backend.preserve.length, 0)
+  assert.equal(page.messages[0].reason, 'taken')
+})
+
+test('switch: while the server setting is off, the older way runs, and open calls still block it', async () => {
+  const free = makeWin({ intent: goodIntent() })
+  const old = switchBackend([[500, NOT_ENABLED]])
+  assert.equal(await hostedReturn(free, old), true)
+  assert.deepEqual(old.paths().slice(2), ['/grants/add/v3#keep', '/grants/delete/v3', '/grants/add/v3', '/onboarding/calendar/ensure-default/v3'])
+  assert.equal(free.storage.has(SWITCH_STORE), false)
+
+  const busy = makeWin({ intent: goodIntent() })
+  assert.equal(await hostedReturn(busy, switchBackend([[500, NOT_ENABLED]], { activeCalls: refusal })), false)
+  assert.equal(busy.messages[0].reason, 'active-calls')
+})
+
+test('switch: a lost answer or a running switch is asked again with the same ID', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['lost', [400, 'Calendar switch is already in progress'], 'ok'])
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(new Set(backend.preserve.map((b) => b.in_transition_id)).size, 1)
+  assert.equal(backend.preserve.length, 3)
+  assert.equal(backend.paths().includes('/grants/delete/v3'), false)
+})
+
+test('switch: a switch that stops part-way never deletes the old calendar and keeps its ID for the next try', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[500, NEEDS_RECONCILE]])
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(backend.preserve.length, 2)
+  assert.equal(backend.paths().includes('/grants/delete/v3'), false)
+  assert.equal(page.messages[0].reason, 'switch-open')
+  const id = JSON.parse(page.storage.get(SWITCH_STORE)).transitionId
+
+  page.storage.set(INTENT_KEY, JSON.stringify(goodIntent()))
+  const next = switchBackend(['ok'])
+  assert.equal(await hostedReturn(page, next), true)
+  assert.equal(next.preserve[0].in_transition_id, id)
+})
+
+test('switch: no answer, then a clear refusal, is not treated as "nothing started"', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['lost', [400, 'Calendar changed in another session']])
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(backend.paths().includes('/grants/delete/v3'), false)
+  assert.equal(page.messages[0].reason, 'switch-open')
+})
+
+test('switch: an answer without every proof field is not a success', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([{ services_ready: false }])
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.equal(backend.paths().includes('/grants/delete/v3'), false)
+})
+
+test('switch: stopped after the new calendar was selected, the same account finishes it', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  page.storage.set(SWITCH_STORE, JSON.stringify({ v: 1, transitionId: 't-1', from: 'v-1', to: 'g-google' }))
+  const backend = switchBackend(['ok'], { starter: { nylas_grant_id: 'g-google', timezone: 'UTC', availability: { items: {} } } })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(backend.preserve[0].in_transition_id, 't-1')
+  assert.equal(backend.preserve[0].in_replace_grant_id, 'v-1')
+  assert.equal(page.storage.has(SWITCH_STORE), false)
+})
+
+test('switch: an open switch whose server setting was turned off keeps its ID and reports the open switch', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  page.storage.set(SWITCH_STORE, JSON.stringify({ v: 1, transitionId: 't-1', from: 'v-1', to: 'g-google' }))
+  const backend = switchBackend([[500, NOT_ENABLED]], { activeCalls: 'Complete the calendar switch before disconnecting' })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.equal(page.storage.has(SWITCH_STORE), true)
 })

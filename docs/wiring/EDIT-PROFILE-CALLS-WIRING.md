@@ -12,6 +12,16 @@ release marker (see "Release marker (go-live)").
 Connect, Switch and Disconnect keep the Paid call; the rules and the same-tag release requirement are in
 [Paid call across a calendar change](ONBOARDING-CALENDAR-WIRING.md#paid-call-across-a-calendar-change).
 
+**Switch with the calls kept (2026-12-16).** When `grants/add/v3` (#1457) refuses to bind over the current
+grant, `calendar-google-connect.js` sends the same hosted grant again with `in_preserve_bookings`,
+`in_replace_grant_id` and `in_transition_id`. The server (fn 4946) keeps the old grant and its calls and moves the
+Free and Paid offers, so `grants/delete/v3` and #12047 do not run. The first plain request must stay: it finds an
+account of another Starter before a switch starts. The transition ID stays in localStorage
+`starters-calendar-switch:<member>` until the switch is complete, because the server finishes a half-done switch
+only for the same ID. Signal `reason: 'switch-open'` = it did not finish; nothing is deleted. The server setting
+(`calendar_booking_preservation_v1_enabled`, or one test or production member) is checked first; while it is off,
+the older delete-and-add way runs and open calls still block it. Disconnect is not changed.
+
 ## Status
 
 - Code only. Nothing is pinned in Webflow, and the Designer markup below is not complete yet.

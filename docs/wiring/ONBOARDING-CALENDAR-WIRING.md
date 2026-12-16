@@ -4,6 +4,16 @@
 > onboarding). Jerico removed the calendar step from `/starter-onboarding-v2`; its Stripe step is now step 5.
 > The onboarding context below stays in the code for rollback only. See "Build Profile context".
 
+**Switch with the calls kept (2026-12-16).** When `grants/add/v3` (#1457) refuses to bind over the current
+grant, `calendar-google-connect.js` sends the same hosted grant again with `in_preserve_bookings`,
+`in_replace_grant_id` and `in_transition_id`. The server (fn 4946) keeps the old grant and its calls and moves the
+Free and Paid offers, so `grants/delete/v3` and #12047 do not run. The first plain request must stay: it finds an
+account of another Starter before a switch starts. The transition ID stays in localStorage
+`starters-calendar-switch:<member>` until the switch is complete, because the server finishes a half-done switch
+only for the same ID. Signal `reason: 'switch-open'` = it did not finish; nothing is deleted. The server setting
+(`calendar_booking_preservation_v1_enabled`, or one test or production member) is checked first; while it is off,
+the older delete-and-add way runs and open calls still block it. Disconnect is not changed.
+
 ## Build Profile context (JP 2026-11-12: 1a + 2a)
 
 - Pages: `/build-profile/consult-test`, `/build-profile/full-profile-test` (staff test, staff guard pinned);
