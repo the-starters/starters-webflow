@@ -888,8 +888,9 @@ The Starter sends the card, so the theme knows the viewer from `sender.isMe`.
 | `booked` | Green. "Call booked", Free Call · 30 min or Paid Call · 60 min from `callType`, the time, Confirmed | The same |
 
 "Starter" and "Brand" stand for the other person's name. Any other status,
-or a message without `type` `call_request`, stays a normal bubble with the
-message text. JP's status edits need no theme change.
+a card without `startUtc`, `starterTz` or `brandTz`, or a message without
+`type` `call_request`, stays a normal bubble with the message text. JP's
+status edits need no theme change.
 
 ### Time and call length
 
@@ -927,7 +928,15 @@ Until US-006 registers them, TalkJS drops the clicks silently.
   every card stays open.
 - **Tell who sent the card.** The theme's message has no origin field, so a
   card forged from a browser looks real. JP's endpoints, which look up
-  `request_id`, are the guard (see the contract).
+  `request_id`, are the guard (see the contract). A card forged by the Brand
+  shows Book this call and Decline to the Starter, so US-006 must create the
+  adapter with the viewer's `role`, which answers `not_allowed` to the
+  Starter's click.
+- **Check a timezone.** A forged card can carry a zone that is not a real
+  IANA zone, and LiquidJS's `date` filter throws on one. What TalkJS shows
+  then is not documented, so render such a card on the test app before the
+  live promote. Once `messages.js` passes `viewerTz`, the card's zones no
+  longer reach the date filter.
 - No action menu on a card, so nobody can delete or edit the message JP's
   backend edits.
 

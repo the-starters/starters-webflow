@@ -3443,7 +3443,6 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
   return undefined;
 }
 
-// US-004 e2e 4 on the Brand's page: no row, no read-time call.
 // --screenshot: the chat pane's box in page pixels, from the top frame of the
 // staging page only.
 export function pageChatPaneBox(origin, selector) {
@@ -3485,6 +3484,7 @@ async function saveChatPaneScreenshot(cdp, page, role, dir) {
   return { file };
 }
 
+// US-004 e2e 4 on the Brand's page: no row, no read-time call.
 async function runBrandNoRow(cdp, page, instrumentation, report) {
   await sleep(BRAND_WATCH_MS);
   const value = await callInPage(cdp, page, pageNoCallRequestRow, [STAGING_ORIGIN]);

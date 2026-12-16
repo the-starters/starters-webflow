@@ -87,12 +87,14 @@ Renders a message sent by a user.
              No action menu on a card: JP's backend edits the card, and a
              deleted or edited card would leave its request behind.
 
-             An unknown status, or no call_request type, falls back to the plain
-             bubble below, which shows the message text. -->
+             An unknown status, no call_request type, or a card without its
+             start time or either timezone falls back to the plain bubble below,
+             which shows the message text. The adapter refuses such a card too,
+             and an empty timezone must never reach the date filter. -->
         <t:set crStatus="{{ custom.status }}"/>
         <t:set crDead="{{ crStatus == 'replaced' or crStatus == 'cancelled' or crStatus == 'declined' or crStatus == 'expired' }}"/>
         <t:set crKnownStatus="{{ crStatus == 'open' or crStatus == 'booked' or crDead }}"/>
-        <t:set isCallRequest="{{ custom.type == 'call_request' and crKnownStatus }}"/>
+        <t:set isCallRequest="{{ custom.type == 'call_request' and crKnownStatus and custom.startUtc and custom.starterTz and custom.brandTz }}"/>
         <div t:if="{{ isCallRequest }}" class="call-card {{ crDead | then: 'dead' }} {{ crStatus == 'booked' | then: 'done' }}">
             <t:set crOwnTz="{{ sender.isMe | then: custom.starterTz | else: custom.brandTz }}"/>
             <t:set crTz="{{ theme.custom.viewerTz | default: crOwnTz }}"/>

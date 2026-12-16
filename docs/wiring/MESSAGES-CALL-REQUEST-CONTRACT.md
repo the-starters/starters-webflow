@@ -180,9 +180,11 @@ browser, in client mode or not, so a forged card can look like a real one.
   table, check the caller against it, and never trust card fields sent by a
   browser. A forged card's buttons then end in `not_found` or `not_allowed`.
 - Client mode is refused on every host except the staging site and localhost.
-- Before production, US-005 checks whether the theme can tell a card JP's
-  backend sent (TalkJS records the message origin, `rest` for the REST API and
-  `web` for a browser) and, if it can, draws buttons only on those.
+- US-005 checked whether the theme can tell a card JP's backend sent (TalkJS
+  records the message origin, `rest` for the REST API and `web` for a
+  browser). It cannot: the theme's message has no origin field, so a forged
+  card draws the same buttons, and the endpoint checks above stay the only
+  guard.
 
 ## Endpoints JP builds
 
