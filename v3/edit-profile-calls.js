@@ -49,7 +49,7 @@
  *              2026-12-03): onboarding-calendar.js wireDisconnect(), the same
  *              flow as Build Profile: hours check, confirm, grants/delete/v3
  *              (#1660), then #12047 makes the platform calendar from the hours
- *              and keeps the Free call. The calendar status and the call
+ *              and keeps the Free call; the Paid call is created again. The calendar status and the call
  *              settings are read again (load()).
  *   Stripe     onboarding-v2-stripe.js + onboarding-stripe-view.js own the card
  *              ([data-onboarding-stripe="root"]); this module only listens to
@@ -293,10 +293,21 @@
       return value
     }
 
+    // An older onboarding-calendar.js has no kept Paid call: nothing to do then.
+    async function keepPaidCall(method, intent) {
+      if (typeof controller[method] === 'function') return controller[method](intent)
+    }
+
+    function paidState(current) {
+      return { enabled: Boolean(current), title: current ? String(current.title || '') : undefined, price: wholeDollars(current) }
+    }
+
     async function load() {
       root.setAttribute('data-edit-calls-state', 'loading')
       try {
         const id = await controller.memberId()
+        // A calendar change that stopped halfway can have left the Paid call off.
+        await keepPaidCall('recoverPaidCall').catch(function (error) { warn('paid call recovery failed', error && error.message) })
         const results = await Promise.all([controller.post(STARTER_PATH, { member_id: id }), readFree(), readPaid()])
         const starter = results[0] || {}
         free = results[1]
@@ -307,7 +318,7 @@
         const paidService = activeService(paid, 'paid-call')
         const state = {
           free: { enabled: Boolean(freeService), description: String(free.public_description || '') },
-          paid: { enabled: Boolean(paidService), title: paidService ? String(paidService.title || '') : undefined, price: wholeDollars(paidService) },
+          paid: paidState(paidService),
         }
         if (parsed.hours) Object.assign(state, parsed.hours)
         if (starter.timezone) state.timezone = starter.timezone
@@ -466,6 +477,7 @@
             const canonical = await readPaid()
             if (activeService(canonical, 'paid-call')) throw new Error('paid-call service stayed active after disable')
             paid = canonical
+            await keepPaidCall('forgetPaidCall')
             return setRow('paid', 'saved', COPY.paidOff)
           }
           const titleInput = field('paid', 'title')
@@ -481,6 +493,7 @@
           if (intent.error) return setRow('paid', 'invalid', intent.error)
           if (current && current.title === intent.title && Number(current.price_cents) === intent.price_cents &&
               minutesOf(current) === intent.duration_minutes) {
+            await keepPaidCall('updatePaidCall', intent)
             return setRow('paid', 'saved', COPY.saved)
           }
           setRow('paid', 'saving')
@@ -499,6 +512,7 @@
             throw new Error('paid-call settings did not match the readback')
           }
           paid = canonical
+          await keepPaidCall('updatePaidCall', intent)
           setRow('paid', 'saved', COPY.saved)
         } catch (error) {
           warn('paid call save failed', error && error.message)
@@ -519,6 +533,35 @@
       if ((retryFree || retryPaid) && !saveRun) markChanged()
       if (retryFree) syncFree()
       if (retryPaid) syncPaid()
+    }
+
+    // After a Google pop-up: read the new services and show a Paid call that came
+    // back, unless the switch is already on (its title and price can be unsaved
+    // edits). paidKept false = the Paid call could not be put back, so do not
+    // save it again at once. Returns true when a Paid call is on.
+    async function afterConnect(result) {
+      if (!loaded) return
+      const before = activeService(paid, 'paid-call')
+      try {
+        const results = await Promise.all([readFree(), readPaid()])
+        free = results[0]
+        paid = results[1]
+      } catch (error) {
+        warn('settings read after connect failed', error && error.message)
+        return
+      }
+      const current = activeService(paid, 'paid-call')
+      const toggle = field('paid', 'enabled')
+      if (current && !before && toggle && !toggle.checked) {
+        editor.load({ paid: paidState(current) })
+        setRow('paid', 'saved', COPY.saved)
+      }
+      if (result && result.paidKept === false && !current) {
+        setRow('paid', 'error', COPY.paidFailed)
+        return false
+      }
+      retryBlocked()
+      return Boolean(current)
     }
 
     function scheduleText(name, sync) {
@@ -683,6 +726,9 @@
         return
       }
       if (name === 'paid') {
+        if (loaded && key === 'enabled' && !target.checked) {
+          keepPaidCall('forgetPaidCall').catch(function (error) { warn('paid call terms not cleared', error && error.message) })
+        }
         if (key === 'enabled' || key === 'title' || key === 'price') flushText('paid', syncPaid)
         return
       }
@@ -743,7 +789,18 @@
         // grants/delete/v3 can end services on the Google calendar: show what
         // the server has now (load() reads the hours, Free and Paid again).
         // A refused Disconnect changed nothing, so its message stays.
-        afterDisconnect: function (result) { if (result && result.removed) load() },
+        // Returns true when a Paid call is on.
+        afterDisconnect: async function (result) {
+          if (result && result.removed) return (await load()) && Boolean(activeService(paid, 'paid-call'))
+          try {
+            return Boolean(activeService(await readPaid(), 'paid-call'))
+          } catch (error) {
+            warn('settings read after disconnect failed', error && error.message)
+            return false
+          }
+        },
+        // A Google pop-up ended: the new calendar has new services.
+        afterConnect,
       })
       // This page is the Google pop-up return: the shared module finishes it.
       if (controller.setupGoogle()) return 'google-return'

@@ -19,7 +19,8 @@
  *             file. "Switch calendar" (switch-google) does the same.
  *   Disconnect (Build Profile, disconnect-google) asks to confirm, removes the
  *             Google grant (grants/delete/v3 #1660), then saves the hours with
- *             #12047 so the platform calendar and Free call come back.
+ *             #12047 so the platform calendar and Free call come back, and
+ *             creates the Paid call again.
  *
  * Hours format (Jai 2026-11-09: several windows in one day):
  *   window 1        -> items.general {days, start, end, defaultDays}
@@ -84,6 +85,7 @@
   const GOOGLE_ACTIVE_CALLS =
     'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again.'
   const DISCONNECT_CONFIRM = 'Disconnect your Google Calendar? Brands will book from the hours above instead.'
+  const PAID_NOT_RESTORED = 'Your calendar changed, but we couldn’t turn your paid call back on. Turn it on again in Edit Profile, under Calls. If it stays off, contact support.'
   const DISCONNECT_ERROR = 'We couldn’t disconnect your Google Calendar. Please try again.'
   const DISCONNECT_ACTIVE_CALLS =
     'You have Requested or Confirmed calls on this calendar. Decline or cancel them, or wait until they end, then disconnect again.'
@@ -281,7 +283,7 @@
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (await tokenPromise) },
       }
       if (body !== undefined) init.body = JSON.stringify(body)
-      const response = await withTimeout(win.fetch(SCHEDULING + path, init))
+      const response = await withTimeout(win.fetch(/^https:/.test(path) ? path : SCHEDULING + path, init))
       if (response.status === 401) tokenPromise = null
       const data = await response.json().catch(function () { return null })
       if (!response.ok) throw Object.assign(new Error(path + ' failed (' + response.status + ')'), { status: response.status, data })
@@ -593,6 +595,9 @@
     //      Requested or Confirmed calls);
     //   3. ensure-default/v3 (#12047, save()) makes the platform calendar from
     //      the hours above and keeps the Free call when its switch is on.
+    //   4. the Paid call, which step 2 also deletes, is read before step 2 and
+    //      created again after step 3 (2026-12-15). A failed read stops before
+    //      step 2, so nothing changed.
     // If step 3 fails it runs once more; the status is read again at the end.
     function wireDisconnect(root, editor) {
       const state = rootState(root)
@@ -615,15 +620,35 @@
           if (state.stopWatching) { state.stopWatching(); state.stopWatching = null }
           state.busy = true
           setLoading(button, true)
+          const shared = win.StartersCalendarGoogleConnect
+          const paidCall = paidKeeper()
+          let id = ''
           let removed = false
+          let paidIntent = null
+          let googleGone = false
+          let resumed = false
+          let saveFailed = false
           try {
-            const starter = await post(STARTER_PATH, { member_id: await memberId() })
+            id = await memberId()
+            const starter = await post(STARTER_PATH, { member_id: id })
             const grant = starter && starter.availability && starter.availability.manager === 'calendar' ? starter.nylas_grant_id : ''
             if (grant) {
-              const result = await post('/grants/delete/v3', { in_grant_id: grant })
-              if (!result || result.connected !== false) throw new Error('grants/delete returned no disconnected state')
+              if (paidCall) paidIntent = await paidCall.capture(id)
+              try {
+                const result = await post('/grants/delete/v3', { in_grant_id: grant })
+                if (!result || result.connected !== false) throw new Error('grants/delete returned no disconnected state')
+              } catch (error) {
+                if (paidCall && isActiveCalls(error)) paidCall.refused(id)
+                // A timeout or a late server error can come after the delete: read the state.
+                if (isActiveCalls(error) || !shared || typeof shared.grantIsGone !== 'function' || !(await shared.grantIsGone(post, id, grant))) throw error
+                warn('the grant is gone although the delete failed', error && error.message)
+              }
               removed = true
+            } else if (paidCall) {
+              // An earlier try may have removed Google but stopped before the Paid call.
+              paidIntent = paidCall.kept(id)
             }
+            googleGone = true
             try {
               await save(editor, root)
             } catch (error) {
@@ -632,16 +657,18 @@
             }
             editor.setStatus({ hoursSaved: true })
             clearHoursDraft(root)
+            if (paidIntent) resumed = await paidCall.restore(id, paidIntent)
           } catch (error) {
             warn('disconnect google failed', error && error.message)
-            const message = error && error.data && (error.data.message || error.data.error)
-            const activeCalls = Boolean(error && error.status === 400 && typeof message === 'string' && ACTIVE_CALLS_REFUSAL.test(message))
-            showCalendarError(root, activeCalls ? DISCONNECT_ACTIVE_CALLS : removed ? SAVE_ERROR : DISCONNECT_ERROR)
+            showCalendarError(root, isActiveCalls(error) ? DISCONNECT_ACTIVE_CALLS : removed ? SAVE_ERROR : DISCONNECT_ERROR)
+            saveFailed = removed
           } finally {
             await refreshStatus(editor)
             setLoading(button, false)
             state.busy = false
-            if (typeof settings.afterDisconnect === 'function') settings.afterDisconnect({ removed })
+            const paidOn = typeof settings.afterDisconnect === 'function' && await settings.afterDisconnect({ removed: removed || resumed })
+            // Last: the page reload above can clear the message line or turn the Paid call on.
+            if (googleGone && !paidOn && paidCall && paidCall.kept(id)) showCalendarError(root, saveFailed ? SAVE_ERROR + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
           }
         })
       })
@@ -653,6 +680,45 @@
       if (button.getAttribute('data-opp-loading') !== null) button.setAttribute('data-opp-loading', String(on))
       const natives = button.tagName === 'BUTTON' ? [button] : Array.prototype.slice.call(button.querySelectorAll('button'))
       natives.forEach(function (native) { native.disabled = on })
+    }
+
+    function isActiveCalls(error) {
+      const message = error && error.data && (error.data.message || error.data.error)
+      return Boolean(error && error.status === 400 && typeof message === 'string' && ACTIVE_CALLS_REFUSAL.test(message))
+    }
+
+    function paidKeeper() {
+      const shared = win.StartersCalendarGoogleConnect
+      if (shared && typeof shared.createPaidCallKeeper === 'function') return shared.createPaidCallKeeper(win, { get, post, warn, wait: settings.wait })
+      warn('calendar-google-connect.js is missing or older: a calendar change does not keep the Paid call')
+      return null
+    }
+
+    // Puts back a Paid call that a calendar change left off. null = none waiting.
+    async function recoverPaidCall() {
+      const paidCall = paidKeeper()
+      return paidCall ? paidCall.recover(await memberId()) : null
+    }
+
+    // The Starter saved the Paid call: terms that wait to be put back follow it.
+    async function updatePaidCall(intent) {
+      const paidCall = paidKeeper()
+      if (paidCall) paidCall.update(await memberId(), intent)
+    }
+
+    // The Starter turned off the Paid call: there is nothing to put back.
+    async function forgetPaidCall() {
+      const paidCall = paidKeeper()
+      if (paidCall) paidCall.forget(await memberId())
+    }
+
+    // The pop-up ended (connected, failed or closed): finish a Paid call it left
+    // off, let the page read the settings again, then say what is still wrong.
+    async function afterReturn(root, message) {
+      let kept = null
+      try { kept = await recoverPaidCall() } catch (error) { warn('paid call recovery failed', error && error.message) }
+      const paidOn = typeof settings.afterConnect === 'function' && await settings.afterConnect({ paidKept: kept !== false })
+      if (kept === false && !paidOn && paidKeeper().kept(await memberId())) showCalendarError(root, message ? message + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
     }
 
     function watchReturn(tab, id, editor, root) {
@@ -668,12 +734,15 @@
         if (google) stop()
         return google
       }
-      const onFocus = function () { finish() }
+      // The pop-up still restores the Paid call after the grant is saved, so a
+      // focus before its signal must not stop the watcher. The signal or the
+      // closed pop-up does.
+      const onFocus = function () { if (channel) refreshStatus(editor); else finish() }
       win.addEventListener('focus', onFocus)
       timer = win.setInterval(function () {
         if (tab.closed) {
           stop()
-          refreshStatus(editor)
+          refreshStatus(editor).then(function () { return afterReturn(root, '') })
         }
       }, 1000)
       if (typeof win.BroadcastChannel === 'function') {
@@ -682,11 +751,12 @@
           channel.onmessage = function (event) {
             const data = event && event.data
             if (!data || data.memberId !== id) return
-            if (data.type === 'calendar-connected') finish()
+            if (data.type === 'calendar-connected') finish().then(function () { return afterReturn(root, '') })
             if (data.type === 'calendar-connect-failed') {
+              const message = data.reason === 'taken' ? GOOGLE_TAKEN : data.reason === 'active-calls' ? GOOGLE_ACTIVE_CALLS : GOOGLE_ERROR
               stop()
-              refreshStatus(editor)
-              showCalendarError(root, data.reason === 'taken' ? GOOGLE_TAKEN : data.reason === 'active-calls' ? GOOGLE_ACTIVE_CALLS : GOOGLE_ERROR)
+              showCalendarError(root, message)
+              refreshStatus(editor).then(function () { return afterReturn(root, message) })
             }
           }
         } catch (_error) {
@@ -705,7 +775,7 @@
     function setupGoogle() {
       const shared = win.StartersCalendarGoogleConnect
       if (!shared || googleConnect) return false
-      googleConnect = shared.createGoogleConnect(win, { post, memberId, callback: shared.pendingCallback || null })
+      googleConnect = shared.createGoogleConnect(win, { get, post, memberId, callback: shared.pendingCallback || null })
       if (!googleConnect.returnPending()) return false
       googleConnect.completeReturn()
       return true
@@ -728,7 +798,7 @@
       return count
     }
 
-    return { mount, save, refreshStatus, wireStep, wireConnect, wireDisconnect, setupGoogle, request, post, get, memberId }
+    return { mount, save, refreshStatus, wireStep, wireConnect, wireDisconnect, setupGoogle, recoverPaidCall, updatePaidCall, forgetPaidCall, request, post, get, memberId }
   }
 
   const exported = { bootAllowed, to24h, toItems, fromItems, createController }

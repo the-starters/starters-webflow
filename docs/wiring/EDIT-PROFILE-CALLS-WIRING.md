@@ -9,6 +9,9 @@ Until go-live, the live `/starter-edit-profile` is not changed: it keeps `v3/fre
 `v3/paid-call-settings.js`. This module boots there only when the page loads the staff guard or carries the
 release marker (see "Release marker (go-live)").
 
+Connect, Switch and Disconnect keep the Paid call; the rules and the same-tag release requirement are in
+[Paid call across a calendar change](ONBOARDING-CALENDAR-WIRING.md#paid-call-across-a-calendar-change).
+
 ## Status
 
 - Code only. Nothing is pinned in Webflow, and the Designer markup below is not complete yet.
@@ -87,7 +90,8 @@ Already authored:
    hours and the Free switch so the platform calendar comes back (#12047 runs once more if it fails). A 400
    "resolve pending and upcoming calls" keeps Google and shows "You have Requested or Confirmed calls…".
    The page never leaves; an authored `href` is not followed. After the grant is removed, the hours, Free and
-   Paid settings are read again, so a paid call that ended with the Google calendar shows as off.
+   Paid settings are read again. The paid call is created again on the platform calendar; if that fails it
+   shows as off with a message.
 8. `[data-call-settings-output="status"]` — one short text element in each of the Free and Paid rows. It
    shows "Saved.", the blocker reason (for example "connect Stripe on your dashboard first") or the error.
    A Stripe reason (not linked, or charges off) also gets a script-made link
@@ -129,7 +133,7 @@ Paid row's Stripe reason links there through `/starter-dashboard#stripe` (item 8
 | Paid off | `paid-call-settings/disable/v3`, then a readback. |
 | Save button | Cancels the queued autosaves. Hours: when they changed since the last good save or the last save failed, the same #12047 save (an hours autosave already sending the latest hours is awaited, not sent again); invalid hours are not sent and the reason shows. Then the same Free and Paid saves (each reads back; an unchanged service is not written). "All changes saved." only when the hours and both rows end `saved`; a blocked, invalid or failed row gives "Some changes were not saved." One Save at a time; disabled until the load succeeds. |
 | Leave page | While an autosave is queued or a save runs, `beforeunload` asks the browser to confirm. |
-| Google | `grants/oauth/v3` (#1456) with `redirect_uri` = this page; the pop-up returns here and `calendar-google-connect.js` finishes it: `grants/add/v3` (#1457) first; only its "replace" refusal removes the current grant (`grants/delete/v3`) and adds again; then #12047. A Google account used by another Starter (403) changes nothing and shows that reason. |
+| Google | `grants/oauth/v3` (#1456) with `redirect_uri` = this page; the pop-up returns here and `calendar-google-connect.js` finishes it: `grants/add/v3` (#1457) first; only its "replace" refusal removes the current grant (`grants/delete/v3`) and adds again; then #12047, then the Paid call is put back ([rules](ONBOARDING-CALENDAR-WIRING.md#paid-call-across-a-calendar-change)). A Google account used by another Starter (403) changes nothing and shows that reason. |
 | Stripe | `api:KZf7nFnk` `stripe_connect/status/v3` and `start/v3` through `onboarding-v2-stripe.js`; it fires `starters:stripe-connect-state` on `document`, which this module reads. |
 
 One writer per action: hours, Free and Paid each run one request at a time. A change made during a save runs
@@ -181,7 +185,6 @@ Go-live prerequisites outside this repo:
   `offer_intro_call: false` before release.
 - #12047 must accept the kept dashboard item keys (for example `override-<timestamp>`) in `availability.items`.
 - Changes made while the page is still loading are replaced by the saved data.
-- Disconnect goes to the dashboard. A deep link to its calendar section does not exist yet.
 
 ## QA (staging, then production with the staff guard)
 
