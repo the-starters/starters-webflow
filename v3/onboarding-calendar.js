@@ -637,7 +637,7 @@
                 const result = await post('/grants/delete/v3', { in_grant_id: grant })
                 if (!result || result.connected !== false) throw new Error('grants/delete returned no disconnected state')
               } catch (error) {
-                if (paidCall && isActiveCalls(error)) paidCall.forget(id)
+                if (paidCall && isActiveCalls(error)) paidCall.refused(id)
                 // A timeout or a late server error can come after the delete: read the state.
                 if (isActiveCalls(error) || !shared || typeof shared.grantIsGone !== 'function' || !(await shared.grantIsGone(post, id, grant))) throw error
                 warn('the grant is gone although the delete failed', error && error.message)

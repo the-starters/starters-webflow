@@ -140,14 +140,21 @@
         [15, 30, 45, 60].indexOf(intent.duration_minutes) !== -1
     }
 
+    let capturedActive = false
+
     async function capture(id) {
       const service = (await readPaid()).active
+      capturedActive = Boolean(service)
       // No active call: an earlier calendar change may have left one to put back.
       if (!service) return readKept(id)
       const intent = terms(service)
       if (!valid(intent)) throw new Error('the paid call cannot be kept')
       keep(id, intent)
       return intent
+    }
+
+    function refused(id) {
+      if (capturedActive) forget(id)
     }
 
     // true = a Paid call is on.
@@ -161,7 +168,7 @@
       return true
     }
 
-    async function restoreOnce(intent) {
+    async function restoreOnce(id, intent) {
       const before = await readPaid()
       if (before.active) return
       if (!before.fresh) {
@@ -169,6 +176,7 @@
         // the Paid call off the public profile. Read Stripe again first.
         try { await deps.post(STRIPE_STATUS, {}) } catch (error) { if (deps.warn) deps.warn('stripe status read failed', error && error.message) }
       }
+      if (!readKept(id)) return
       await deps.post(PAID_UPSERT, {
         config_id: null,
         title: intent.title,
@@ -186,7 +194,7 @@
       if (!intent) return true
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          await restoreOnce(intent)
+          await restoreOnce(id, intent)
           forget(id)
           return true
         } catch (error) {
@@ -207,7 +215,7 @@
       const intent = readKept(id)
       if (!intent) return null
       try {
-        await restoreOnce(intent)
+        await restoreOnce(id, intent)
         forget(id)
         return true
       } catch (error) {
@@ -216,7 +224,7 @@
       }
     }
 
-    return { capture, restore, recover, forget, kept: readKept }
+    return { capture, refused, restore, recover, forget, kept: readKept }
   }
 
   // true only when the server says this grant is no longer the Starter's calendar.
@@ -357,7 +365,7 @@
             if (!removed || removed.connected !== false) throw new Error('grants/delete returned no disconnected state')
           } catch (error) {
             // A timeout or a late server error can come after the delete: read the state.
-            if (paidCall && hasActiveCalls(error)) paidCall.forget(id)
+            if (paidCall && hasActiveCalls(error)) paidCall.refused(id)
             deleted = !hasActiveCalls(error) && await grantIsGone(post, id, starter.nylas_grant_id)
             throw error
           }

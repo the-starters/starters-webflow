@@ -1145,6 +1145,36 @@ test('a refused or failed Disconnect with a Paid call keeps unsaved edits and it
   }
 })
 
+test('Disconnect: Paid turned off while the platform calendar is made stays off, with no message', async () => {
+  const page = await ready({ starter: googleStarter(), paid: { services: [paidService()], readiness: { ...READY } } })
+  const real = page.win.fetch
+  page.win.fetch = async (url, init) => {
+    if (url === ENSURE) {
+      page.paidToggle.checked = false
+      page.paidToggle.dispatch('change')
+      await settle()
+    }
+    return real(url, init)
+  }
+  page.disconnect.click()
+  for (let i = 0; i < 4; i++) await page.tick()
+  assert.equal(page.writesTo(DELETE).length, 1)
+  assert.equal(page.writesTo(PAID_UPSERT).length, 0)
+  assert.equal(page.paidToggle.checked, false)
+  assert.equal(/paid call back on/.test(calendarMessage(page)), false)
+})
+
+test('a refused Disconnect keeps the terms that an earlier calendar change left', async () => {
+  const page = makePage({ starter: googleStarter(), fail: { [PAID_UPSERT]: 500 } })
+  page.storage.set(KEEP, kept())
+  assert.equal(await page.controller.mount(), 'ready')
+  Object.assign(page.server.fail, { [DELETE]: 400, message: 'Please resolve pending and upcoming calls before disconnecting' })
+  page.disconnect.click()
+  await page.tick()
+  assert.match(calendarMessage(page), /Requested or Confirmed calls/)
+  assert.equal(page.storage.has(KEEP), true)
+})
+
 test('Disconnect that finishes an earlier interrupted change reads the settings again', async () => {
   const page = makePage({ fail: { [PAID_UPSERT]: 500 } })
   page.storage.set(KEEP, kept())

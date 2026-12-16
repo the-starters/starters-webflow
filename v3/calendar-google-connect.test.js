@@ -524,6 +524,39 @@ test('a refusal for active calls keeps nothing for later', async () => {
   assert.equal(page.storage.has(KEEP), false)
 })
 
+test('a refusal for active calls keeps the terms that an earlier calendar change left', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const entry = JSON.stringify({ v: 1, at: Date.now() - 1000, intent: { title: 'Growth audit', price_cents: 25000, duration_minutes: 60 } })
+  page.storage.set(KEEP, entry)
+  const backend = withPaid({ service: null, activeCalls: 'Resolve pending and upcoming calls before disconnecting' })
+  assert.equal(await run(page, backend), false)
+  assert.equal(page.storage.get(KEEP), entry)
+})
+
+test('terms cleared while the calendar changes: the Paid call is not saved and nothing is reported', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = withPaid()
+  const post = backend.post
+  backend.post = async (path, body) => {
+    if (path === '/onboarding/calendar/ensure-default/v3') page.storage.delete(KEEP)
+    return post(path, body)
+  }
+  assert.equal(await run(page, backend), true)
+  assert.equal(backend.upserts().length, 0)
+  assert.equal(page.messages[0].type, 'calendar-connected')
+  assert.equal(page.messages[0].reason, undefined)
+})
+
+test('terms cleared between two restore tries: there is no second save', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = withPaid({ upsertFails: 1 })
+  const wait = backend.wait
+  backend.wait = async (ms) => { page.storage.delete(KEEP); return wait(ms) }
+  assert.equal(await run(page, backend), true)
+  assert.equal(backend.upserts().length, 1)
+  assert.equal(page.messages[0].reason, undefined)
+})
+
 test('recover: one try from the kept terms; nothing kept, an old or a broken entry does nothing', async () => {
   const intent = { title: 'Growth audit', price_cents: 25000, duration_minutes: 30 }
   const entry = (value) => {
