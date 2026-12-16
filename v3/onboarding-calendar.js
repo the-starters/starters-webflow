@@ -537,7 +537,7 @@
     }
 
     function rootState(root) {
-      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, disconnectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '', hoursPending: false })
+      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, disconnectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '', hoursPending: false, pendingSave: null })
       return stepState.get(root)
     }
 
@@ -556,7 +556,16 @@
     }
 
     // Hours that waited for an open switch. Returns the message to show, or ''.
-    async function savePendingHours(editor, root) {
+    // The connected signal and the closed pop-up can both ask: they share one save.
+    function savePendingHours(editor, root) {
+      const state = rootState(root)
+      if (!state.pendingSave) {
+        state.pendingSave = runPendingSave(editor, root).finally(function () { state.pendingSave = null })
+      }
+      return state.pendingSave
+    }
+
+    async function runPendingSave(editor, root) {
       if (!rootState(root).hoursPending) return ''
       const problem = editor.validate()
       let message = problem ? HOURS_FIRST + ' ' + problem : ''

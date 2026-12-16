@@ -1279,6 +1279,39 @@ test('open switch: the pop-up closes without an answer, so the page says the swi
   assert.ok(page.storage.has(DRAFT_KEY))
 })
 
+for (const outcome of ['saved', 'refused']) {
+  test(`open switch: the connected signal and the closed pop-up share one hours save (${outcome})`, async () => {
+    const page = makeOpenSwitchPage()
+    const ticks = []
+    page.win.setInterval = (fn) => ticks.push(fn)
+    await editAndConnect(page)
+    page.server.open = false
+    if (outcome === 'refused') page.server.hoursStatus = 500
+    const before = page.saves().length
+    // Hold the first save open; the server refuses any save that overlaps it.
+    let release = null
+    const fetch = page.win.fetch
+    page.win.fetch = (url, init) => {
+      if (url !== ENSURE) return fetch(url, init)
+      const answer = fetch(url, init)
+      if (release) return Promise.resolve(response(500, { message: 'step_failed: update_availability' }))
+      return new Promise((resolve) => { release = () => resolve(answer) })
+    }
+    page.signal({ type: 'calendar-connected' })
+    page.tab.closed = true
+    ticks.at(-1)()
+    await settle()
+    assert.equal(page.saves().length - before, 1)
+    assert.equal(page.message(), '')
+    assert.ok(page.storage.has(DRAFT_KEY), 'the draft stays until the save is answered')
+    release()
+    await settle()
+    assert.equal(page.saves().length - before, 1)
+    assert.equal(page.message(), outcome === 'saved' ? '' : 'We couldn’t save your availability. Please try again.')
+    assert.equal(page.storage.has(DRAFT_KEY), outcome === 'refused')
+  })
+}
+
 for (const [name, dryRun] of [['clear', [400, 'Resolve pending and upcoming calls first']], ['unclear', [500, 'Internal error']], ['lost', 'lost']]) {
   test(`hours fail and the open-switch check is ${name}: Google does not open, as before`, async () => {
     const page = makeOpenSwitchPage({ dryRun })
