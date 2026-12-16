@@ -109,6 +109,10 @@ node scripts/staging-messages-e2e.mjs --call-request-row      # after merge + pu
 # row's own buttons (US-004 e2e 3; see "Suggested send check" below)
 node scripts/staging-messages-e2e.mjs --local-code --send-suggested-request
 
+# US-005: the full check with messages.js switched to a clone theme in this
+# checker's Chrome, then one PNG of each role's chat pane (sends nothing)
+node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --screenshot ~/.starters-staging-qa/screenshots/us-005
+
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
 ```
@@ -224,6 +228,8 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--local-code` | Goes with the full check, `--call-request-row` or `--send-suggested-request`. In the checker's own Chrome only, DevTools Fetch interception serves this checkout's `v3/messages.js`, `messages-calls.js`, `messages-call-request.js` and `call-request-adapter.js` in place of `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/<file>` (any query). Only those four URLs are paused; nothing else is intercepted or changed. | `setup: local code files`, and per role `<role>: this checkout's Messages code served` (the Starter's page loads all four, the Brand's page only the two Messages files). |
 | `--call-request-row` | US-004 e2e 1, 2 and 4. The full check, then on the Starter's page: the row, whether both row files carried the page tag's query, the one state the conversation's cards call for (the suggestion with its timing and the picker, opened through the row's own button and then closed; or Request sent for the agreed time with Change and Cancel), and the read-time count from DevTools Network events; on the Brand's page, after 10 s: no row and no read-time call. Sends nothing; the first read-time call may make one OpenAI call on Xano. See [Staging check of the row](#staging-check-of-the-row). | All of the full check, plus `starter: the Thursday seed messages are in the conversation`, `starter: call request row shows`, `starter: the row files carry the page tag's query`, `starter: expected row state: <state>`, then for the suggestion `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send`, or for an open request `starter: call request row shows Request sent for the agreed Thursday 5pm`, `starter: the row offers Change and Cancel, and no suggestion showed`, `starter: Request sent for shows within 5 s of the inbox mount`; then `starter: read-time called once on open, then not again without a new message`, `brand: no call request row`, `brand: no read-time call`. |
 | `--send-suggested-request` | Owner's go only. US-004 e2e 3. `--call-request-row`, then sends the suggested time once through the picker's own Send button. See [Suggested send check](#suggested-send-check-owner-go-needed). | All of `--call-request-row`, plus `starter: suggested request sent through the row`, `starter: the row shows Request sent for the suggested time`, `starter: the sent card is the newest open card at the suggested time`. |
+| `--theme <name>` | Goes with `--local-code`. US-005. The served `messages.js` has its one `TALKJS_THEME` line naming `<name>` (a clone such as `the-starters-3-0-qa`), in this checker's Chrome only; the checkout is not changed. A file without exactly one such line stops the run at setup. | `setup: served messages.js uses theme <name>`. |
+| `--screenshot <dir>` | Goes with the full check or `--call-request-row`. US-005. After each role's checks, sets that tab to 1280 × 900 and saves one PNG of `#talkjs-container` (DevTools `Page.captureScreenshot`, clipped to the pane) into `<dir>`, which must be outside any git work tree. Prints file names only. | `setup: screenshot folder`, and per role `<role>: chat pane screenshot saved (<role>-chat.<time>.png)`. |
 
 ### Output and exit codes
 
@@ -263,8 +269,12 @@ profiles, never a saved session.
   one call request card through the row's own Send button; none uses the
   composer.
 - Open any host other than `the-starters-3-0.webflow.io`, or touch production.
-  `--local-code` only changes what this checker's own Chrome receives for four
-  jsDelivr URLs; it changes nothing that anyone else loads.
+  `--local-code` (and `--theme` with it) only changes what this checker's own
+  Chrome receives for four jsDelivr URLs; it changes nothing that anyone else
+  loads.
+- Put a screenshot in git. `--screenshot` images show the test conversation
+  (names and chat text), so they go only to the folder you name, which must be
+  outside any git work tree, and the run prints only their file names.
 - Create Memberstack accounts.
 
 ### What it can change on staging
