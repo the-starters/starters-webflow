@@ -786,8 +786,13 @@
         // A refused Disconnect changed nothing, so its message stays.
         // Returns true when a Paid call is on.
         afterDisconnect: async function (result) {
-          if (result && result.removed && !(await load())) return false
-          return Boolean(activeService(paid, 'paid-call'))
+          if (result && result.removed) return (await load()) && Boolean(activeService(paid, 'paid-call'))
+          try {
+            return Boolean(activeService(await readPaid(), 'paid-call'))
+          } catch (error) {
+            warn('settings read after disconnect failed', error && error.message)
+            return false
+          }
         },
         // A Google pop-up ended: the new calendar has new services.
         afterConnect,

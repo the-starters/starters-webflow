@@ -1228,6 +1228,24 @@ test('a Paid call still on at page load or after a closed pop-up keeps its terms
   assert.equal(page.storage.has(KEEP), false)
 })
 
+test('Disconnect again after a late delete: a Paid call that cannot be put back says so and keeps unsaved edits', async () => {
+  for (const readFails of [false, true]) {
+    const page = await ready({ starter: googleStarter(), paid: { services: [paidService()], readiness: { ...READY } }, fail: { [DELETE]: 500 } })
+    page.disconnect.click()
+    await page.tick()
+    assert.equal(page.storage.has(KEEP), true)
+    page.server.starter = { ...page.server.starter, nylas_grant_id: '', availability: { ...page.server.starter.availability, manager: 'platform' } }
+    page.server.paid.services = []
+    page.server.fail[PAID_UPSERT] = 500
+    if (readFails) page.server.fail[PAID_GET] = 500
+    page.description.value = 'not saved yet'
+    page.disconnect.click()
+    for (let i = 0; i < 4; i++) await page.tick()
+    assert.match(calendarMessage(page), /couldn’t turn your paid call back on/)
+    assert.equal(page.description.value, 'not saved yet')
+  }
+})
+
 test('Disconnect that finishes an earlier interrupted change reads the settings again', async () => {
   const page = makePage({ fail: { [PAID_UPSERT]: 500 } })
   page.storage.set(KEEP, kept())
