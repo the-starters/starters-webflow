@@ -4361,6 +4361,17 @@ Load it on `/starter-dashboard` and `/stripe-connect-callback`:
 <script defer src="https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/starter-dashboard-stripe-connect.js"></script>
 ```
 
+On `/stripe-connect-callback` only, put this inline line before the script:
+
+```html
+<script>window.__startersStripeCallbackSearch = location.search</script>
+```
+
+Safari's tracking protection (Private Browsing, or the opt-in setting for all
+browsing) hides the query string from scripts on another domain after the
+return from Stripe. Inline page code can still read it. The controller uses the
+saved query once, deletes it, and falls back to the URL when it is absent.
+
 Wire a root on each page with `data-stripe-connect-element="root"`. Within the
 root, use these values:
 

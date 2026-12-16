@@ -5427,6 +5427,49 @@ test('a failed callback clears the Build Profile origin marker', async () => {
   }
 })
 
+// 2026-12-16: Safari's tracking protection gives this jsDelivr script an empty
+// query after the return from Stripe, so every attempt failed with "code is
+// missing". The page head saves the query from inline code.
+test('callback params use the query saved by the page head when Safari hides it', () => {
+  const previous = {
+    document: global.document,
+    history: global.history,
+    location: global.location,
+  }
+  const key = '__startersStripeCallbackSearch'
+  const base = 'https://www.thestarters.com/stripe-connect-callback'
+  const query = '?scope=read_write&code=code-123&state=opaque-state-1234567890'
+  const replaced = []
+  global.document = { title: 'Stripe callback' }
+  global.history = { replaceState: (...args) => replaced.push(args[2]) }
+  const read = (search, saved) => {
+    global.location = { href: base + search }
+    if (saved !== undefined) global[key] = saved
+    const result = api.callbackParams()
+    assert.equal(key in global, false, 'the saved query is used once')
+    return result
+  }
+  const expected = { code: 'code-123', state: 'opaque-state-1234567890', error: '' }
+  try {
+    assert.deepEqual(read('', query), expected, 'hidden URL, saved query')
+    assert.deepEqual(read(query, query), expected, 'visible URL, saved query')
+    assert.deepEqual(read(query), expected, 'page head line not installed')
+    assert.deepEqual(read(query, ''), expected, 'empty saved query')
+    assert.deepEqual(read('', '?error=access_denied'), {
+      code: '',
+      state: '',
+      error: 'access_denied',
+    })
+    assert.deepEqual(read(''), { code: '', state: '', error: '' })
+    for (const url of replaced) assert.doesNotMatch(url, /code=|state=|error=/)
+  } finally {
+    delete global[key]
+    global.document = previous.document
+    global.history = previous.history
+    global.location = previous.location
+  }
+})
+
 test('callback refuses an invalid opaque state without exchanging', async () => {
   const previous = {
     console: global.console,
