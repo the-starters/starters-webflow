@@ -59,7 +59,101 @@ Renders a message sent by a user.
         />
 
         <t:set showAuthor="{{ sender.isMe == false and conversation.isGroupChat }}" />
-        <div class="message {{ body.hasThumbnail | then: 'has-thumbnail' }}  {{ showAuthor | then: 'has-author' }} {{hasLinkPreviews | then: 'has-link-previews'}}">
+
+        <!-- Call request card (US-005). A message whose custom data has type
+             call_request is drawn as the card from the call request mockup
+             instead of a text bubble. The card contract (custom data keys and
+             statuses) is docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md; the
+             message text is only the fallback for notifications and the inbox
+             preview, so the card never shows it.
+
+             Who is looking: the Starter always sends the card, so the viewer
+             is the Starter when sender.isMe, and the Brand otherwise. Only the
+             Brand gets Book this call and Decline, and only on an open card.
+             The Starter sees the status only; their Change and Cancel live in
+             the row above the message field (US-004).
+
+             Time: TalkJS formats dates with the LiquidJS date filter, which
+             reads an ISO string and takes an IANA timezone as its second
+             argument, and uses UTC without one. The viewer's zone is the card's
+             starterTz for the Starter and brandTz for the Brand; when the page
+             passes theme custom data viewerTz (the browser's own zone), that
+             wins.
+
+             Expired: a template has no clock, so a card turns grey only when
+             JP's backend edits its status. An open card whose closesUtc has
+             passed still shows the buttons; the adapter answers not_open.
+
+             No action menu on a card: JP's backend edits the card, and a
+             deleted or edited card would leave its request behind.
+
+             An unknown status, or no call_request type, falls back to the plain
+             bubble below, which shows the message text. -->
+        <t:set crStatus="{{ custom.status }}"/>
+        <t:set crDead="{{ crStatus == 'replaced' or crStatus == 'cancelled' or crStatus == 'declined' or crStatus == 'expired' }}"/>
+        <t:set crKnownStatus="{{ crStatus == 'open' or crStatus == 'booked' or crDead }}"/>
+        <t:set isCallRequest="{{ custom.type == 'call_request' and crKnownStatus }}"/>
+        <div t:if="{{ isCallRequest }}" class="call-card {{ crDead | then: 'dead' }} {{ crStatus == 'booked' | then: 'done' }}">
+            <t:set crOwnTz="{{ sender.isMe | then: custom.starterTz | else: custom.brandTz }}"/>
+            <t:set crTz="{{ theme.custom.viewerTz | default: crOwnTz }}"/>
+            <t:set crWhen="{{ custom.startUtc | date: '%a, %-e %b · %-l:%M %p', crTz }}"/>
+            <t:set crStartDay="{{ custom.startUtc | date: '%Y-%m-%d', crTz }}"/>
+            <t:set crClosesDay="{{ custom.closesUtc | date: '%Y-%m-%d', crTz }}"/>
+            <t:set crClosesTime="{{ custom.closesUtc | date: '%-l:%M %p', crTz }}"/>
+            <t:set crClosesDayTime="{{ custom.closesUtc | date: '%a, %-e %b · %-l:%M %p', crTz }}"/>
+            <t:set crBookBy="{{ crClosesDay == crStartDay | then: crClosesTime | else: crClosesDayTime }}"/>
+            <!-- The other person's name: the sender for the Brand, the one
+                 other participant for the Starter. -->
+            <t:set t:if="{{ sender.isMe == false }}" crOtherName="{{ sender.name }}"/>
+            <t:set t:if="{{ sender.isMe and conversation.otherParticipants.length == 1 }}" crOtherName="{{ conversation.otherParticipants[0].name }}"/>
+            <t:set crName="{{ crOtherName | default: 'the Brand' }}"/>
+
+            <span t:if="{{ crStatus == 'open' and sender.isMe }}" class="call-lab">Call request sent</span>
+            <span t:else-if="{{ crStatus == 'open' }}" class="call-lab">Call request</span>
+            <span t:else-if="{{ crStatus == 'booked' }}" class="call-lab">Call booked</span>
+            <span t:else-if="{{ crStatus == 'replaced' }}" class="call-lab">Call request · Replaced</span>
+            <span t:else-if="{{ crStatus == 'cancelled' }}" class="call-lab">Call request · Cancelled</span>
+            <span t:else-if="{{ crStatus == 'declined' }}" class="call-lab">Call request · Declined</span>
+            <span t:else class="call-lab">Call request · Expired</span>
+
+            <!-- Call lengths are fixed per call type: Free Call 30 min, Paid
+                 Call 60 min (v3/free-call-settings.js and
+                 v3/paid-call-settings.js). A booked card names its type. -->
+            <span t:if="{{ crStatus == 'booked' and custom.callType == 'paid' }}" class="call-title">Paid Call · 60 min</span>
+            <span t:else-if="{{ crStatus == 'booked' and custom.callType == 'free' }}" class="call-title">Free Call · 30 min</span>
+            <span t:else class="call-title">Call with {{ crName }}</span>
+
+            <span class="call-when">{{ crWhen }} (your time)</span>
+
+            <span t:if="{{ crStatus == 'open' and custom.callTypes == 'free' }}" class="call-length">Free Call · 30 min</span>
+            <span t:else-if="{{ crStatus == 'open' and custom.callTypes == 'paid' }}" class="call-length">Paid Call · 60 min</span>
+            <span t:else-if="{{ crStatus == 'open' and custom.callTypes == 'free,paid' }}" class="call-length">Free Call · 30 min or Paid Call · 60 min</span>
+
+            <!-- The Brand's two buttons. Both are message actions the Messages
+                 controller answers (US-006) through the call request adapter's
+                 fromMessageAction, which reads the card from the message
+                 itself, so the buttons carry no data attributes. -->
+            <ActionButton t:if="{{ crStatus == 'open' and sender.isMe == false }}"
+                class="call-book"
+                action="starters-call-request-book">Book this call</ActionButton>
+            <div t:if="{{ crStatus == 'open' and sender.isMe == false }}" class="call-links">
+                <ActionButton class="call-decline" action="starters-call-request-decline">Decline</ActionButton>
+                <span t:if="{{ custom.closesUtc }}" class="call-book-by">Book by {{ crBookBy }}</span>
+            </div>
+
+            <span t:if="{{ crStatus == 'open' and sender.isMe and custom.closesUtc }}" class="call-status wait">Waiting for {{ crName }} to book by {{ crBookBy }}</span>
+            <span t:else-if="{{ crStatus == 'open' and sender.isMe }}" class="call-status wait">Waiting for {{ crName }} to book</span>
+            <span t:else-if="{{ crStatus == 'booked' }}" class="call-status ok">Confirmed</span>
+            <span t:else-if="{{ crStatus == 'replaced' and sender.isMe }}" class="call-note">You sent a new time below.</span>
+            <span t:else-if="{{ crStatus == 'replaced' }}" class="call-note">{{ crName }} sent a new time below.</span>
+            <span t:else-if="{{ crStatus == 'cancelled' and sender.isMe }}" class="call-note">You cancelled this request.</span>
+            <span t:else-if="{{ crStatus == 'cancelled' }}" class="call-note">{{ crName }} cancelled this request.</span>
+            <span t:else-if="{{ crStatus == 'declined' and sender.isMe }}" class="call-note">{{ crName }} declined this time.</span>
+            <span t:else-if="{{ crStatus == 'declined' }}" class="call-note">You declined this time.</span>
+            <span t:else-if="{{ crStatus == 'expired' and sender.isMe }}" class="call-note">Booking closed before {{ crName }} booked.</span>
+            <span t:else-if="{{ crStatus == 'expired' }}" class="call-note">Booking closed before you booked. Ask {{ crName }} for a new time.</span>
+        </div>
+        <div t:else class="message {{ body.hasThumbnail | then: 'has-thumbnail' }}  {{ showAuthor | then: 'has-author' }} {{hasLinkPreviews | then: 'has-link-previews'}}">
 
             <ActionMenu class="action-menu"><Icon type="horizontalDots" /></ActionMenu>
 
@@ -454,6 +548,176 @@ override some properties for avatars showing/hiding
 .add-emoji-reaction .icon {
     width: 1.5rem;
     height: 1.5rem;
+}
+
+/* Call request card (US-005). Sizes and colours are the call request
+   mockup's card (call-request-button.html, class creq), the same palette the
+   Starter's row above the message field already uses (v3/messages-call-request.js),
+   so the row and the card read as one feature. The card takes the bubble's
+   place in the message row, so it keeps the bubble's side margins and the
+   2.5rem grouped-row reservation; see the bubble rules above for why that is
+   a margin and not row padding. */
+.call-card {
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    width: 300px;
+    max-width: 85%;
+    padding: 16px 18px;
+    border: 1.5px solid #DED6FF;
+    border-radius: 14px;
+    background: #fff;
+    color: #17171A;
+    font-size: 15px;
+    line-height: 1.45;
+    /* Stated here so no inherited nowrap can push a long name out of the card. */
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+.by-other .call-card {
+    margin-left: 0.50rem;
+    margin-right: auto;
+}
+.by-me .call-card {
+    margin-right: 0.50rem;
+    margin-left: auto;
+}
+.by-other.previous-same .call-card {
+    margin-left: 2.5rem;
+}
+.by-me.previous-same .call-card {
+    margin-right: 2.5rem;
+}
+
+.call-lab {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    color: #5A42E6;
+}
+.call-title {
+    margin-top: 3px;
+    font-size: 17px;
+    font-weight: 700;
+}
+.call-when {
+    font-size: 14px;
+    color: #3B3B40;
+}
+.call-length,
+.call-note {
+    font-size: 13px;
+    color: #6B6B72;
+}
+.call-note {
+    margin-top: 8px;
+}
+.call-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 10px;
+    font-size: 13px;
+    font-weight: 600;
+}
+.call-status::before {
+    content: "";
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+}
+.call-status.wait {
+    color: #A86A12;
+}
+.call-status.ok {
+    color: #1D8A4B;
+}
+.call-links {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    font-size: 13px;
+}
+.call-book-by {
+    font-size: 12px;
+    color: #A3A3A9;
+}
+
+/* Replaced, cancelled, declined and expired: greyed for both people. */
+.call-card.dead {
+    border-color: #E1DFDC;
+    background: #F7F6F4;
+}
+.call-card.dead .call-lab,
+.call-card.dead .call-title,
+.call-card.dead .call-when {
+    color: #A3A3A9;
+}
+/* Booked: the green frame and label. */
+.call-card.done {
+    border-color: #CDEBD7;
+}
+.call-card.done .call-lab {
+    color: #1D8A4B;
+}
+
+/* The Brand's buttons. Only the Brand sees them, so they only ever sit in a
+   by-other row, where the base action button rules above dress every button
+   as a bordered pill; these reset that to the mockup's purple button and its
+   underlined Decline link. The pointer cursor and the focus ring still come
+   from the base rules, as for the identity avatar. */
+.by-other .call-card button.call-book[data-action] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 46px;
+    margin: 12px 0 0;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 10px;
+    background: #6E56F7;
+    color: #fff;
+    font-size: 15px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.by-other .call-card button.call-book[data-action]:hover,
+.by-other .call-card button.call-book[data-action]:active {
+    border: 0;
+    background: #5A42E6;
+    color: #fff;
+}
+.by-other .call-card button.call-decline[data-action] {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background: none;
+    color: #6B6B72;
+    font-size: 13px;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.by-other .call-card button.call-decline[data-action]:hover,
+.by-other .call-card button.call-decline[data-action]:active {
+    border: 0;
+    background: none;
+    color: #17171A;
+}
+
+/* The mockup's phone card. */
+@media screen and (max-width: 644px) {
+    .call-card {
+        width: 256px;
+        padding: 14px 16px;
+    }
 }
 
 </style>

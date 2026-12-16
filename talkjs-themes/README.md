@@ -335,6 +335,40 @@ bubble ends up narrower than its group's first bubble — a ragged far edge wort
 `margin` on `.message` for that reason. `staging-qa/talkjs-theme-rig/cap-gate.mjs`
 measures it at both breakpoints.
 
+## Call request card (inbox theme only)
+
+`UserMessage.template` draws a message whose custom data has `type`
+`call_request` and a known `status` as the call request card (US-005). The
+data is the card contract in
+`docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md`. Any other message, or an
+unknown status, stays a normal bubble showing the message text.
+
+| | Value |
+| --- | --- |
+| Book this call | action `starters-call-request-book` |
+| Decline | action `starters-call-request-decline` |
+| parameters | none: the controller reads the card from `event.message` (the adapter's `fromMessageAction`) |
+| channel | message action (`inbox.onCustomMessageAction`), wired by the Messages controller in US-006 |
+
+Until the controller handles them, TalkJS drops both actions silently.
+
+- **Who sees what.** The Starter always sends the card, so `sender.isMe` is
+  the Starter. Only the Brand gets the two buttons, and only on an open card.
+  The Starter sees the status; Change and Cancel are in the row (US-004).
+- **Time.** TalkJS's `date` filter is LiquidJS's: it reads the ISO string in
+  `startUtc` and takes an IANA zone as a second argument
+  (`date: '%a, %-e %b · %-l:%M %p', tz`). Without one it prints UTC. The card
+  uses `starterTz` for the Starter and `brandTz` for the Brand, or
+  `theme.custom.viewerTz` when the page passes it.
+- **No clock.** A template cannot read the time, so a card goes grey only when
+  JP's backend edits its status (`expire` and the others).
+- **No action menu** on a card, so nobody can delete or edit the message that
+  JP's backend edits.
+- **Origin.** The theme's message has no origin field, so a card a browser
+  forged looks the same as one JP's backend sent. JP's endpoints are the guard.
+- The profile modal theme (`the-starters-3-0-profile/`) has no card; it shows
+  the message text.
+
 ## Restore
 
 If a PUT lands something wrong, re-push from a snapshot (the key comes from
