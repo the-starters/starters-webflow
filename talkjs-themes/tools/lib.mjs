@@ -6,7 +6,7 @@
 // and is never logged, written to disk, or embedded in anything this module
 // produces.
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, statSync } from 'node:fs';
-import { join, dirname, resolve, basename, relative, isAbsolute } from 'node:path';
+import { join, dirname, resolve, basename, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
@@ -66,10 +66,13 @@ export const TEST_APP_ID_ENV = 'TALKJS_TEST_APP_ID';
 export const TEST_SNAPSHOT_DIR_ENV = 'TALKJS_TEST_SNAPSHOT_DIR';
 const TEST_APP_ID_PATTERN = /^t[A-Za-z0-9]{1,63}$/;
 const TEST_KEY_PREFIX = 'sk_test_';
-// Test snapshots carry this in their file name as well as living in their own
-// folder, so a test snapshot can never be restored to the live app (or a live
-// one to the test app) even when someone passes its path by hand.
+// Test snapshots carry this in their file name, and every test snapshot
+// folder (the default and any TALKJS_TEST_SNAPSHOT_DIR) carries it in its
+// name, so a test snapshot or evidence file can never be restored to the live
+// app (or a live one to the test app) even when someone passes its path by
+// hand: the live target refuses any path with the marker in any part.
 export const TEST_SNAPSHOT_MARKER = '-test-app';
+const hasTestMarker = (p) => resolve(p).split(sep).some((part) => part.includes(TEST_SNAPSHOT_MARKER));
 
 export class TargetError extends Error {}
 
@@ -112,8 +115,8 @@ export function resolveTarget(env = process.env, root = WORKSPACE_ROOT) {
       );
     }
     const snapshotDir = snapshotDirFor(env, root);
-    if (inside(snapshotDir, TEST_SNAPSHOT_DEFAULT(root))) {
-      throw new TargetError('TALKJS_SNAPSHOT_DIR points into the TEST app snapshot folder, but the target is the LIVE app.');
+    if (inside(snapshotDir, TEST_SNAPSHOT_DEFAULT(root)) || hasTestMarker(snapshotDir)) {
+      throw new TargetError('TALKJS_SNAPSHOT_DIR points into a TEST app snapshot folder, but the target is the LIVE app.');
     }
     return Object.freeze({ name: 'live', test: false, appId: LIVE_APP_ID, label: `LIVE app ${LIVE_APP_ID}`, snapshotDir });
   }
@@ -132,8 +135,8 @@ export function resolveTarget(env = process.env, root = WORKSPACE_ROOT) {
     );
   }
   const snapshotDir = snapshotDirFor(env, root);
-  if (!/test/i.test(basename(snapshotDir))) {
-    throw new TargetError(`${TEST_SNAPSHOT_DIR_ENV} must name a folder with "test" in its name.`);
+  if (!basename(snapshotDir).includes(TEST_SNAPSHOT_MARKER)) {
+    throw new TargetError(`${TEST_SNAPSHOT_DIR_ENV} must name a folder with "${TEST_SNAPSHOT_MARKER}" in its name.`);
   }
   if (inside(snapshotDir, LIVE_SNAPSHOT_DEFAULT(root)) || inside(LIVE_SNAPSHOT_DEFAULT(root), snapshotDir)) {
     throw new TargetError(`${TEST_SNAPSHOT_DIR_ENV} must not be inside, or contain, the live snapshot folder.`);
@@ -196,7 +199,7 @@ export function assertPathForTarget(path, target, what, root = WORKSPACE_ROOT) {
   if (target.test && !inside(p, target.snapshotDir)) {
     throw new TargetError(`under ${TARGET_ENV}=test the ${what} must be inside ${target.snapshotDir}; refusing ${p}`);
   }
-  if (!target.test && (inside(p, test) || basename(p).includes(TEST_SNAPSHOT_MARKER))) {
+  if (!target.test && (inside(p, test) || hasTestMarker(p))) {
     throw new TargetError(`the ${what} ${p} belongs to the TEST app and the target is the LIVE app; refusing`);
   }
   if (target.test && inside(p, live)) {

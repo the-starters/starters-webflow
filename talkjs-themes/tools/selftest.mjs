@@ -48,9 +48,9 @@ function check(name, ok, detail = '') {
 
 const tmp = mkdtempSync(join(tmpdir(), 'talkjs-selftest-'));
 const themesDir = join(tmp, 'themes');
-// The test target only accepts a snapshot folder with "test" in its name, and
-// evidence inside it; the same layout works for the live target.
-const snapDir = join(tmp, target.test ? 'test-app-snapshots' : 'snapshots');
+// The test target only accepts a snapshot folder with "-test-app" in its name,
+// and evidence inside it; the same layout works for the live target.
+const snapDir = join(tmp, target.test ? 'snapshots-test-app' : 'snapshots');
 const evidenceDir = join(snapDir, 'evidence');
 cpSync(join(REPO_THEMES_DIR, SOURCE_THEME), join(themesDir, THEME), { recursive: true });
 rmSync(join(themesDir, THEME, '.DS_Store'), { force: true });

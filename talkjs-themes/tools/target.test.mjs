@@ -4,7 +4,7 @@
 //   node --test talkjs-themes/tools/target.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -94,18 +94,22 @@ test('a test app id without TALKJS_TARGET=test is refused rather than writing li
 test('test snapshots go to their own test-named folder, never the live one', () => {
   assert.equal(snapshotDirFor(testEnv(), ROOT), TEST_DIR);
   assert.equal(snapshotDirFor({}, ROOT), LIVE_DIR);
-  assert.equal(resolveTarget(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: '/tmp/x/test-snaps' }), ROOT).snapshotDir, '/tmp/x/test-snaps');
+  assert.equal(resolveTarget(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: '/tmp/x/snaps-test-app' }), ROOT).snapshotDir, '/tmp/x/snaps-test-app');
   const refuses = (env, pattern) => assert.throws(() => resolveTarget(env, ROOT), (e) => e instanceof TargetError && pattern.test(e.message));
-  refuses(testEnv({ TALKJS_SNAPSHOT_DIR: '/tmp/x/test-snaps' }), /TALKJS_SNAPSHOT_DIR moves the LIVE snapshot folder/);
-  refuses(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: '/tmp/x/snaps' }), /"test" in its name/);
-  refuses(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: join(LIVE_DIR, 'test') }), /live snapshot folder/);
+  refuses(testEnv({ TALKJS_SNAPSHOT_DIR: '/tmp/x/snaps-test-app' }), /TALKJS_SNAPSHOT_DIR moves the LIVE snapshot folder/);
+  // The folder name must carry the marker, so the live target can always
+  // recognise a file from it; "test" alone is not enough.
+  refuses(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: '/tmp/x/snaps' }), /"-test-app" in its name/);
+  refuses(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: '/tmp/x/test-snaps' }), /"-test-app" in its name/);
+  refuses(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: join(LIVE_DIR, 'x-test-app') }), /live snapshot folder/);
   // A test folder that would contain the live one is refused too.
   assert.throws(
-    () => resolveTarget(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: '/work/test-root' }), '/work/test-root'),
+    () => resolveTarget(testEnv({ TALKJS_TEST_SNAPSHOT_DIR: '/work/root-test-app' }), '/work/root-test-app'),
     (e) => e instanceof TargetError && /live snapshot folder/.test(e.message)
   );
-  // And the live target cannot be pointed into the test folder.
+  // And the live target cannot be pointed into any test folder.
   refuses({ TALKJS_SNAPSHOT_DIR: join(TEST_DIR, 'x') }, /TEST app snapshot folder/);
+  refuses({ TALKJS_SNAPSHOT_DIR: '/tmp/x/snaps-test-app' }, /TEST app snapshot folder/);
 });
 
 test('the key must match the target: sk_test_ for test, never sk_test_ for live', () => {
@@ -205,6 +209,10 @@ test('snapshots and evidence stay with their own target', () => {
   assert.equal(assertPathForTarget('/anywhere/full-themes-backup-x.json', live, 'snapshot', ROOT), '/anywhere/full-themes-backup-x.json');
   refuses(join(TEST_DIR, 'full-themes-backup-x.json'), live, /belongs to the TEST app/);
   refuses(`/copied/full-themes-backup-x${TEST_SNAPSHOT_MARKER}.json`, live, /belongs to the TEST app/);
+  // Files a test run left in a custom test folder, whatever their own name:
+  // an evidence copy of the account, or a get-themes outfile.
+  refuses('/tmp/x/snaps-test-app/promote-evidence/2026-12-16/themes-pre-put.json', live, /belongs to the TEST app/);
+  refuses('/tmp/x/snaps-test-app/mine.json', live, /belongs to the TEST app/);
 });
 
 test('a snapshot written for the test app carries the test marker in its name', (t) => {
@@ -269,9 +277,46 @@ test('restore refuses a bad target on its first line and needs the right key onl
   assert.match(bad.out, /ABORT — TALKJS_TARGET must be "test" or unset/);
 });
 
-test('export-themes on the test target refuses to overwrite the committed theme folders', () => {
+test('restore refuses a snapshot from the other app, confirmed or not, before any request', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'talkjs-target-restore-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const testDir = join(dir, 'snaps-test-app');
+  const liveDir = join(dir, 'live-snaps');
+  mkdirSync(join(testDir, 'promote-evidence'), { recursive: true });
+  mkdirSync(liveDir, { recursive: true });
+  const theme = JSON.stringify({ 'the-starters-3-0': { base: 'default_v7', files: {} } });
+  // A test-app evidence copy of the account, whose own name has no marker.
+  const testFile = join(testDir, 'promote-evidence', 'themes-pre-put.json');
+  const liveFile = join(liveDir, 'full-themes-backup-x.json');
+  writeFileSync(testFile, theme);
+  writeFileSync(liveFile, theme);
+
+  // Live target, test file: refused.
+  const live = runTool('restore.mjs', {}, ['the-starters-3-0', '--snapshot', testFile, '--confirm']);
+  assert.equal(live.code, 1, live.out);
+  assert.match(live.out, /talkjs target: LIVE app LmYV8DIA/);
+  assert.match(live.out, /belongs to the TEST app and the target is the LIVE app; refusing/);
+  assert.doesNotMatch(live.out, /PUT ->|Missing TALKJS_SECRET_KEY/);
+
+  // Test target, live file: refused.
+  const test = runTool('restore.mjs', testEnv({ TALKJS_TEST_SNAPSHOT_DIR: testDir }), ['the-starters-3-0', '--snapshot', liveFile, '--confirm']);
+  assert.equal(test.code, 1, test.out);
+  assert.match(test.out, /talkjs target: TEST app tAbC123xyz/);
+  assert.match(test.out, /snapshot must be inside/);
+  assert.doesNotMatch(test.out, /PUT ->|Missing TALKJS_SECRET_KEY/);
+});
+
+test('export-themes on the test target refuses to overwrite the committed theme folders', (t) => {
   const { code, out } = runTool('export-themes.mjs', testEnv());
   assert.equal(code, 1, out);
   assert.match(out, /talkjs target: TEST app tAbC123xyz/);
   assert.match(out, /would overwrite the committed theme folders/);
+
+  // Moving TALKJS_THEMES_DIR elsewhere does not open a way back in.
+  const elsewhere = mkdtempSync(join(tmpdir(), 'talkjs-target-export-'));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  const committed = fileURLToPath(new URL('..', import.meta.url));
+  const moved = runTool('export-themes.mjs', testEnv({ TALKJS_THEMES_DIR: elsewhere }), [committed]);
+  assert.equal(moved.code, 1, moved.out);
+  assert.match(moved.out, /would overwrite the committed theme folders/);
 });

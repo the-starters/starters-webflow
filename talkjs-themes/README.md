@@ -175,7 +175,7 @@ before. The staging site's chat uses the TalkJS **test-mode** app instead, and
 | `TALKJS_TARGET` | `test` (unset means live; any other value is refused) |
 | `TALKJS_TEST_APP_ID` | the test-mode app id; it must start with `t` |
 | `TALKJS_SECRET_KEY` | that app's test key; it must start with `sk_test_` |
-| `TALKJS_TEST_SNAPSHOT_DIR` | optional; a folder with `test` in its name, outside the live one |
+| `TALKJS_TEST_SNAPSHOT_DIR` | optional; a folder with `-test-app` in its name, outside the live one |
 
 Each tool prints which app it targets (`talkjs target: TEST app t…`) before
 it reads or writes anything, and refuses, with exit 1 and nothing sent, when:
@@ -187,9 +187,10 @@ test key is used on the live target. On the test target:
 - Snapshots go to `.scratch/talkjs-chat-theme-test-app/` (beside the live
   folder, never in it) and their names end in `-test-app`. Evidence must be
   inside that folder. `restore` refuses a test snapshot on the live target and
-  a live one on the test target.
-- `export-themes` refuses to write into this folder: the committed folders are
-  the live rollback.
+  a live one on the test target; on the live target any path with `-test-app`
+  in a folder or file name counts as a test snapshot.
+- `export-themes` refuses to write into this folder, even with
+  `TALKJS_THEMES_DIR` set: the committed folders are the live rollback.
 
 Keep the test key in HQ secrets and inject it; never put it on the command
 line. Dry run first, from the repository root:
@@ -376,10 +377,11 @@ measures it at both breakpoints.
 ## Call request card (inbox theme only)
 
 `UserMessage.template` draws a message whose custom data has `type`
-`call_request` and a known `status` as the call request card (US-005). The
-data is the card contract in
-`docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md`. Any other message, or an
-unknown status, stays a normal bubble showing the message text.
+`call_request`, a known `status`, `startUtc`, `starterTz` and `brandTz` as the
+call request card (US-005). The data is the card contract in
+`docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md`. Any other message, an
+unknown status, or a card missing one of those fields stays a normal bubble
+showing the message text.
 
 | | Value |
 | --- | --- |
@@ -404,6 +406,14 @@ Until the controller handles them, TalkJS drops both actions silently.
   JP's backend edits.
 - **Origin.** The theme's message has no origin field, so a card a browser
   forged looks the same as one JP's backend sent. JP's endpoints are the guard.
+  A card forged by the Brand shows the buttons to the Starter, so the
+  controller (US-006) must create the adapter with the viewer's `role`, which
+  answers `not_allowed` to the wrong person's click.
+- **Bad timezones.** The theme cannot check that `starterTz` or `brandTz` is a
+  real IANA zone. LiquidJS's `date` filter throws on an unknown zone, and what
+  TalkJS shows then is not documented: render a card with a bad zone on the
+  test app before the live promote. Passing `theme.custom.viewerTz` from the
+  page (US-006) takes the card's zones out of the date filter entirely.
 - The profile modal theme (`the-starters-3-0-profile/`) has no card; it shows
   the message text.
 

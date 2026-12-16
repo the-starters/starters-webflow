@@ -152,7 +152,7 @@ console.log(`  mode            : ${confirm ? `CONFIRMED — will PUT to the ${ta
 console.log(`  theme folders   : ${dir}  [${src('TALKJS_THEMES_DIR', '--dir')}]`);
 console.log(`  git HEAD        : ${themesGitHead(dir) || '(not a git work tree)'}`);
 console.log(
-  `  snapshot dir    : ${SNAPSHOT_DIR}  [${process.env.TALKJS_SNAPSHOT_DIR ? '$TALKJS_SNAPSHOT_DIR' : 'derived'}]`
+  `  snapshot dir    : ${SNAPSHOT_DIR}  [${process.env.TALKJS_SNAPSHOT_DIR ? '$TALKJS_SNAPSHOT_DIR' : target.test && process.env.TALKJS_TEST_SNAPSHOT_DIR ? '$TALKJS_TEST_SNAPSHOT_DIR' : 'derived'}]`
 );
 console.log(`  $TALKJS_SNAPSHOT: ${process.env.TALKJS_SNAPSHOT || '(unset)'}`);
 console.log(`  evidence dir    : ${evidenceDir}`);
@@ -434,6 +434,11 @@ try {
 const restoreCmd = target.test
   ? `${TARGET_ENV}=test ${TEST_APP_ID_ENV}=${target.appId} node ${RESTORE_SCRIPT} ${targets.join(' ')} --snapshot ${snapshotPath} --confirm`
   : `node --env-file=.env ${RESTORE_SCRIPT} ${targets.join(' ')} --snapshot ${snapshotPath} --confirm`;
+// The "check what is live" hint reads the same app this run wrote.
+const GET_SCRIPT = fileURLToPath(new URL('./get-themes.mjs', import.meta.url));
+const checkCmd = target.test
+  ? `${TARGET_ENV}=test ${TEST_APP_ID_ENV}=${target.appId} node ${GET_SCRIPT}`
+  : `node --env-file=.env ${GET_SCRIPT}`;
 
 // Persist the plan BEFORE the risky step. Everything after this line can be
 // interrupted by a dropped connection, a SIGINT from a panicking operator, or
@@ -460,7 +465,7 @@ const onSignal = (sig) => {
   console.error(
     `\n\n${sig} received. The PUT may or may not have been applied — TalkJS has no\n` +
       `transaction to abort. Do NOT assume it was cancelled.\n\n` +
-      `  Check what is live:  node --env-file=.env ${fileURLToPath(new URL('./get-themes.mjs', import.meta.url))}\n` +
+      `  Check what is live:  ${checkCmd}\n` +
       `  Roll back:           ${restoreCmd}\n\n` +
       `  Pre-PUT snapshot:    ${snapshotPath}\n` +
       `  Record:              ${join(evidenceDir, 'pre-put-plan.json')}\n`
@@ -513,7 +518,7 @@ try {
   console.error(
     `\nThe PUT returned ${res.status}, but the account could not be re-read (${e.message}).\n` +
       `STATE UNVERIFIED — the write probably landed but nothing has confirmed it.\n` +
-      `  Check:     node --env-file=.env ${fileURLToPath(new URL('./get-themes.mjs', import.meta.url))}\n` +
+      `  Check:     ${checkCmd}\n` +
       `  Roll back: ${restoreCmd}`
   );
   process.exit(EXIT_UNKNOWN);
