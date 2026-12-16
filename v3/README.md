@@ -3971,6 +3971,9 @@ state is also discarded. Intent cleanup removes both storage copies. Provider
 access tokens are never stored in the browser, and the returned `email` and
 `provider` are neither retained nor trusted.
 
+With Safari tracking protection on, this return needs one inline line in the page head:
+[Google return in Safari](../docs/wiring/ONBOARDING-CALENDAR-WIRING.md#google-return-in-safari).
+
 Nylas-standard OAuth failures (`error`, `error_description`, `error_uri`, or
 `error_code`) are captured without retaining their provider text and stripped
 from the visible URL. They never reach `grants/add/v3`. The modal writer routes

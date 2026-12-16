@@ -124,3 +124,15 @@ when it is removed). A window with no days left is kept in memory but not saved,
 The module also exposes `window.StartersOnboardingCalendar` (`toItems`, `fromItems`, `createController`) without
 booting. Edit Profile v2 uses it to read these items back and keep dashboard overrides
 ([wiring](EDIT-PROFILE-CALLS-WIRING.md)).
+
+## Google return in Safari
+
+Safari's tracking protection gives scripts from another domain (jsDelivr) an empty `location.search` after a
+cross-site return. Without a copy, the calendar return is then lost with no message. Pages that load
+`calendar-google-connect.js` or `scheduling-availability-section.js` need this line as the first script in the head:
+
+`<script>window.__startersReturnSearch = location.search</script>`
+
+Both scripts read the address first and the copy only when the address is empty, then remove the copy. Without
+the line they work as before. Pages: `/starter-edit-profile`, `/build-profile/consult`,
+`/build-profile/full-profile` and `/starter-dashboard`. The Stripe callback page has its own name for the same copy.

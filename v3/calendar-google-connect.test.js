@@ -85,6 +85,46 @@ test('the return params are taken off the URL at load; other params stay', () =>
   assert.deepEqual(replaced, ['/starter-onboarding-v2?ref=x'])
 })
 
+// Safari's tracking protection: location.search is empty for this file, and the
+// page head kept a copy in __startersReturnSearch.
+test('Safari protection: the return is read from the copy of the page head, once, and the URL is cleaned', () => {
+  const { win, replaced } = makeWin()
+  win.__startersReturnSearch = '?success=true&grant_id=g-google&state=' + MEMBER + '&ref=x'
+  assert.deepEqual(captureCallback(win), { code: '', grantId: 'g-google', success: 'true', state: MEMBER, hasError: false })
+  assert.deepEqual(replaced, ['/starter-onboarding-v2?ref=x'])
+  assert.equal('__startersReturnSearch' in win, false)
+  assert.equal(captureCallback(win), null)
+})
+
+test('a readable address wins over the copy, and the copy is dropped', () => {
+  const { win } = makeWin({ search: '?success=true&grant_id=g-new&state=' + MEMBER })
+  win.__startersReturnSearch = '?success=true&grant_id=g-old&state=' + MEMBER
+  assert.equal(captureCallback(win).grantId, 'g-new')
+  assert.equal('__startersReturnSearch' in win, false)
+
+  const plain = makeWin({ search: '?ref=x' })
+  plain.win.__startersReturnSearch = '?success=true&grant_id=g-old&state=' + MEMBER
+  assert.equal(captureCallback(plain.win), null)
+})
+
+test('no copy, an empty copy or a copy that is not text: nothing to finish', () => {
+  for (const copy of [undefined, '', null, { grant_id: 'g' }]) {
+    const { win, replaced } = makeWin()
+    if (copy !== undefined) win.__startersReturnSearch = copy
+    assert.equal(captureCallback(win), null)
+    assert.deepEqual(replaced, [])
+  }
+})
+
+test('Safari protection: the calendar connects from the copy', async () => {
+  const { win, messages } = makeWin({ intent: goodIntent() })
+  win.__startersReturnSearch = '?success=true&grant_id=g-google&state=' + MEMBER
+  const backend = makeBackend({ starter: { nylas_grant_id: '', timezone: 'Europe/Amsterdam', availability: {} } })
+  assert.equal(await createGoogleConnect(win, { post: backend.post, memberId }).completeReturn(), true)
+  assert.equal(backend.calls.find((c) => c.path === '/grants/add/v3').body.in_grant_id, 'g-google')
+  assert.equal(messages[0].type, 'calendar-connected')
+})
+
 test('a page without return params has nothing to finish and the URL is untouched', () => {
   const { win, replaced } = makeWin({ search: '?ref=x' })
   assert.equal(captureCallback(win), null)

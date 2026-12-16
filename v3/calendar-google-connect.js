@@ -253,10 +253,20 @@
     return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)
   }
 
+  // Safari's tracking protection gives a script from another domain an empty
+  // location.search after a cross-site return. The page head keeps a copy:
+  // <script>window.__startersReturnSearch = location.search</script>
+  // The live value wins, so browsers without the protection work as before.
+  function takeReturnSearch(win) {
+    const saved = win.__startersReturnSearch
+    try { delete win.__startersReturnSearch } catch (_error) { win.__startersReturnSearch = '' }
+    return win.location.search || (typeof saved === 'string' ? saved : '')
+  }
+
   // Taken once at load so the code never stays in the address bar or history.
   function captureCallback(win) {
     let params
-    try { params = new URLSearchParams(win.location.search) } catch (_error) { return null }
+    try { params = new URLSearchParams(takeReturnSearch(win)) } catch (_error) { return null }
     const code = params.get('code')
     // The live Nylas app uses hosted auth: Google comes back with grant_id +
     // success=true and no code (seen 2026-11-12). Accept both shapes, like the
