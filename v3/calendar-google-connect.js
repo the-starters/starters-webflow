@@ -373,6 +373,16 @@
       }
     }
 
+    // true only when the server says a calendar switch of this Starter is open.
+    async function switchIsOpen() {
+      try {
+        const starter = await post('/starter/get_by_memberstack/v3', { member_id: await memberId() })
+        return Boolean(starter && starter.nylas_grant_id) && await checkOpenSwitch(starter.nylas_grant_id) === 'open'
+      } catch (_error) {
+        return false
+      }
+    }
+
     // Switches with every call kept. true = done. false = no switch started and
     // none is open, so the older way can run. Anything less certain throws.
     async function switchKeepingCalls(id, from, currentGrant, payload) {
@@ -610,7 +620,7 @@
       if (win.console) win.console.warn.apply(win.console, ['[calendar-google-connect]'].concat(Array.prototype.slice.call(arguments)))
     }
 
-    return { start, returnPending, completeReturn }
+    return { start, returnPending, completeReturn, switchIsOpen }
   }
 
   const exported = { captureCallback, pageRedirectUri, createGoogleConnect, createPaidCallKeeper, grantIsGone, RETURN_CHANNEL, INTENT_KEY }

@@ -29,6 +29,11 @@ an account of another Starter before a switch starts.
   same account again to finish.
 - A return of the current grant first finishes its kept switch. Without a kept ID (for example a second browser), the
   dry run stops it with `switch-open` when a switch is open; an unclear answer then continues as a normal reconnect.
+- While a switch is open the server refuses changed hours, and #12047 answers only `step_failed:
+  update_availability`. After a refused save, Connect Google runs the same dry run. If it says a switch is open,
+  Google opens anyway and the hours are saved after the switch finishes; until then they stay on the page (and in
+  the Build Profile draft). Next shows the switch message instead. If the dry run says no or is unclear, the hours
+  error shows as before.
 
 Disconnect is not changed.
 
