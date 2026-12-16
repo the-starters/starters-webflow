@@ -38,6 +38,9 @@ Connect, Switch and Disconnect keep the Paid call; the rules and the same-tag re
 
 Do not pin `calendar-google-connect.js` here until the return URIs below are in place.
 
+The page head also needs one inline line before these scripts:
+[Google return in Safari](ONBOARDING-CALENDAR-WIRING.md#google-return-in-safari).
+
 ## Boot
 
 | Module | Boots on |
