@@ -4,15 +4,33 @@
 > onboarding). Jerico removed the calendar step from `/starter-onboarding-v2`; its Stripe step is now step 5.
 > The onboarding context below stays in the code for rollback only. See "Build Profile context".
 
-**Switch with the calls kept (2026-12-16).** When `grants/add/v3` (#1457) refuses to bind over the current
-grant, `calendar-google-connect.js` sends the same hosted grant again with `in_preserve_bookings`,
+## Switch with the calls kept
+
+Added 2026-12-16. When `grants/add/v3` (#1457) refuses to bind over the current grant ("requires preservation
+mode"), `calendar-google-connect.js` sends the same hosted grant again with `in_preserve_bookings`,
 `in_replace_grant_id` and `in_transition_id`. The server (fn 4946) keeps the old grant and its calls and moves the
-Free and Paid offers, so `grants/delete/v3` and #12047 do not run. The first plain request must stay: it finds an
-account of another Starter before a switch starts. The transition ID stays in localStorage
-`starters-calendar-switch:<member>` until the switch is complete, because the server finishes a half-done switch
-only for the same ID. Signal `reason: 'switch-open'` = it did not finish; nothing is deleted. The server setting
-(`calendar_booking_preservation_v1_enabled`, or one test or production member) is checked first; while it is off,
-the older delete-and-add way runs and open calls still block it. Disconnect is not changed.
+Free and Paid offers, so no real `grants/delete/v3` and no #12047 run. The first plain request must stay: it finds
+an account of another Starter before a switch starts.
+
+- Transition IDs stay in localStorage `starters-calendar-switch:<member>` as
+  `{v: 2, switches: [{transitionId, from, to}]}`, because the server finishes a half-done switch only for the same
+  ID. A switch to another account adds an entry and keeps the earlier ones. An old v1 entry (one switch) is still
+  read. The entries are removed only when a switch completes, when the server proves that no switch is open, or
+  after a successful real delete.
+- Proof: `grants/delete/v3` with `{in_grant_id: <current grant>, in_dry_run: true}` changes nothing. "Complete the
+  calendar switch before disconnecting" = a switch is open. Status 200 or the active-calls refusal = none is open.
+  Any other or missing answer = unclear.
+- The server setting (`calendar_booking_preservation_v1_enabled`, or one test or production member) is checked
+  first. While it is off, the older delete-and-add way runs and open calls still block it. If an earlier ID is kept,
+  the dry run must first prove that no switch is open.
+- Any other refusal of the switch leads to the older way only when the dry run proves that no switch is open and no
+  answer in this try was lost or unclear.
+- Otherwise nothing is deleted, the IDs stay, and the signal is `reason: 'switch-open'`: the Starter connects the
+  same account again to finish.
+- A return of the current grant first finishes its kept switch. Without a kept ID (for example a second browser), the
+  dry run stops it with `switch-open` when a switch is open; an unclear answer then continues as a normal reconnect.
+
+Disconnect is not changed.
 
 ## Build Profile context (JP 2026-11-12: 1a + 2a)
 
@@ -41,8 +59,9 @@ the older delete-and-add way runs and open calls still block it. Disconnect is n
 - Google return shapes: the live Nylas app uses hosted auth and returns `grant_id` + `success=true` (no
   `code`); the module sends that to `grants/add/v3` (#1457) as `in_grant_id`, and a classic `code` return as
   `code`, like the dashboard. A `grant_id` return without `success=true` writes nothing. A hosted return whose
-  `grant_id` equals the Starter's current `nylas_grant_id` (same Google account reconnected) skips
-  `grants/delete/v3` and `grants/add/v3` and only re-runs #12047.
+  `grant_id` equals the Starter's current `nylas_grant_id` (same Google account reconnected) first finishes or
+  checks for an open switch ([rules](#switch-with-the-calls-kept)); with none open it deletes and adds nothing and
+  only re-runs #12047.
 - Connected card. The card `[data-calls-step-element="calendar-connected"]` has two site Button instances whose wrapper
   carries the action attribute:
   - `[data-calls-step-action="switch-google"]` "Switch calendar" runs the same Connect Google flow
@@ -110,7 +129,7 @@ Do not pin `v3/calendar-google-connect.js` until the Xano allowlist for `grants/
 | --- | --- |
 | Calls editor | Onboarding context: hours + Google only. Call switches and the component Stripe card stay hidden. |
 | Next | Validates hours, `POST api:tCpV3oqd/onboarding/calendar/ensure-default/v3` (#12047, staff-gated) `{member_id, availability: {items}, in_timezone, offer_intro_call}`: platform calendar if no Google calendar, hours, Free scheduler config, and with `offer_intro_call` the Free call turned on server-side. Adds `free_description` (trimmed `[name="free-call-description"]` from the closest `[data-form="multistep"]` or `form`) only when the Free switch is on and the field is not empty; otherwise the key is left out and the server uses the stored description. Connect Google sends the same body. Then the click reaches the form flow. |
-| Connect Google | Reserves a pop-up in the click and saves first. `calendar-google-connect.js` posts `grants/oauth/v3` (#1456) with `redirect_uri` = this page (origin + path), writes localStorage `starters-google-connect-intent` = `{memberId, redirectUri, createdAt}`, and the pop-up opens Google. Google returns the pop-up to the same onboarding page; the first tab keeps its form state. The pop-up takes the Google return params (`code` or `grant_id`, see "Google return shapes" above) and `state` off the URL at load, accepts them only when `state` is the session member and the intent matches this member and page and is at most 15 minutes old, then: `starter/get_by_memberstack/v3`, then `grants/add/v3` (#1457) with the same redirect. For a hosted `grant_id` return the add runs first: a 403 "already connected to another Starter" stops with nothing removed, and any other refusal removes the current platform grant (`grants/delete/v3`) and adds once more. A `code` return (single-use) deletes the current grant first, then adds. Then `onboarding/calendar/ensure-default/v3` (#12047) with the stored items and timezone. If the add fails after a delete, #12047 runs again to put the platform calendar back; if only #12047 fails after the add, it is retried once. A cancel at Google writes nothing. The pop-up posts `{type: 'calendar-connected' \| 'calendar-connect-failed', memberId, reason?: 'taken' \| 'active-calls' \| 'paid-not-restored'}` on BroadcastChannel `starters-calendar-connect-return` (`reason: 'taken'` only for the other-Starter refusal, which the step shows as "This Google account is already connected to another Starter"; `reason: 'active-calls'` only for the `grants/delete/v3` 400 refusal while the current calendar has Requested or Confirmed calls, which the step shows as "You have Requested or Confirmed calls on your current calendar…"; `reason: 'paid-not-restored'` only on `calendar-connected`, see [Paid call across a calendar change](#paid-call-across-a-calendar-change)) and closes on success (on failure or `paid-not-restored` it stays open with the message). The step ignores other members and re-reads `starter/get_by_memberstack/v3` (also on focus and when the pop-up closes; a new click replaces the previous watcher). The dashboard deep link `/starter-dashboard?onboarding_calendar=connect-google` is no longer used by onboarding but stays in the dashboard for now. |
+| Connect Google | Reserves a pop-up in the click and saves first. `calendar-google-connect.js` posts `grants/oauth/v3` (#1456) with `redirect_uri` = this page (origin + path), writes localStorage `starters-google-connect-intent` = `{memberId, redirectUri, createdAt}`, and the pop-up opens Google. Google returns the pop-up to the same onboarding page; the first tab keeps its form state. The pop-up takes the Google return params (`code` or `grant_id`, see "Google return shapes" above) and `state` off the URL at load, accepts them only when `state` is the session member and the intent matches this member and page and is at most 15 minutes old, then: `starter/get_by_memberstack/v3`, then `grants/add/v3` (#1457) with the same redirect. For a hosted `grant_id` return the add runs first: a 403 "already connected to another Starter" stops with nothing removed, a "requires preservation mode" refusal tries the [switch with the calls kept](#switch-with-the-calls-kept) and only when that is off or proven not started removes the current grant (`grants/delete/v3`) and adds once more, and any other error changes nothing (an add without an answer is sent once more first). A `code` return (single-use) deletes the current grant first, then adds. Then `onboarding/calendar/ensure-default/v3` (#12047) with the stored items and timezone. If the add fails after a delete, #12047 runs again to put the platform calendar back; if only #12047 fails after the add, it is retried once. A cancel at Google writes nothing. The pop-up posts `{type: 'calendar-connected' \| 'calendar-connect-failed', memberId, reason?: 'taken' \| 'active-calls' \| 'paid-not-restored' \| 'switch-open'}` on BroadcastChannel `starters-calendar-connect-return` (`reason: 'taken'` only for the other-Starter refusal, which the step shows as "This Google account is already connected to another Starter"; `reason: 'active-calls'` only for the `grants/delete/v3` 400 refusal while the current calendar has Requested or Confirmed calls, which the step shows as "You have Requested or Confirmed calls on your current calendar…"; `reason: 'switch-open'` when a calendar switch is not finished or its state is unclear, which the step shows as "Your calendar switch didn’t finish…"; `reason: 'paid-not-restored'` only on `calendar-connected`, see [Paid call across a calendar change](#paid-call-across-a-calendar-change)) and closes on success (on failure or `paid-not-restored` it stays open with the message). The step ignores other members and re-reads `starter/get_by_memberstack/v3` (also on focus and when the pop-up closes; a new click replaces the previous watcher). The dashboard deep link `/starter-dashboard?onboarding_calendar=connect-google` is no longer used by onboarding but stays in the dashboard for now. |
 | Status | Google connected = `availability.manager === 'calendar'` with a grant. |
 
 ## Hours format (Jai: several windows in one day)
