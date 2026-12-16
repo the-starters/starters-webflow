@@ -293,6 +293,11 @@
       return value
     }
 
+    // An older onboarding-calendar.js has no kept Paid call: nothing to do then.
+    async function keepPaidCall(method, intent) {
+      if (typeof controller[method] === 'function') return controller[method](intent)
+    }
+
     function paidState(current) {
       return { enabled: Boolean(current), title: current ? String(current.title || '') : undefined, price: wholeDollars(current) }
     }
@@ -302,7 +307,7 @@
       try {
         const id = await controller.memberId()
         // A calendar change that stopped halfway can have left the Paid call off.
-        await controller.recoverPaidCall().catch(function (error) { warn('paid call recovery failed', error && error.message) })
+        await keepPaidCall('recoverPaidCall').catch(function (error) { warn('paid call recovery failed', error && error.message) })
         const results = await Promise.all([controller.post(STARTER_PATH, { member_id: id }), readFree(), readPaid()])
         const starter = results[0] || {}
         free = results[1]
@@ -472,7 +477,7 @@
             const canonical = await readPaid()
             if (activeService(canonical, 'paid-call')) throw new Error('paid-call service stayed active after disable')
             paid = canonical
-            await controller.forgetPaidCall()
+            await keepPaidCall('forgetPaidCall')
             return setRow('paid', 'saved', COPY.paidOff)
           }
           const titleInput = field('paid', 'title')
@@ -488,7 +493,7 @@
           if (intent.error) return setRow('paid', 'invalid', intent.error)
           if (current && current.title === intent.title && Number(current.price_cents) === intent.price_cents &&
               minutesOf(current) === intent.duration_minutes) {
-            await controller.updatePaidCall(intent)
+            await keepPaidCall('updatePaidCall', intent)
             return setRow('paid', 'saved', COPY.saved)
           }
           setRow('paid', 'saving')
@@ -507,7 +512,7 @@
             throw new Error('paid-call settings did not match the readback')
           }
           paid = canonical
-          await controller.updatePaidCall(intent)
+          await keepPaidCall('updatePaidCall', intent)
           setRow('paid', 'saved', COPY.saved)
         } catch (error) {
           warn('paid call save failed', error && error.message)
@@ -722,7 +727,7 @@
       }
       if (name === 'paid') {
         if (loaded && key === 'enabled' && !target.checked) {
-          controller.forgetPaidCall().catch(function (error) { warn('paid call terms not cleared', error && error.message) })
+          keepPaidCall('forgetPaidCall').catch(function (error) { warn('paid call terms not cleared', error && error.message) })
         }
         if (key === 'enabled' || key === 'title' || key === 'price') flushText('paid', syncPaid)
         return

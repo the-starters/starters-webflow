@@ -135,6 +135,7 @@ function makePage(options = {}) {
     callback = null,
     save = false,
     confirmAnswer = true,
+    calendarModule = calendar,
   } = options
   const server = { starter, free: structuredClone(free), paid: structuredClone(paid), fail }
   const calls = []
@@ -277,7 +278,7 @@ function makePage(options = {}) {
   root.ownerDocument = { defaultView: win, createElement: (tag) => el(tag) }
   const editors = new Map()
   const editorFor = (r) => { if (!editors.has(r)) editors.set(r, mountEditor(r)); return editors.get(r) }
-  const controller = createEditCalls(win, { calendar, editorFor })
+  const controller = createEditCalls(win, { calendar: calendarModule, editorFor })
 
   async function tick() {
     await settle()
@@ -1002,6 +1003,39 @@ test('a failed recovery does not stop the page, and turning Paid off forgets the
   page.paidToggle.checked = false
   await page.controller.syncPaid()
   assert.equal(page.storage.has(KEEP), false)
+})
+
+test('with an older onboarding-calendar.js the page loads and Paid on, save, unchanged save and off all work', async () => {
+  // Releases before the kept Paid call have no such controller methods.
+  const calendarModule = {
+    ...calendar,
+    createController(win, settings) {
+      const { recoverPaidCall, updatePaidCall, forgetPaidCall, ...older } = calendar.createController(win, settings)
+      return older
+    },
+  }
+  const page = await ready({ calendarModule })
+  const rowState = () => page.paidRow.getAttribute('data-edit-calls-state')
+  page.title.value = 'Strategy session'
+  page.price.value = '200'
+  page.paidToggle.checked = true
+  page.paidToggle.dispatch('change')
+  await page.tick()
+  assert.equal(rowState(), 'saved')
+  page.price.value = '250'
+  page.price.dispatch('change')
+  await page.tick()
+  assert.equal(page.server.paid.services[0].price_cents, 25000)
+  assert.equal(rowState(), 'saved')
+  await page.controller.syncPaid()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 2, 'an unchanged Paid call is not written again')
+  assert.equal(rowState(), 'saved')
+  page.paidToggle.checked = false
+  page.paidToggle.dispatch('change')
+  await page.tick()
+  assert.equal(page.server.paid.services.some((s) => s.active), false)
+  assert.equal(rowState(), 'saved')
+  assert.deepEqual(page.warnings, [])
 })
 
 async function connectReturn(page, reason) {
