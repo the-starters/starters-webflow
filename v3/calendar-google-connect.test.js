@@ -765,3 +765,41 @@ test('switch: an open switch whose server setting was turned off keeps its ID an
   assert.equal(page.messages[0].reason, 'switch-open')
   assert.equal(page.storage.has(SWITCH_STORE), true)
 })
+
+test('switch: another account during an open switch keeps the first ID, so the first account can finish it', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  page.storage.set(SWITCH_STORE, JSON.stringify({ v: 1, transitionId: 't-1', from: 'v-1', to: 'g-first' }))
+  const backend = switchBackend([[400, 'Resolve the previous calendar switch first']])
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.equal(JSON.parse(page.storage.get(SWITCH_STORE)).transitionId, 't-1')
+  assert.equal(backend.paths().includes('/grants/delete/v3'), false)
+})
+
+test('switch: the new calendar is selected but the setting is off: the open switch is reported, not "connected"', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  page.storage.set(SWITCH_STORE, JSON.stringify({ v: 1, transitionId: 't-1', from: 'v-1', to: 'g-google' }))
+  const backend = switchBackend([[500, NOT_ENABLED]], { starter: { nylas_grant_id: 'g-google', timezone: 'UTC', availability: { items: {} } } })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(page.messages[0].reason, 'switch-open')
+})
+
+test('switch: an ID whose switch never started does not block the same account later', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  page.storage.set(SWITCH_STORE, JSON.stringify({ v: 1, transitionId: 't-1', from: 'v-1', to: 'g-google' }))
+  const backend = switchBackend([[400, 'Calendar changed in another session']], { starter: { nylas_grant_id: 'g-google', timezone: 'UTC', availability: { items: {} } } })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(page.storage.has(SWITCH_STORE), false)
+})
+
+test('a first add without an answer is asked again; it never deletes the current calendar', async () => {
+  const once = makeWin({ intent: goodIntent() })
+  const recovers = switchBackend(['ok'], { fail: { '/grants/add/v3': 1 } })
+  assert.equal(await hostedReturn(once, recovers), true)
+  assert.equal(recovers.preserve.length, 1)
+
+  const down = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { fail: { '/grants/add/v3': true } })
+  assert.equal(await hostedReturn(down, backend), false)
+  assert.equal(backend.paths().includes('/grants/delete/v3'), false)
+})

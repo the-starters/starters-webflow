@@ -75,12 +75,13 @@
     taken: 'This Google account is already connected to another Starter. Close this tab and use a different Google account.',
     'active-calls': 'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again. You can close this tab.',
   }
-  COPY['switch-open'] = 'Your calendar switch didn’t finish. Your calls are safe. Close this tab and connect the same Google account again. If it still fails, contact support.'
+  COPY['switch-open'] = 'Your calendar switch didn’t finish. Your calls are safe. Close this tab and connect the Google account you chose for the switch again. If it still fails, contact support.'
   // Checked before anything else on the server, so nothing started.
   const SWITCH_OFF = /preservation is not enabled/i
   const REPLACE_REFUSAL = /requires preservation mode/i
   // Scheduling/replace_default_calendar_v3 (fn 4946): the switch has started and
   // is still running, or it stopped part-way and needs the same request again.
+  const SWITCH_OTHER = /resolve the previous calendar switch/i
   const SWITCH_RUNNING = /switch is already in progress/i
   const SWITCH_OPEN = /needs reconciliation|requires reconciliation|reconcile before retrying|resolve the previous calendar switch|complete the calendar switch/i
   const TAKEN_MESSAGE = 'Google calendar is already connected to another Starter'
@@ -354,8 +355,9 @@
       try { win.localStorage.removeItem(SWITCH_KEY + id) } catch (_error) { /* storage unavailable */ }
     }
 
-    // Switches with every call kept. true = done. false = the server did not start
-    // it, so nothing changed and the older way can run.
+    // Switches with every call kept. 'done', or 'off' / 'refused' = the server did
+    // not start it, so the older way can run. The ID is kept in those two cases:
+    // if a switch is open after all, #1660 refuses the delete and the ID is needed.
     async function switchKeepingCalls(id, from, payload) {
       const to = payload.in_grant_id
       const earlier = readSwitch(id)
@@ -366,7 +368,7 @@
         in_replace_grant_id: from,
         in_transition_id: kept.transitionId,
       })
-      let unknown = kept === earlier
+      let unknown = false
       let retriedOpen = false
       for (let attempt = 0; attempt < SWITCH_TRIES; attempt++) {
         if (attempt) await wait(RESTORE_POLL_MS)
@@ -377,14 +379,17 @@
             throw Object.assign(new Error('calendar switch returned no complete result'), { switchOpen: true })
           }
           forgetSwitch(id)
-          return true
+          return 'done'
         } catch (error) {
           if (error.switchOpen) throw error
           const message = messageOf(error)
-          if (SWITCH_OFF.test(message)) {
-            // An open switch keeps its ID; #1660 refuses to delete during one.
-            if (kept !== earlier) forgetSwitch(id)
-            return false
+          if (SWITCH_OFF.test(message)) return 'off'
+          if (SWITCH_OTHER.test(message)) {
+            // A switch to another account is open: this one never started. Put that
+            // ID back, so connecting the first account can finish it.
+            if (earlier && earlier !== kept) win.localStorage.setItem(SWITCH_KEY + id, JSON.stringify(earlier))
+            else forgetSwitch(id)
+            throw error
           }
           // No answer (timeout, network) or still running: ask again, same ID.
           if (!message || SWITCH_RUNNING.test(message)) { unknown = true; continue }
@@ -396,9 +401,8 @@
           }
           // A clear refusal before anything started.
           if (!unknown) {
-            forgetSwitch(id)
             warn('calendar switch with calls kept was refused', message)
-            return false
+            return 'refused'
           }
           throw Object.assign(error, { switchOpen: true })
         }
@@ -467,7 +471,12 @@
         if (!callback.code && starter && starter.nylas_grant_id === callback.grantId) {
           // A switch can stop after the new calendar is selected: finish it first.
           const open = readSwitch(id)
-          if (open && open.to === callback.grantId && await switchKeepingCalls(id, open.from, grantPayload)) return finishConnected()
+          if (open && open.to === callback.grantId) {
+            const finished = await switchKeepingCalls(id, open.from, grantPayload)
+            if (finished === 'done') return finishConnected()
+            if (finished === 'off') throw Object.assign(new Error('calendar switch is still open'), { switchOpen: true })
+            forgetSwitch(id) // refused: that switch never started
+          }
           added = true
           // An earlier try may have connected this account but stopped before its Paid call.
           if (paidCall) paidIntent = paidCall.kept(id)
@@ -486,6 +495,7 @@
             throw error
           }
           deleted = true
+          forgetSwitch(id)
         }
         let grant = null
         if (starter && starter.nylas_grant_id && !callback.code) {
@@ -494,11 +504,17 @@
           // Google account never removes the Starter's calendar (Kaeser
           // 2026-11-16: two refused connects removed the platform calendar and
           // its Free call). Only the "replace" refusal removes and retries.
+          // Without an answer it is asked once more: it cannot bind over the
+          // current grant, so a repeat is safe. Other errors change nothing.
+          const tryAdd = function () { return post('/grants/add/v3', grantPayload) }
           try {
-            grant = await post('/grants/add/v3', grantPayload)
+            grant = await tryAdd().catch(function (error) {
+              if (messageOf(error)) throw error
+              return tryAdd()
+            })
           } catch (error) {
-            if (isTaken(error)) throw error
-            if (REPLACE_REFUSAL.test(messageOf(error)) && await switchKeepingCalls(id, starter.nylas_grant_id, grantPayload)) return finishConnected()
+            if (!REPLACE_REFUSAL.test(messageOf(error))) throw error
+            if (await switchKeepingCalls(id, starter.nylas_grant_id, grantPayload) === 'done') return finishConnected()
             await removeCurrent()
             grant = await post('/grants/add/v3', grantPayload)
           }
