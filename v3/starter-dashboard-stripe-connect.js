@@ -75,6 +75,7 @@
     }
   }
   const CALLBACK_PATH = '/stripe-connect-callback'
+  const CALLBACK_SEARCH_KEY = '__startersStripeCallbackSearch'
   const MEMBERSTACK_TIMEOUT_MS = 10000
   const OAUTH_STATE_MIN_LENGTH = 16
   const OAUTH_STATE_MAX_LENGTH = 128
@@ -2014,10 +2015,18 @@
 
   function callbackParams() {
     const url = new URL(global.location.href)
+    // Safari's tracking protection hides the query from scripts on another
+    // domain (this file is on jsDelivr) after the return from Stripe. Inline
+    // page code can still read it, so the page head saves it for this read.
+    const saved = global[CALLBACK_SEARCH_KEY]
+    delete global[CALLBACK_SEARCH_KEY]
+    const params = new URLSearchParams(
+      typeof saved === 'string' && saved ? saved : url.search,
+    )
     const result = {
-      code: url.searchParams.get('code') || '',
-      state: url.searchParams.get('state') || '',
-      error: url.searchParams.get('error') || '',
+      code: params.get('code') || '',
+      state: params.get('state') || '',
+      error: params.get('error') || '',
     }
     url.searchParams.delete('code')
     url.searchParams.delete('state')
