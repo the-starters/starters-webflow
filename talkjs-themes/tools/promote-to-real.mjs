@@ -30,9 +30,19 @@ import {
   diffThemes,
   writeSnapshot,
   themesGitHead,
+  mustTarget,
+  assertPathForTarget,
   REPO_THEMES_DIR,
   SNAPSHOT_DIR,
+  TARGET_ENV,
+  TEST_APP_ID_ENV,
 } from './lib.mjs';
+
+// First, before reading anything: which app, or a refusal (exit 1). The LIVE
+// app is the default; TALKJS_TARGET=test writes the TalkJS TEST app's theme
+// names and nothing on the live app (themes README, "Test app target"). Every
+// run reads the account, so the key is checked here too.
+const target = mustTarget({ request: !process.argv.includes('--help') });
 
 const EXIT_OK = 0;
 const EXIT_ABORTED = 1;
@@ -112,6 +122,12 @@ const targets = (opts.get('--themes') || REAL_THEMES.join(','))
 
 const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 const evidenceDir = opts.get('--evidence') || join(SNAPSHOT_DIR, 'promote-evidence', stamp);
+try {
+  assertPathForTarget(evidenceDir, target, 'evidence folder');
+} catch (e) {
+  console.error(`ABORT — ${e.message}`);
+  process.exit(EXIT_ABORTED);
+}
 // Dry-run snapshots go in a subdirectory. Snapshot resolution is a prefix match
 // on a non-recursive listing, so a rehearsal is invisible to `restore` BY
 // CONSTRUCTION rather than by anyone remembering to clean up — and a rehearsal
@@ -131,7 +147,8 @@ const src = (envName, flagName) =>
   opts.get(flagName) ? `--dir` : process.env[envName] ? `$${envName}` : 'default';
 
 console.log(`promote-to-real: ${targets.join(', ')}`);
-console.log(`  mode            : ${confirm ? 'CONFIRMED — will PUT to LIVE' : 'dry run'}`);
+console.log(`  talkjs app      : ${target.label}${target.test ? '  [$TALKJS_TARGET=test]' : '  [default]'}`);
+console.log(`  mode            : ${confirm ? `CONFIRMED — will PUT to the ${target.label}` : 'dry run'}`);
 console.log(`  theme folders   : ${dir}  [${src('TALKJS_THEMES_DIR', '--dir')}]`);
 console.log(`  git HEAD        : ${themesGitHead(dir) || '(not a git work tree)'}`);
 console.log(
@@ -325,8 +342,13 @@ const deletionNotice =
   `  something to eyeball.`;
 
 // The ordering warning belongs in the run that can cause the harm, not only in
-// the one that cannot.
-const ORDERING = confirm
+// the one that cannot. On the test target the harm is the staging site's chat,
+// which renders the TEST app's theme names.
+const ORDERING = target.test
+  ? `\nThis writes the ${target.label}'s theme names, which the staging site renders.\n` +
+    `The live app is not touched. Staging's Messages controller must already\n` +
+    `understand this markup, or its buttons do nothing.`
+  : confirm
   ? `\n${'!'.repeat(74)}\n` +
     `  THIS WRITES THE LIVE THEME. It is live for every member the instant it\n` +
     `  lands — there is no Test→Publish step on the API path.\n` +
@@ -406,7 +428,12 @@ try {
 // Roll back only what this tool touched. `--all` would revert every unrelated
 // theme to snapshot state, making the recovery's blast radius bigger than the
 // incident's.
-const restoreCmd = `node --env-file=.env ${RESTORE_SCRIPT} ${targets.join(' ')} --snapshot ${snapshotPath} --confirm`;
+// On the test target the restore must run on the test target too (the key
+// comes from the environment, a sk_test_ key); restore.mjs refuses a test
+// snapshot on the live target, so the plain form cannot write it to live.
+const restoreCmd = target.test
+  ? `${TARGET_ENV}=test ${TEST_APP_ID_ENV}=${target.appId} node ${RESTORE_SCRIPT} ${targets.join(' ')} --snapshot ${snapshotPath} --confirm`
+  : `node --env-file=.env ${RESTORE_SCRIPT} ${targets.join(' ')} --snapshot ${snapshotPath} --confirm`;
 
 // Persist the plan BEFORE the risky step. Everything after this line can be
 // interrupted by a dropped connection, a SIGINT from a panicking operator, or
@@ -415,6 +442,7 @@ mkdirSync(evidenceDir, { recursive: true });
 const plan = {
   ranAt: new Date().toISOString(),
   status: 'PUT_NOT_YET_SENT',
+  target: target.label,
   sourceDir: dir,
   gitHead: themesGitHead(dir),
   gitHeadDescribesContent: !allowDirty,

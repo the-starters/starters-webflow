@@ -10,6 +10,10 @@
 // It takes its OWN full snapshot immediately before the PUT and uses that as
 // the "nothing else moved" reference. It deliberately does not depend on a
 // stored snapshot file: this step must work on a machine that has none.
+//
+// The LIVE app is the default. TALKJS_TARGET=test (with TALKJS_TEST_APP_ID and
+// a sk_test_ key) writes the clones to the TalkJS TEST app instead, and only
+// there; see "Test app target" in the themes README.
 import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { lintThemes } from './lint-templates.mjs';
@@ -19,9 +23,14 @@ import {
   putThemes,
   diffThemes,
   themesGitHead,
+  mustTarget,
+  assertPathForTarget,
   REPO_THEMES_DIR,
   SNAPSHOT_DIR,
 } from './lib.mjs';
+
+// First, before reading anything: which app, or a refusal (key included).
+const target = mustTarget({ request: true });
 
 const args = process.argv.slice(2);
 const opt = (name, fallback) => {
@@ -34,6 +43,12 @@ const yes = args.includes('--yes') || args.includes('--confirm');
 const dir = opt('--dir', REPO_THEMES_DIR);
 const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 const EVIDENCE = opt('--evidence', join(SNAPSHOT_DIR, 'clone-evidence', stamp));
+try {
+  assertPathForTarget(EVIDENCE, target, 'evidence folder');
+} catch (e) {
+  console.error(`ABORT — ${e.message}`);
+  process.exit(1);
+}
 
 const SOURCES = opt('--themes', 'the-starters-3-0,the-starters-3-0-profile')
   .split(',')
@@ -68,9 +83,10 @@ for (const [clone, source] of Object.entries(CLONES)) {
 }
 
 if (!yes) {
-  console.log('dry run — re-run with --yes');
+  console.log(`dry run — nothing written to the ${target.label}; re-run with --yes`);
   process.exit(0);
 }
+console.log(`PUT target: ${target.label} (${Object.keys(CLONES).join(', ')})`);
 
 mkdirSync(EVIDENCE, { recursive: true });
 writeFileSync(join(EVIDENCE, 'themes-pre-put.json'), JSON.stringify(before, null, 2) + '\n');
@@ -84,6 +100,7 @@ writeFileSync(join(EVIDENCE, 'themes-post-put.json'), JSON.stringify(after, null
 
 const report = {
   ranAt: new Date().toISOString(),
+  target: target.label,
   sourceDir: dir,
   gitHead: themesGitHead(dir),
   putKeys: Object.keys(payload),

@@ -164,6 +164,44 @@ the tools did not know about, so a freshly taken snapshot sat there while
 `restore` and `export` silently kept using an older one. `--snapshot <path>`
 pins a specific file, and each tool prints which snapshot it loaded.
 
+## Test app target
+
+By default every tool talks to the **live** app (`LmYV8DIA`), exactly as
+before. The staging site's chat uses the TalkJS **test-mode** app instead, and
+`TALKJS_TARGET=test` points every tool there:
+
+| Variable | Value |
+| --- | --- |
+| `TALKJS_TARGET` | `test` (unset means live; any other value is refused) |
+| `TALKJS_TEST_APP_ID` | the test-mode app id; it must start with `t` |
+| `TALKJS_SECRET_KEY` | that app's test key; it must start with `sk_test_` |
+| `TALKJS_TEST_SNAPSHOT_DIR` | optional; a folder with `test` in its name, outside the live one |
+
+Each tool prints which app it targets (`talkjs target: TEST app t…`) before
+it reads or writes anything, and refuses, with exit 1 and nothing sent, when:
+the target value is unknown, the app id does not start with `t`, the key is
+not a test key, `TALKJS_TEST_APP_ID` is set without `TALKJS_TARGET=test`, or a
+test key is used on the live target. On the test target:
+
+- `put-clones` and `promote-to-real` write the test app's themes only.
+- Snapshots go to `.scratch/talkjs-chat-theme-test-app/` (beside the live
+  folder, never in it) and their names end in `-test-app`. Evidence must be
+  inside that folder. `restore` refuses a test snapshot on the live target and
+  a live one on the test target.
+- `export-themes` refuses to write into this folder: the committed folders are
+  the live rollback.
+
+Keep the test key in HQ secrets and inject it; never put it on the command
+line. Dry run first, from the repository root:
+
+```sh
+hq secrets exec --only TALKJS_SECRET_KEY -- env TALKJS_TARGET=test TALKJS_TEST_APP_ID=t... node talkjs-themes/tools/put-clones.mjs
+hq secrets exec --only TALKJS_SECRET_KEY -- env TALKJS_TARGET=test TALKJS_TEST_APP_ID=t... node talkjs-themes/tools/put-clones.mjs --confirm
+```
+
+`node --test talkjs-themes/tools/target.test.mjs` covers the guards with no
+network.
+
 ## Promotion (step 6, the live cutover)
 
 `promote-to-real.mjs` is the only tool that writes `the-starters-3-0` and
