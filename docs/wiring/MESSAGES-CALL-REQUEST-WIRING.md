@@ -27,6 +27,9 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   to `main` (PR #1220) and jsDelivr `@main` was purged, so staging serves it,
   and the checker sees the deployed row. See
   [Starter action row and time picker](#starter-action-row-and-time-picker).
+- The call request card (US-005) is built in the `the-starters-3-0` theme
+  and not pushed to TalkJS yet; it goes to the TalkJS test-mode app first.
+  See [Call request card](#call-request-card).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15, with a per-load refresh marker on both tags so browsers never
   run a cached copy; thestarters.com still loads releases with the old tags
@@ -857,7 +860,91 @@ the conversation before running again. Record the result in the
 
 ## Call request card
 
-Filled in by US-005 and US-006.
+The card both people see in the chat, drawn by the `the-starters-3-0` TalkJS
+theme from the card's custom data
+([contract](MESSAGES-CALL-REQUEST-CONTRACT.md#the-card)). The theme part is
+US-005; the buttons' handler is US-006 (filled in below by US-006).
+
+- **Status:** built in
+  [`talkjs-themes/the-starters-3-0/UserMessage.template`](../../talkjs-themes/the-starters-3-0/UserMessage.template)
+  from the owner-approved mockup, template lint clean. Not pushed to any
+  TalkJS app yet. It goes to the TalkJS **test-mode** app first (the one the
+  staging site uses), through the theme tools' test target; the live app is
+  not touched until the owner says so. The committed folder is the rollback.
+- **Where it shows:** `/messages` only. The profile modal theme
+  (`the-starters-3-0-profile`) has no card and shows the message text.
+
+### What each person sees
+
+The Starter sends the card, so the theme knows the viewer from `sender.isMe`.
+
+| Status | Brand | Starter |
+| --- | --- | --- |
+| `open` | "Call request", Call with the Starter, the time (your time), the call length, **Book this call**, **Decline**, Book by the closing time | "Call request sent", Call with the Brand, the time, the call length, Waiting for the Brand to book by the closing time |
+| `replaced` | Greyed. "Starter sent a new time below." | Greyed. "You sent a new time below." |
+| `cancelled` | Greyed. "Starter cancelled this request." | Greyed. "You cancelled this request." |
+| `declined` | Greyed. "You declined this time." | Greyed. "Brand declined this time." |
+| `expired` | Greyed. "Booking closed before you booked. Ask Starter for a new time." | Greyed. "Booking closed before Brand booked." |
+| `booked` | Green. "Call booked", Free Call · 30 min or Paid Call · 60 min from `callType`, the time, Confirmed | The same |
+
+"Starter" and "Brand" stand for the other person's name. Any other status,
+or a message without `type` `call_request`, stays a normal bubble with the
+message text. JP's status edits need no theme change.
+
+### Time and call length
+
+- **Time:** TalkJS's `date` filter is LiquidJS's. It reads the ISO string in
+  `startUtc` and takes an IANA zone as a second argument; without one it
+  prints UTC. The card uses `starterTz` for the Starter and `brandTz` for the
+  Brand, labelled "(your time)". If the page passes
+  `theme: { name, custom: { viewerTz } }` (the browser's own zone), the theme
+  uses that instead, for both people. `messages.js` does not pass it yet; that
+  matters for the Brand, because `brandTz` often falls back to the Starter's
+  zone (see [Data sources](#data-sources-the-brands-timezone-and-the-call-types)).
+- **Book by:** `closesUtc` in the same zone, with the day added when it is not
+  the call's day.
+- **Call length:** fixed per call type, Free Call 30 min and Paid Call 60 min
+  (`v3/free-call-settings.js`, `v3/paid-call-settings.js`, decision Q4). An
+  open card shows the types in `callTypes`; a booked card shows `callType`. No
+  contract field is needed.
+
+### Buttons
+
+| Button | TalkJS action | Parameters |
+| --- | --- | --- |
+| Book this call | `starters-call-request-book` | none |
+| Decline | `starters-call-request-decline` | none |
+
+Both are message actions. The controller reads the card from the event's
+message with the adapter's `fromMessageAction`, so the buttons carry no data.
+Until US-006 registers them, TalkJS drops the clicks silently.
+
+### What a theme cannot do
+
+- **Read the clock.** A card goes grey only when JP's backend edits its
+  status. An open card whose `closesUtc` has passed keeps its buttons; the
+  adapter answers `not_open`. Client mode never edits a card, so on staging
+  every card stays open.
+- **Tell who sent the card.** The theme's message has no origin field, so a
+  card forged from a browser looks real. JP's endpoints, which look up
+  `request_id`, are the guard (see the contract).
+- No action menu on a card, so nobody can delete or edit the message JP's
+  backend edits.
+
+### Checking it on staging
+
+After the test-app push (the orchestrator's step, with the TalkJS test key in
+HQ secrets):
+
+```sh
+node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --screenshot ~/.starters-staging-qa/screenshots/us-005
+```
+
+It serves this checkout's Messages code with the clone theme in the
+checker's Chrome only, runs the full check, and saves one PNG of each
+person's chat pane. The newest cards in the shared conversation are open
+(client mode), so the Brand's image should show Book this call and Decline
+and the Starter's the status only.
 
 ## PostHog events
 
