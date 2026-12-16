@@ -19,7 +19,8 @@
  *             file. "Switch calendar" (switch-google) does the same.
  *   Disconnect (Build Profile, disconnect-google) asks to confirm, removes the
  *             Google grant (grants/delete/v3 #1660), then saves the hours with
- *             #12047 so the platform calendar and Free call come back.
+ *             #12047 so the platform calendar and Free call come back, and
+ *             creates the Paid call again.
  *
  * Hours format (Jai 2026-11-09: several windows in one day):
  *   window 1        -> items.general {days, start, end, defaultDays}

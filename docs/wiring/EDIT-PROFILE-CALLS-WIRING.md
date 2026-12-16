@@ -9,23 +9,8 @@ Until go-live, the live `/starter-edit-profile` is not changed: it keeps `v3/fre
 `v3/paid-call-settings.js`. This module boots there only when the page loads the staff guard or carries the
 release marker (see "Release marker (go-live)").
 
-**Paid call across a calendar change (2026-12-15).** `grants/delete/v3` (#1660) also deletes the Paid call, and
-#12047 puts back only the Free call. Connect, Switch and Disconnect read the active Paid call
-(`starter/paid-call-settings/get/v3`) before the delete and create it again (`upsert/v3`, key
-`paid-call-calendar-transition:*`, `expected_revision: 0`) after #12047. A failed read stops before the delete.
-The terms
-(title, price, length) also stay in localStorage `starters-paid-call-keep:<member>` for up to one hour. They
-are cleared only when the Starter turns Paid off on this page, when this code has put the call back and read it
-again, after one hour, or when the delete is refused for active calls and this try read the terms from an active
-Paid call. A Paid save with Paid on replaces kept terms with the saved ones (same expiry). A Paid call that is
-already on when the page loads or the pop-up ends does not clear them, because the delete can still be running. So
-a Paid call turned off on another page or device within that hour can come back when Edit Profile opens in the
-first browser (accepted, 2026-12-16). So a timeout, a failed step or a closed pop-up is finished
-by the first tab, the next Edit Profile load or the next calendar change. A Stripe status older than 24 h is read
-again first (`stripe_connect/status/v3`), because fn 280 takes a Paid call with an old status off the public
-profile. A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off
-(signal `reason: 'paid-not-restored'` on `calendar-connected`). Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
-`edit-profile-calls.js` with the same tag: an older file on either side works but does not keep the Paid call.
+Connect, Switch and Disconnect keep the Paid call; the rules and the same-tag release requirement are in
+[Paid call across a calendar change](ONBOARDING-CALENDAR-WIRING.md#paid-call-across-a-calendar-change).
 
 ## Status
 
@@ -148,7 +133,7 @@ Paid row's Stripe reason links there through `/starter-dashboard#stripe` (item 8
 | Paid off | `paid-call-settings/disable/v3`, then a readback. |
 | Save button | Cancels the queued autosaves. Hours: when they changed since the last good save or the last save failed, the same #12047 save (an hours autosave already sending the latest hours is awaited, not sent again); invalid hours are not sent and the reason shows. Then the same Free and Paid saves (each reads back; an unchanged service is not written). "All changes saved." only when the hours and both rows end `saved`; a blocked, invalid or failed row gives "Some changes were not saved." One Save at a time; disabled until the load succeeds. |
 | Leave page | While an autosave is queued or a save runs, `beforeunload` asks the browser to confirm. |
-| Google | `grants/oauth/v3` (#1456) with `redirect_uri` = this page; the pop-up returns here and `calendar-google-connect.js` finishes it: `grants/add/v3` (#1457) first; only its "replace" refusal removes the current grant (`grants/delete/v3`) and adds again; then #12047. A Google account used by another Starter (403) changes nothing and shows that reason. |
+| Google | `grants/oauth/v3` (#1456) with `redirect_uri` = this page; the pop-up returns here and `calendar-google-connect.js` finishes it: `grants/add/v3` (#1457) first; only its "replace" refusal removes the current grant (`grants/delete/v3`) and adds again; then #12047, then the Paid call is put back ([rules](ONBOARDING-CALENDAR-WIRING.md#paid-call-across-a-calendar-change)). A Google account used by another Starter (403) changes nothing and shows that reason. |
 | Stripe | `api:KZf7nFnk` `stripe_connect/status/v3` and `start/v3` through `onboarding-v2-stripe.js`; it fires `starters:stripe-connect-state` on `document`, which this module reads. |
 
 One writer per action: hours, Free and Paid each run one request at a time. A change made during a save runs
@@ -200,7 +185,6 @@ Go-live prerequisites outside this repo:
   `offer_intro_call: false` before release.
 - #12047 must accept the kept dashboard item keys (for example `override-<timestamp>`) in `availability.items`.
 - Changes made while the page is still loading are replaced by the saved data.
-- Disconnect goes to the dashboard. A deep link to its calendar section does not exist yet.
 
 ## QA (staging, then production with the staff guard)
 

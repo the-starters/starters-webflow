@@ -4,24 +4,6 @@
 > onboarding). Jerico removed the calendar step from `/starter-onboarding-v2`; its Stripe step is now step 5.
 > The onboarding context below stays in the code for rollback only. See "Build Profile context".
 
-**Paid call across a calendar change (2026-12-15).** `grants/delete/v3` (#1660) also deletes the Paid call, and
-#12047 puts back only the Free call. Connect, Switch and Disconnect read the active Paid call
-(`starter/paid-call-settings/get/v3`) before the delete and create it again (`upsert/v3`, key
-`paid-call-calendar-transition:*`, `expected_revision: 0`) after #12047. A failed read stops before the delete.
-The terms
-(title, price, length) also stay in localStorage `starters-paid-call-keep:<member>` for up to one hour. They
-are cleared only when the Starter turns Paid off on this page, when this code has put the call back and read it
-again, after one hour, or when the delete is refused for active calls and this try read the terms from an active
-Paid call. A Paid save with Paid on replaces kept terms with the saved ones (same expiry). A Paid call that is
-already on when the page loads or the pop-up ends does not clear them, because the delete can still be running. So
-a Paid call turned off on another page or device within that hour can come back when Edit Profile opens in the
-first browser (accepted, 2026-12-16). So a timeout, a failed step or a closed pop-up is finished
-by the first tab, the next Edit Profile load or the next calendar change. A Stripe status older than 24 h is read
-again first (`stripe_connect/status/v3`), because fn 280 takes a Paid call with an old status off the public
-profile. A restore that fails twice keeps the new calendar and shows the Starter that the Paid call is off
-(signal `reason: 'paid-not-restored'` on `calendar-connected`). Deploy `calendar-google-connect.js`, `onboarding-calendar.js` and
-`edit-profile-calls.js` with the same tag: an older file on either side works but does not keep the Paid call.
-
 ## Build Profile context (JP 2026-11-12: 1a + 2a)
 
 - Pages: `/build-profile/consult-test`, `/build-profile/full-profile-test` (staff test, staff guard pinned);
@@ -58,7 +40,8 @@ profile. A restore that fails twice keeps the new calendar and shows the Starter
   - `[data-calls-step-action="disconnect-google"]` "Disconnect" checks the hours, asks to confirm, then
     `starter/get_by_memberstack/v3`, `grants/delete/v3` (#1660) for the current Google grant, then #12047
     with the hours, the Free switch and the Free description, so the platform calendar and the Free
-    call come back. #12047 runs once more if it fails. A 400 "resolve pending and upcoming calls"
+    call come back, and the Paid call is put back
+    ([rules](#paid-call-across-a-calendar-change)). #12047 runs once more if it fails. A 400 "resolve pending and upcoming calls"
     refusal shows "You have Requested or Confirmed calls on this calendar…" and keeps Google. The
     button shows its spinner (`data-opp-loading`) and its native button is disabled while it runs.
     The status is read again at the end.
@@ -68,6 +51,31 @@ profile. A restore that fails twice keeps the new calendar and shows the Starter
 - Scripts (page head, pinned, after the staff guard): `v3/profile-calls-step.js`,
   `v3/calendar-google-connect.js`, `v3/onboarding-calendar.js`, `v3/onboarding-v2-stripe.js` (after
   `profile-calls-step.js`).
+
+## Paid call across a calendar change
+
+Applies to Connect, Switch and Disconnect on Build Profile and Edit Profile. `grants/delete/v3` (#1660) also
+deletes the Paid call, and #12047 puts back only the Free call, so these scripts put the Paid call back.
+
+- Before the delete: read the active Paid call (`GET starter/paid-call-settings/get/v3`). If the read fails or
+  the call cannot be kept, nothing is deleted. A 404 (no Starter profile row yet) counts as no Paid call.
+- After #12047: when no Paid call is active, create it again with the same title, price and length
+  (`POST starter/paid-call-settings/upsert/v3`, `expected_revision: 0`, key `paid-call-calendar-transition:*`).
+  A Stripe status older than 24 h is read again first (`api:KZf7nFnk/stripe_connect/status/v3`), because the
+  server hides a Paid call with an old status from the public profile.
+- If that fails twice, the new calendar stays connected and the Starter sees that the Paid call is off. The
+  pop-up signal is then `calendar-connected` with `reason: 'paid-not-restored'`.
+- Kept terms: title, price and length stay in localStorage `starters-paid-call-keep:<member id>` for at most one
+  hour. After a timeout, a failed step or a closed pop-up, the first tab, the next Edit Profile load or the next
+  calendar change finishes the restore.
+- The terms are cleared only when the Starter turns Paid off in Edit Profile in this browser, when this code has put the call back
+  and read it again, after one hour, or when the delete is refused for active calls and this try read the terms
+  from an active Paid call. A Paid save with Paid on replaces kept terms with the saved ones (same expiry).
+- A Paid call that is already on does not clear the terms, because the delete can still be running. So a Paid
+  call turned off on another page or device within that hour can come back when Edit Profile opens in the first
+  browser (accepted).
+- Release `calendar-google-connect.js`, `onboarding-calendar.js` and `edit-profile-calls.js` with the same tag.
+  A mix with an older file works but may not keep the Paid call.
 
 ## Onboarding context (rollback only)
 
@@ -92,7 +100,7 @@ Do not pin `v3/calendar-google-connect.js` until the Xano allowlist for `grants/
 | --- | --- |
 | Calls editor | Onboarding context: hours + Google only. Call switches and the component Stripe card stay hidden. |
 | Next | Validates hours, `POST api:tCpV3oqd/onboarding/calendar/ensure-default/v3` (#12047, staff-gated) `{member_id, availability: {items}, in_timezone, offer_intro_call}`: platform calendar if no Google calendar, hours, Free scheduler config, and with `offer_intro_call` the Free call turned on server-side. Adds `free_description` (trimmed `[name="free-call-description"]` from the closest `[data-form="multistep"]` or `form`) only when the Free switch is on and the field is not empty; otherwise the key is left out and the server uses the stored description. Connect Google sends the same body. Then the click reaches the form flow. |
-| Connect Google | Reserves a pop-up in the click and saves first. `calendar-google-connect.js` posts `grants/oauth/v3` (#1456) with `redirect_uri` = this page (origin + path), writes localStorage `starters-google-connect-intent` = `{memberId, redirectUri, createdAt}`, and the pop-up opens Google. Google returns the pop-up to the same onboarding page; the first tab keeps its form state. The pop-up takes the Google return params (`code` or `grant_id`, see "Google return shapes" above) and `state` off the URL at load, accepts them only when `state` is the session member and the intent matches this member and page and is at most 15 minutes old, then: `starter/get_by_memberstack/v3`, then `grants/add/v3` (#1457) with the same redirect. For a hosted `grant_id` return the add runs first: a 403 "already connected to another Starter" stops with nothing removed, and any other refusal removes the current platform grant (`grants/delete/v3`) and adds once more. A `code` return (single-use) deletes the current grant first, then adds. Then `onboarding/calendar/ensure-default/v3` (#12047) with the stored items and timezone. If the add fails after a delete, #12047 runs again to put the platform calendar back; if only #12047 fails after the add, it is retried once. A cancel at Google writes nothing. The pop-up posts `{type: 'calendar-connected' \| 'calendar-connect-failed', memberId, reason?: 'taken' \| 'active-calls'}` on BroadcastChannel `starters-calendar-connect-return` (`reason: 'taken'` only for the other-Starter refusal, which the step shows as "This Google account is already connected to another Starter"; `reason: 'active-calls'` only for the `grants/delete/v3` 400 refusal while the current calendar has Requested or Confirmed calls, which the step shows as "You have Requested or Confirmed calls on your current calendar…") and closes on success (on failure it stays open with the message). The step ignores other members and re-reads `starter/get_by_memberstack/v3` (also on focus and when the pop-up closes; a new click replaces the previous watcher). The dashboard deep link `/starter-dashboard?onboarding_calendar=connect-google` is no longer used by onboarding but stays in the dashboard for now. |
+| Connect Google | Reserves a pop-up in the click and saves first. `calendar-google-connect.js` posts `grants/oauth/v3` (#1456) with `redirect_uri` = this page (origin + path), writes localStorage `starters-google-connect-intent` = `{memberId, redirectUri, createdAt}`, and the pop-up opens Google. Google returns the pop-up to the same onboarding page; the first tab keeps its form state. The pop-up takes the Google return params (`code` or `grant_id`, see "Google return shapes" above) and `state` off the URL at load, accepts them only when `state` is the session member and the intent matches this member and page and is at most 15 minutes old, then: `starter/get_by_memberstack/v3`, then `grants/add/v3` (#1457) with the same redirect. For a hosted `grant_id` return the add runs first: a 403 "already connected to another Starter" stops with nothing removed, and any other refusal removes the current platform grant (`grants/delete/v3`) and adds once more. A `code` return (single-use) deletes the current grant first, then adds. Then `onboarding/calendar/ensure-default/v3` (#12047) with the stored items and timezone. If the add fails after a delete, #12047 runs again to put the platform calendar back; if only #12047 fails after the add, it is retried once. A cancel at Google writes nothing. The pop-up posts `{type: 'calendar-connected' \| 'calendar-connect-failed', memberId, reason?: 'taken' \| 'active-calls' \| 'paid-not-restored'}` on BroadcastChannel `starters-calendar-connect-return` (`reason: 'taken'` only for the other-Starter refusal, which the step shows as "This Google account is already connected to another Starter"; `reason: 'active-calls'` only for the `grants/delete/v3` 400 refusal while the current calendar has Requested or Confirmed calls, which the step shows as "You have Requested or Confirmed calls on your current calendar…"; `reason: 'paid-not-restored'` only on `calendar-connected`, see [Paid call across a calendar change](#paid-call-across-a-calendar-change)) and closes on success (on failure or `paid-not-restored` it stays open with the message). The step ignores other members and re-reads `starter/get_by_memberstack/v3` (also on focus and when the pop-up closes; a new click replaces the previous watcher). The dashboard deep link `/starter-dashboard?onboarding_calendar=connect-google` is no longer used by onboarding but stays in the dashboard for now. |
 | Status | Google connected = `availability.manager === 'calendar'` with a grant. |
 
 ## Hours format (Jai: several windows in one day)
