@@ -38,7 +38,8 @@ screen per missing item, availability first, then Stripe:
 Each event also has `platform: v3`. Only the first opening per page load is tracked, with at most one `closed`.
 
 - `scroll_only: true` means the click did not start Stripe; it only closed the dialog and scrolled to the card.
-  `stripe_card_state` gives the cause: `loading`, `no_start` (for example in review or in error) or `no_card`.
+  `stripe_card_state` gives the cause: `loading`, `no_start` (for example in error) or `no_card` (for example in
+  review, when the dashboard hides the card).
 - A Starter who follows the Calls link, reloads or closes the tab leaves the page, so no `closed` event is sent.
   After a Calls link opened in a new tab, or the browser Back button, the dialog can still be open; closing it then
   sends `dismissed`.
