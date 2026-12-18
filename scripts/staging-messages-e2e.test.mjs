@@ -3688,6 +3688,15 @@ test('e2e 1: the chooser opened, showed on the page and was closed again', () =>
     [buttonsValue(opened), { ok: true, stillOpen: true }, 'the chooser is still open after closing it'],
   ];
   for (const [after, close, reason] of cases) assert.deepEqual(evaluateCardButtonsChooser(after, close), fail(name, reason), reason);
+  // The page's Schedule a call button says why the chooser stayed shut.
+  const shut = buttonsValue({ ...opened, last: { action: 'book', result: 'ok', handled: false, chooser: 'unavailable' }, note: 'Booking couldn’t open for this Starter right now.' });
+  const said = 'the chooser did not open: Booking couldn’t open for this Starter right now.';
+  const why = [
+    [{ shown: true, greyed: true }, `${said} (Schedule a call is greyed: the test Starter takes no calls, so there is nothing to book)`],
+    [{ shown: false, greyed: false }, `${said} (Schedule a call is hidden: the test Starter's call availability could not be confirmed)`],
+    [{ shown: true, greyed: false }, said],
+  ];
+  for (const [schedule, reason] of why) assert.deepEqual(evaluateCardButtonsChooser({ ...shut, schedule }, closed), fail(name, reason), reason);
 });
 
 test('e2e 2: Decline asks first, then calls adapter.decline once; client mode shows the goes-live note', () => {
@@ -3726,12 +3735,18 @@ test('e2e 2 presses Decline only when the checker\'s recorder is the one decline
 });
 
 // A stand-in Brand page for the four --card-buttons page functions.
-function brandButtonsPage({ origin = STAGING_ORIGIN, inFrame = false, api = undefined, modals = {}, closes = true, confirm = 'present' } = {}) {
+function brandButtonsPage({ origin = STAGING_ORIGIN, inFrame = false, api = undefined, modals = {}, closes = true, confirm = 'present', schedule = 'none' } = {}) {
   const listeners = {};
   const closed = [];
   const resets = [];
   const clicks = [];
   const popup = { popup: true };
+  // The page's Schedule a call button: none, shown, greyed or hidden.
+  const scheduleButton = { getAttribute: (name) => (name === 'aria-disabled' && schedule === 'greyed' ? 'true' : null) };
+  const scheduleWrapper = schedule === 'none' ? null : {
+    hasAttribute: (name) => name === 'data-messages-call-hidden' && schedule === 'hidden',
+    querySelector: (selector) => (selector === '[data-messages-call-trigger] button' ? scheduleButton : null),
+  };
   const list = {};
   for (const [modal, open] of Object.entries(modals)) {
     list[modal] = { el: { open }, close() { closed.push(modal); if (closes) this.el.open = false; } };
@@ -3746,6 +3761,7 @@ function brandButtonsPage({ origin = STAGING_ORIGIN, inFrame = false, api = unde
     document: {
       querySelector(selector) {
         if (selector === '[popup-booking]') return popup;
+        if (selector === '[booking-button-wrapper]') return scheduleWrapper;
         if (selector === '[data-starters-call-request-actions] [data-starters-call-request-decline-confirm]') return target;
         return null;
       },
@@ -3799,9 +3815,15 @@ test('pageCardButtons reads the module\'s snapshot, the recorded events, the ope
     snapshot,
     events: [{ type: CARD_BOOK_EVENT, requestId: 'req_c', startUtc: true, callTypes: 1, defaultPrevented: false }],
     chooser: { 'popup-booking-main': true, 'popup-booking': false, 'popup-stripe-card': false },
+    schedule: { shown: false, greyed: false },
     notOpenText: NOT_OPEN_TEXT,
     notConnectedText: NOT_CONNECTED_TEXT,
   });
+  // The Schedule a call button's state, read the way messages-calls.js sets it.
+  const scheduleOf = (schedule) => brandButtonsPage({ schedule }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS).schedule;
+  assert.deepEqual(scheduleOf('shown'), { shown: true, greyed: false });
+  assert.deepEqual(scheduleOf('greyed'), { shown: true, greyed: true });
+  assert.deepEqual(scheduleOf('hidden'), { shown: false, greyed: false });
   const missing = brandButtonsPage().call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS);
   assert.deepEqual([missing.apiPresent, missing.snapshot, missing.events], [false, null, []]);
   const throwing = brandButtonsPage({ api: { snapshot() { throw new Error('boom'); } } }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS);

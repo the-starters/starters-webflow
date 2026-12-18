@@ -1824,7 +1824,14 @@ export function evaluateCardButtonsChooser(after, closed) {
   const last = after && after.snapshot && after.snapshot.last;
   if (!last || last.action !== 'book') return fail(name, 'the press did not reach the card buttons');
   if (last.handled) return fail(name, 'a booking flow took the event, so the chooser was not needed');
-  if (last.chooser !== 'opened') return fail(name, after.snapshot.note ? `the chooser did not open: ${after.snapshot.note}` : 'the chooser did not open');
+  if (last.chooser !== 'opened') {
+    const schedule = after.schedule || null;
+    const why = !schedule ? ''
+      : schedule.greyed ? ' (Schedule a call is greyed: the test Starter takes no calls, so there is nothing to book)'
+        : !schedule.shown ? ' (Schedule a call is hidden: the test Starter\'s call availability could not be confirmed)'
+          : '';
+    return fail(name, (after.snapshot.note ? `the chooser did not open: ${after.snapshot.note}` : 'the chooser did not open') + why);
+  }
   if (!chooserOpenIn(after)) return fail(name, 'the module says it opened, but no booking modal is open on the page');
   if (!closed || closed.ok !== true) return fail(name, 'the chooser could not be closed again');
   if (closed.stillOpen) return fail(name, 'the chooser is still open after closing it');
@@ -2663,12 +2670,22 @@ export function pageCardButtons(origin, key, modals) {
   }
   const reasons = (window.StartersCallRequestAdapter && window.StartersCallRequestAdapter.REASONS) || {};
   const events = Object.prototype.hasOwnProperty.call(window, key) && Array.isArray(window[key]) ? window[key].slice() : [];
+  // The page's Schedule a call button (v3/messages-calls.js): hidden when the
+  // Starter's call availability could not be confirmed, greyed when the
+  // Starter takes no calls. Says why the chooser stayed shut.
+  const wrapper = document.querySelector('[booking-button-wrapper]');
+  const scheduleButton = wrapper && wrapper.querySelector('[data-messages-call-trigger] button');
+  const schedule = {
+    shown: Boolean(wrapper && !wrapper.hasAttribute('data-messages-call-hidden')),
+    greyed: Boolean(scheduleButton && scheduleButton.getAttribute('aria-disabled') === 'true'),
+  };
   return {
     onStaging: true,
     apiPresent: Boolean(api),
     snapshot: snapshot ? JSON.parse(JSON.stringify(snapshot)) : null,
     events: JSON.parse(JSON.stringify(events)),
     chooser,
+    schedule,
     notOpenText: String(reasons.not_open || ''),
     notConnectedText: String(reasons.backend_not_connected || ''),
   };
