@@ -905,7 +905,9 @@ JP's notice rule may differ. Any other status, a card without `startUtc`,
 `starterTz` or `brandTz`, or a message without `type` `call_request`, stays a
 normal bubble with the message text. JP's status edits need no theme change.
 
-Width: 300px on desktop, 272px at 644px and below (the Figma mobile frames).
+Width: the Brand's cards are 300px (Ready to book `11183:1807`); the
+Starter's are 272px, as in Starter frames E `11182:1926` and F `11182:1971`
+(G `11191:2163` draws no card). At 644px and below every card is 272px.
 
 ### What the Figma frames show that the card leaves out
 

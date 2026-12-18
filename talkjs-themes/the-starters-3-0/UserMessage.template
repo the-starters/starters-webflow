@@ -638,6 +638,14 @@ override some properties for avatars showing/hiding
     margin-right: 0.50rem;
     margin-left: auto;
 }
+/* Width follows the Figma frames: the Brand's cards are 300px (Ready to book
+   11183:1807 and the other Brand-side frames), and every Starter frame that
+   draws a card draws it 272px (E 11182:1926, F 11182:1971; G 11191:2163 shows
+   no card). The Starter is always the sender, so the Starter's view is the
+   by-me row. */
+.by-me .call-card {
+    width: 272px;
+}
 .by-other.previous-same .call-card {
     margin-left: 2.5rem;
 }
@@ -812,8 +820,8 @@ override some properties for avatars showing/hiding
     color: #fff;
 }
 
-/* The Starter frames are drawn in a phone-width chat, where the card is
-   272px wide. */
+/* On narrow screens every card takes the Starter frames' 272px, so the
+   Brand's 300px card fits a phone too. */
 @media screen and (max-width: 644px) {
     .call-card {
         width: 272px;

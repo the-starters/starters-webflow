@@ -423,8 +423,10 @@ the date and fade the date and time. "2 hours" appears only when the card's
 own `closesUtc` is exactly 2 hours before `startUtc`; otherwise the copy reads
 "Booking closed before the call", because JP's notice rule may differ.
 
-Desktop width is 300px (the Figma Brand card); at 644px and below it is 272px
-(the Figma mobile frames).
+Width follows the frames: the Brand's cards are 300px (Ready to book
+`11183:1807`) and the Starter's are 272px (E `11182:1926`, F `11182:1971`;
+G `11191:2163` draws no card). The Starter always sends the card, so the
+272px rule is on the `by-me` row. At 644px and below every card is 272px.
 
 ### What the Figma frames show that the card leaves out
 

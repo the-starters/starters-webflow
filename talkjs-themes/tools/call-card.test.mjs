@@ -36,6 +36,23 @@ test('each card icon is the exact Figma SVG file, as a data URL at its own root 
   assert.equal(style.slice(style.indexOf('>') + 1, style.lastIndexOf('</style>')).includes('<'), false);
 });
 
+function cssRules(selector) {
+  const rules = [];
+  for (let at = TEMPLATE.indexOf(`\n${selector} {`); at !== -1; at = TEMPLATE.indexOf(`\n${selector} {`, at + 1)) {
+    rules.push(TEMPLATE.slice(at + 1, TEMPLATE.indexOf('}', at) + 1));
+  }
+  return rules.join('\n');
+}
+
+test('card width follows the Figma frames: Brand 300px, Starter (sender) 272px', () => {
+  // Brand frames (Ready to book 11183:1807) draw the card 300px; the Starter
+  // frames that draw a card (E 11182:1926, F 11182:1971) draw it 272px. The
+  // Starter always sends the card, so the Starter's view is the by-me row.
+  assert.match(cssRule('.call-card'), /\n    width: 300px;/);
+  assert.match(cssRules('.by-me .call-card'), /\n    width: 272px;/);
+  assert.doesNotMatch(cssRules('.by-other .call-card'), /width:/);
+});
+
 test('the card raises only the two contract actions, with no parameters, on the Brand\'s open card', () => {
   const actions = [...TEMPLATE.matchAll(/action="([^"]+)"/g)].map((m) => m[1]);
   const card = actions.filter((a) => a.startsWith('starters-call-request'));
