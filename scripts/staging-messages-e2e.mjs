@@ -367,8 +367,10 @@ const USAGE = [
   '                                     staging\'s TalkJS app draws the card with the default the-starters-3-0 theme',
   '  --theme <name>                     with --local-code: the served messages.js uses this TalkJS theme (a clone such',
   '                                     as the-starters-3-0-qa); checker only, the checkout is not changed',
-  '  --screenshot <dir>                 with the full check or --call-request-row: after each role\'s checks, save a',
-  '                                     PNG of its chat pane into <dir> (outside git); prints file names only',
+  '  --screenshot <dir>                 with the full check, --call-request-row or --card-buttons: after each role\'s',
+  '                                     checks, save a PNG of its chat pane into <dir> (outside git); with',
+  '                                     --card-buttons also the Brand\'s notes and Decline dialog as they show;',
+  '                                     prints file names only',
   '  --screenshot-height <px>           with --screenshot: a tab 1280 x <px> (600 to 2400, default 900), with the chat',
   '                                     pane stretched to its bottom in this tab only, so older messages fit',
   'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
@@ -470,7 +472,11 @@ const ROLE_FLAGS = Object.freeze({ '--sign-in': 'sign-in', '--forget-sessions': 
 // The modes --local-code may go with: the ones that open signed-in /messages.
 const LOCAL_CODE_MODES = Object.freeze(['full', 'call-request-row', 'send-suggested-request', 'card-buttons']);
 // The modes --screenshot may go with: the ones that send nothing.
-const SCREENSHOT_MODES = Object.freeze(['full', 'call-request-row']);
+const SCREENSHOT_MODES = Object.freeze(['full', 'call-request-row', 'card-buttons']);
+// What a screenshot shows: the chat pane after a role's checks, or (with
+// --card-buttons) the Brand's pane while a card note or the Decline dialog
+// is up.
+export const SCREENSHOT_MOMENTS = Object.freeze(['chat', 'not-open-note', 'book-note', 'decline-confirm', 'decline-note']);
 // Flags that take a value (`--flag <value>` or `--flag=<value>`). The value is
 // never echoed in an error: it may be something typed by mistake.
 const VALUE_FLAGS = Object.freeze({ '--theme': 'theme', '--screenshot': 'screenshot', '--screenshot-height': 'screenshotHeight' });
@@ -545,7 +551,7 @@ export function parseArgs(argv) {
   if (expectThursday && mode !== 'read-time') throw new Error('use --expect-thursday-5pm only with --read-time');
   if (localCode && !LOCAL_CODE_MODES.includes(mode)) throw new Error('use --local-code only with the full check, --call-request-row, --send-suggested-request or --card-buttons');
   if ('theme' in values && !localCode) throw new Error('use --theme only with --local-code');
-  if ('screenshot' in values && !SCREENSHOT_MODES.includes(mode)) throw new Error('use --screenshot only with the full check or --call-request-row');
+  if ('screenshot' in values && !SCREENSHOT_MODES.includes(mode)) throw new Error('use --screenshot only with the full check, --call-request-row or --card-buttons');
   if ('screenshotHeight' in values && !('screenshot' in values)) throw new Error('use --screenshot-height only with --screenshot');
   if (expectThursday) return { mode, expect: 'thursday-5pm' };
   if (Object.values(ROLE_FLAGS).includes(mode)) return { mode, roles };
@@ -1341,10 +1347,20 @@ export function checkScreenshotDir(value, { cwd = process.cwd(), home = homedir(
 // "starter-chat.20261216-101500.png" (UTC). Dots between the parts keep every
 // run of letters, digits and dashes short, so the printed name is never
 // mistaken for a token by sanitize().
-export function screenshotFileName(role, date = new Date()) {
+export function screenshotFileName(role, date = new Date(), moment = 'chat') {
   if (!ROLES.includes(role)) throw new Error('unknown role');
+  if (!SCREENSHOT_MOMENTS.includes(moment)) throw new Error('unknown screenshot moment');
   const iso = date.toISOString();
-  return `${role}-chat.${iso.slice(0, 10).replace(/-/g, '')}-${iso.slice(11, 19).replace(/:/g, '')}.png`;
+  return `${role}-${moment}.${iso.slice(0, 10).replace(/-/g, '')}-${iso.slice(11, 19).replace(/:/g, '')}.png`;
+}
+
+// A --card-buttons capture of the Brand's pane while a note or the Decline
+// dialog shows. The PASS line names the file only.
+export const momentCheckName = (moment) => `brand: screenshot of the ${moment.replace(/-/g, ' ')} saved`;
+export function evaluateMomentScreenshot(moment, saved) {
+  const name = momentCheckName(moment);
+  if (!saved || typeof saved.file !== 'string' || !saved.file) return fail(name, (saved && saved.reason) || 'no screenshot was taken');
+  return { ...pass(name), detail: saved.file };
 }
 
 // The DevTools capture clip for the chat pane's box ({ x, y, width, height }
@@ -3901,7 +3917,7 @@ export function pageStretchChatPane(origin, selector, viewportHeight) {
 // TalkJS lays out a taller chat and older messages fit. Returns { file, paneHeight }
 // with the file name only, or { reason } with a fixed reason that never names
 // the folder.
-async function saveChatPaneScreenshot(cdp, page, role, dir, height = null) {
+async function saveChatPaneScreenshot(cdp, page, role, dir, height = null, moment = 'chat') {
   let clip;
   let paneHeight = null;
   try {
@@ -3923,7 +3939,7 @@ async function saveChatPaneScreenshot(cdp, page, role, dir, height = null) {
     return { reason: `Chrome did not capture the pane (${errorReason(error)})` };
   }
   if (typeof data !== 'string' || !data) return { reason: 'Chrome returned no image' };
-  const file = screenshotFileName(role);
+  const file = screenshotFileName(role, new Date(), moment);
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeFile(join(dir, file), Buffer.from(data, 'base64'), { mode: 0o600, flag: 'wx' });
@@ -4042,11 +4058,17 @@ async function windowListenerCount(cdp, page, type) {
 // without anything picked, and Decline is confirmed only in client mode,
 // where the adapter writes nothing. e2e 3 runs on a card whose booking has
 // closed; e2e 1 and 2 need an open card and say "not decided" without one.
-async function runCardButtons(cdp, page, selectedId, instrumentation, report) {
+async function runCardButtons(cdp, page, selectedId, instrumentation, report, shots = null) {
   const done = new Set();
   const say = (result) => {
     done.add(result.slot || result.name);
     report(result);
+  };
+  // With --screenshot: the Brand's pane while a note or the dialog is up
+  // (a note stays 12 s; the capture settles 2.5 s). Never a check of its own.
+  const shoot = async (moment, showing) => {
+    if (!shots || !showing) return;
+    report(evaluateMomentScreenshot(moment, await saveChatPaneScreenshot(cdp, page, 'brand', shots.dir, null, moment)));
   };
   const notRun = (reason) => {
     for (const name of CARD_BUTTONS_CHECKS) if (!done.has(name)) say(fail(name, reason));
@@ -4081,6 +4103,7 @@ async function runCardButtons(cdp, page, selectedId, instrumentation, report) {
         (value) => Boolean(value && value.snapshot && value.snapshot.counts && before && before.snapshot && value.snapshot.counts.book > before.snapshot.counts.book && value.snapshot.last && value.snapshot.last.action === 'book'),
         { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 500 });
       say(withWait(evaluateCardButtonsNotOpen(before, after.value), after.timedOut));
+      await shoot('not-open-note', Boolean(after.value && after.value.snapshot && after.value.snapshot.note));
     }
   }
 
@@ -4100,6 +4123,9 @@ async function runCardButtons(cdp, page, selectedId, instrumentation, report) {
       (value) => Boolean(value && value.snapshot && value.snapshot.last && value.snapshot.last.action === 'book' && value.snapshot.last.chooser && beforeBook && beforeBook.snapshot && value.snapshot.counts.book > beforeBook.snapshot.counts.book),
       { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 500 });
     say(withWait(evaluateCardButtonsBookEvent(beforeBook, afterBook.value, target.card.requestId), afterBook.timedOut));
+    // The chooser stayed shut and a note says so (nothing opened to close).
+    const bookNote = Boolean(afterBook.value && afterBook.value.snapshot && afterBook.value.snapshot.note && !chooserOpenIn(afterBook.value));
+    await shoot('book-note', bookNote);
     // Close whatever opened, before anything else, and never press inside it.
     const closed = await callInPage(cdp, page, pageCloseChooser, [STAGING_ORIGIN, CHOOSER_MODALS]).catch(() => null);
     say(withWait(evaluateCardButtonsChooser(afterBook.value, closed), afterBook.timedOut));
@@ -4121,11 +4147,13 @@ async function runCardButtons(cdp, page, selectedId, instrumentation, report) {
   if (!asked.value || !asked.value.snapshot || asked.value.snapshot.dialog !== 'decline') {
     return say(withWait(evaluateCardButtonsDecline(asked.value, null, beforeDecline, target.card.requestId), asked.timedOut));
   }
+  await shoot('decline-confirm', true);
   const confirm = await callInPage(cdp, page, pageDeclineConfirm, [STAGING_ORIGIN, DECLINE_CONFIRM_KEY]).catch(() => null);
   if (!confirm || confirm.ok !== true) return notRun(`the Decline confirm could not be pressed${confirm && confirm.reason ? ` (${reasonCode(confirm.reason)})` : ''}`);
   const afterDecline = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
     (value) => Boolean(value && value.snapshot && value.snapshot.last && value.snapshot.last.action === 'decline'), { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 500 });
   say(withWait(evaluateCardButtonsDecline(asked.value, afterDecline.value, beforeDecline, target.card.requestId), afterDecline.timedOut));
+  await shoot('decline-note', Boolean(afterDecline.value && afterDecline.value.snapshot && afterDecline.value.snapshot.note));
   return undefined;
 }
 
@@ -4244,7 +4272,7 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       }
       if (buttons && role === 'brand' && !outcome.skipped) {
         if (!outcome.selectedId) failRest(role, 'not run: the shared conversation was not selected');
-        else await runCardButtons(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role));
+        else await runCardButtons(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role), screenshot);
       }
       // Last, after every check for this role, so the capture cannot disturb one.
       if (screenshot && !outcome.skipped) {
@@ -4421,7 +4449,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     } else if (args.mode === 'send-suggested-request') {
       await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: true }, theme: args.theme || null });
     } else if (args.mode === 'card-buttons') {
-      await runFull(env, report, sensitive, { localCode: args.localCode === true, buttons: true, theme: args.theme || null });
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, buttons: true, theme: args.theme || null, screenshotDir: args.screenshotDir || null, screenshotHeight: args.screenshotHeight || null });
     } else {
       await runFull(env, report, sensitive, { localCode: args.localCode === true, theme: args.theme || null, screenshotDir: args.screenshotDir || null, screenshotHeight: args.screenshotHeight || null });
     }

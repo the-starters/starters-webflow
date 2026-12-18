@@ -173,6 +173,8 @@ import {
   checkScreenshotDir,
   evaluateLocalCodeTheme,
   evaluateScreenshot,
+  evaluateMomentScreenshot,
+  SCREENSHOT_MOMENTS,
   pageChatPaneBox,
   screenshotClip,
   screenshotFileName,
@@ -3256,12 +3258,13 @@ test('parseArgs: --theme goes with --local-code only, once, and takes a theme na
   }
 });
 
-test('parseArgs: --screenshot goes with the full check and the row check only, once', () => {
+test('parseArgs: --screenshot goes with the full check, the row check and the card buttons only, once', () => {
   assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots' });
   assert.deepEqual(parseArgs(['--local-code', '--theme', 'the-starters-3-0-qa', '--screenshot=~/shots']), { mode: 'full', localCode: true, theme: 'the-starters-3-0-qa', screenshotDir: '~/shots' });
   assert.deepEqual(parseArgs(['--call-request-row', '--screenshot', '/tmp/shots']), { mode: 'call-request-row', screenshotDir: '/tmp/shots' });
-  for (const other of ['--send-test-card', '--seed-thursday-5pm', '--send-suggested-request', '--read-time', '--smoke', '--canary-only', '--card-buttons']) {
-    assert.throws(() => parseArgs([other, '--screenshot', '/tmp/shots']), /use --screenshot only with the full check or --call-request-row/, other);
+  assert.deepEqual(parseArgs(['--local-code', '--card-buttons', '--screenshot', '/tmp/shots']), { mode: 'card-buttons', localCode: true, screenshotDir: '/tmp/shots' });
+  for (const other of ['--send-test-card', '--seed-thursday-5pm', '--send-suggested-request', '--read-time', '--smoke', '--canary-only']) {
+    assert.throws(() => parseArgs([other, '--screenshot', '/tmp/shots']), /use --screenshot only with the full check, --call-request-row or --card-buttons/, other);
   }
   assert.throws(() => parseArgs(['--screenshot']), /--screenshot needs a value/);
   assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot', '/b']), /use --screenshot once/);
@@ -3295,6 +3298,14 @@ test('--screenshot names files by role and UTC time, and prints the file name on
   assert.equal(screenshotFileName('starter', when), 'starter-chat.20261216-101507.png');
   assert.equal(screenshotFileName('brand', when), 'brand-chat.20261216-101507.png');
   assert.throws(() => screenshotFileName('admin', when), /unknown role/);
+  // --card-buttons names the moment: a note or the Decline dialog on the Brand's pane.
+  assert.deepEqual([...SCREENSHOT_MOMENTS], ['chat', 'not-open-note', 'book-note', 'decline-confirm', 'decline-note']);
+  assert.equal(screenshotFileName('brand', when, 'decline-confirm'), 'brand-decline-confirm.20261216-101507.png');
+  assert.equal(screenshotFileName('brand', when, 'chat'), screenshotFileName('brand', when));
+  assert.throws(() => screenshotFileName('brand', when, '../x'), /unknown screenshot moment/);
+  assert.deepEqual(evaluateMomentScreenshot('decline-confirm', { file: 'brand-decline-confirm.20261216-101507.png' }), { ...pass('brand: screenshot of the decline confirm saved'), detail: 'brand-decline-confirm.20261216-101507.png' });
+  assert.deepEqual(evaluateMomentScreenshot('book-note', { reason: 'Chrome returned no image' }), fail('brand: screenshot of the book note saved', 'Chrome returned no image'));
+  assert.equal(formatLine(evaluateMomentScreenshot('not-open-note', { file: screenshotFileName('brand', when, 'not-open-note') })).includes('[token]'), false);
   const saved = evaluateScreenshot('brand', { file: 'brand-chat.20261216-101507.png' });
   assert.deepEqual(saved, { ...pass(CHECKS.screenshot('brand')), detail: 'brand-chat.20261216-101507.png' });
   // The name survives the output redaction as it is.
