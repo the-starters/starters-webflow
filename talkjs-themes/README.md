@@ -364,6 +364,11 @@ compiled, and the rollback path must not grow a new way to fail. A gate wired
 into only one push path would not close this trap; it cost two debugging rounds
 before the lint existed.
 
+The same lint also refuses a `date` format with a directive outside its known
+list (`DATE_DIRECTIVES`: `%a %b %d %H %M %m %p %Y`). TalkJS prints a directive
+it does not know as written, with no error; see "Date directives" below. Add a
+directive to the list only after it has rendered on the test app.
+
 ### Reserve the avatar column with margin, never with row padding
 
 `max-width` on a bubble is a percentage, and it resolves against the message
@@ -395,11 +400,16 @@ Until the controller handles them, TalkJS drops both actions silently.
 - **Who sees what.** The Starter always sends the card, so `sender.isMe` is
   the Starter. Only the Brand gets the two buttons, and only on an open card.
   The Starter sees the status; Change and Cancel are in the row (US-004).
-- **Time.** TalkJS's `date` filter is LiquidJS's: it reads the ISO string in
-  `startUtc` and takes an IANA zone as a second argument
-  (`date: '%a, %-e %b · %-l:%M %p', tz`). Without one it prints UTC. The card
-  uses `starterTz` for the Starter and `brandTz` for the Brand, or
-  `theme.custom.viewerTz` when the page passes it.
+- **Time.** TalkJS's `date` filter reads the ISO string in `startUtc` and
+  takes an IANA zone as a second argument (`date: '%H', tz`). Without one it
+  prints UTC. The card uses `starterTz` for the Starter and `brandTz` for the
+  Brand, or `theme.custom.viewerTz` when the page passes it.
+- **Date directives.** TalkJS's filter does not know the no-padding flag:
+  `%-e` and `%-l` rendered as written on the test app. A directive it does not
+  know is printed as is, with no error. The card uses only `%a %b %d %H %M %p`
+  and `%Y-%m-%d`, and strips the leading zero with `plus: 0` (day) and
+  `plus: 11 | modulo: 12 | plus: 1` (12-hour clock), so it reads
+  "Thu, 17 Dec · 5:00 PM". Check any new directive on the test app first.
 - **No clock.** A template cannot read the time, so a card goes grey only when
   JP's backend edits its status (`expire` and the others).
 - **No action menu** on a card, so nobody can delete or edit the message that

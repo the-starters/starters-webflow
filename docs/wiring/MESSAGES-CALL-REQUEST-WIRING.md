@@ -902,6 +902,10 @@ status edits need no theme change.
   uses that instead, for both people. `messages.js` does not pass it yet; that
   matters for the Brand, because `brandTz` often falls back to the Starter's
   zone (see [Data sources](#data-sources-the-brands-timezone-and-the-call-types)).
+- **Format:** "Thu, 17 Dec · 5:00 PM". TalkJS's filter does not support the
+  no-padding flag (`%-e`, `%-l` rendered as written on the test app on
+  2026-12-18), so the card builds the day and hour from `%d` and `%H` with
+  number filters; see the themes README, "Date directives".
 - **Book by:** `closesUtc` in the same zone, with the day added when it is not
   the call's day.
 - **Call length:** fixed per call type, Free Call 30 min and Paid Call 60 min

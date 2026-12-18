@@ -98,11 +98,30 @@ Renders a message sent by a user.
         <div t:if="{{ isCallRequest }}" class="call-card {{ crDead | then: 'dead' }} {{ crStatus == 'booked' | then: 'done' }}">
             <t:set crOwnTz="{{ sender.isMe | then: custom.starterTz | else: custom.brandTz }}"/>
             <t:set crTz="{{ theme.custom.viewerTz | default: crOwnTz }}"/>
-            <t:set crWhen="{{ custom.startUtc | date: '%a, %-e %b · %-l:%M %p', crTz }}"/>
+            <!-- "Thu, 17 Dec · 5:00 PM". TalkJS's date filter prints a
+                 directive it does not know as written, and it does not know
+                 the no-padding flag (a dash after the percent sign), so the
+                 day and the hour are built from directives it does know: the
+                 day is %d made a number with plus 0 (05 becomes 5), and the
+                 12-hour clock is %H plus 11, modulo 12, plus 1 (00 becomes 12,
+                 17 becomes 5). Only %a, %b, %d, %H, %M, %p and %Y-%m-%d are
+                 used: %Y %m %d %H %M are in TalkJS's own date example, and
+                 %a %b %M %p rendered on the TalkJS test app. -->
+            <t:set crStartWeekday="{{ custom.startUtc | date: '%a', crTz }}"/>
+            <t:set crStartDate="{{ custom.startUtc | date: '%d', crTz | plus: 0 }}"/>
+            <t:set crStartMonth="{{ custom.startUtc | date: '%b', crTz }}"/>
+            <t:set crStartHour="{{ custom.startUtc | date: '%H', crTz | plus: 11 | modulo: 12 | plus: 1 }}"/>
+            <t:set crStartMinute="{{ custom.startUtc | date: '%M %p', crTz }}"/>
+            <t:set crWhen="{{ crStartWeekday | append: ', ' | append: crStartDate | append: ' ' | append: crStartMonth | append: ' · ' | append: crStartHour | append: ':' | append: crStartMinute }}"/>
             <t:set crStartDay="{{ custom.startUtc | date: '%Y-%m-%d', crTz }}"/>
             <t:set crClosesDay="{{ custom.closesUtc | date: '%Y-%m-%d', crTz }}"/>
-            <t:set crClosesTime="{{ custom.closesUtc | date: '%-l:%M %p', crTz }}"/>
-            <t:set crClosesDayTime="{{ custom.closesUtc | date: '%a, %-e %b · %-l:%M %p', crTz }}"/>
+            <t:set crClosesWeekday="{{ custom.closesUtc | date: '%a', crTz }}"/>
+            <t:set crClosesDate="{{ custom.closesUtc | date: '%d', crTz | plus: 0 }}"/>
+            <t:set crClosesMonth="{{ custom.closesUtc | date: '%b', crTz }}"/>
+            <t:set crClosesHour="{{ custom.closesUtc | date: '%H', crTz | plus: 11 | modulo: 12 | plus: 1 }}"/>
+            <t:set crClosesMinute="{{ custom.closesUtc | date: '%M %p', crTz }}"/>
+            <t:set crClosesTime="{{ crClosesHour | append: ':' | append: crClosesMinute }}"/>
+            <t:set crClosesDayTime="{{ crClosesWeekday | append: ', ' | append: crClosesDate | append: ' ' | append: crClosesMonth | append: ' · ' | append: crClosesTime }}"/>
             <t:set crBookBy="{{ crClosesDay == crStartDay | then: crClosesTime | else: crClosesDayTime }}"/>
             <!-- The other person's name: the sender for the Brand, the one
                  other participant for the Starter. -->
