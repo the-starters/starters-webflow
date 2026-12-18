@@ -1386,7 +1386,72 @@ test('the panel page wears the Figma tokens: 64 px row, silver top line, sunny-m
   assert.ok(style.includes('.crt-row.sug .wrap{background:#434B43}'))
   assert.ok(style.includes('.crt-row .wrap.ok{background:#81D187}'))
   assert.ok(style.includes('.crt-row .btn.primary{background:#1E211E;color:#fff}'))
-  assert.ok(style.includes('@media (max-width:420px){.crt-row{padding:8px 12px}.crt-row .wrap.clock{width:32px;height:32px}.crt-row .full{display:none}.crt-row .short{display:inline}}'))
+  // A phone shows E with Change alone (Figma E), so the time reads in full.
+  assert.ok(style.includes('@media (max-width:420px){.crt-row{padding:8px 12px}.crt-row .wrap.clock{width:32px;height:32px}.crt-row .full{display:none}.crt-row .short{display:inline}.crt-row .btn.cancel{display:none}}'))
+  // Small buttons are Figma's 30 px with the 1.25 px border inside.
+  assert.ok(style.includes('.crt-row .btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 10.75px;border:1.25px solid #1E211E;'))
+  const panel = runPanel(panelUrl('nonce-x'))
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'sent', label: THURSDAY_LABEL } })
+  assert.match(panel.row.innerHTML, /<button type="button" class="btn outline cancel" data-a="cancel">Cancel<\/button>/)
+})
+
+test('QA: Figma button and tip sizes (30 px small buttons, 46 / 42 px Send, a 138 px tip)', async () => {
+  const p = await overlayPage()
+  const css = p.doc.head.children[0].textContent
+  const L = '[' + LAYER_ATTRIBUTE + ']'
+  assert.ok(css.includes(L + ' .scr-link{display:inline-flex;align-items:center;justify-content:center;height:30px;padding:0 10.75px;border:1.25px solid #1E211E;'))
+  assert.ok(css.includes(L + ' .scr-tip-ok{width:100%;height:30px;padding:0 10.75px;border:1.25px solid #EFFBA8;'))
+  assert.ok(css.includes(L + ' .scr-send{display:flex;align-items:center;justify-content:center;width:100%;height:46px;padding:0 18.75px;'))
+  assert.ok(css.includes(L + '.scr-narrow .scr-send{height:42px;padding:0 14.75px}'))
+  // Tip 11184:1850: 14 + 28 + 6 + 40 + 6 + 30 + 14 = 138, with no extra margin on Got it.
+  assert.ok(css.includes('padding:14px 16px;display:flex;flex-direction:column;gap:6px;'))
+  assert.ok(css.includes(L + ' .scr-tip-title{display:flex;align-items:center;gap:8px;height:28px;font-size:14px;font-weight:600;line-height:24px}'))
+  assert.ok(css.includes(L + ' .scr-tip-new{padding:4px 6px;border-radius:3px;background:#fff;color:#1E211E;font-size:12px;font-weight:700;line-height:20px}'))
+  assert.ok(css.includes(L + ' .scr-tip-body{font-size:12px;line-height:20px;color:#fff}'))
+  assert.doesNotMatch(css, /scr-tip-ok\{[^}]*margin/)
+})
+
+test('QA: on a phone Cancel lives in the Change sheet; it confirms, then cancels through the adapter', async () => {
+  const friday = '2026-12-18T09:00:00.000Z'
+  const p = await overlayPage({
+    messages: [cardMessage('c1', friday, NOW - 1000)],
+    adapterOptions: { mode: 'server' },
+    serverFetch: async () => json(200, { request: { request_id: 'req_c1', status: 'cancelled', start_utc: friday, closes_utc: '2026-12-18T07:00:00.000Z', starter_tz: TZ, brand_tz: TZ, call_types: ['free'] } }),
+  })
+  // The row's own Cancel is the one a phone hides.
+  assert.equal(rowButton(p, 'cancel').getAttribute('class'), 'btn outline cancel')
+  rowButton(p, 'change').click()
+  await settle()
+  assert.equal(p.controller.snapshot().dialog, 'change')
+  const link = p.container.querySelector('[data-a="cancel-request"]')
+  assert.equal(link.textContent, 'Cancel this request')
+  link.click()
+  // The same confirm step as the row's Cancel.
+  assert.equal(p.controller.snapshot().dialog, 'cancel')
+  p.container.querySelector('[data-starters-call-request-cancel]').click()
+  await settle()
+  assert.equal(p.controller.snapshot().dialog, '')
+  assert.equal(p.controller.snapshot().view.mode, 'default')
+  assert.equal(p.calls.sends.length, 0)
+
+  // A new request's sheet has no Cancel.
+  const fresh = await overlayPage()
+  rowButton(fresh, 'open-picker').click()
+  await settle()
+  assert.equal(fresh.container.querySelector('[data-a="cancel-request"]'), null)
+})
+
+test('QA: in client mode the Change sheet\'s Cancel shows the adapter\'s reason, and nothing is sent', async () => {
+  const friday = '2026-12-18T09:00:00.000Z'
+  const p = await overlayPage({ messages: [cardMessage('c1', friday, NOW - 1000)] })
+  rowButton(p, 'change').click()
+  await settle()
+  p.container.querySelector('[data-a="cancel-request"]').click()
+  p.container.querySelector('[data-starters-call-request-cancel]').click()
+  await settle()
+  assert.ok(p.container.textContent.includes(adapterApi.REASONS.backend_not_connected))
+  assert.equal(p.controller.snapshot().view.mode, 'sent')
+  assert.equal(p.calls.sends.length, 0)
 })
 
 test('G: a booked call keeps its row until the call is over, by call type', () => {

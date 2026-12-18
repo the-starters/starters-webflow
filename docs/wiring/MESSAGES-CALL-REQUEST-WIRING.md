@@ -702,7 +702,11 @@ Send call request, then Send to the Brand.
     request** ("Send" on a phone, as Figma draws it) and the x to dismiss.
   - **E** the open request: silver icon box with the clock, "Request sent"
     over the time, **Change**, and **Cancel** (kept on the row, see
-    [Figma pieces left out](#figma-pieces-left-out)).
+    [Figma pieces left out](#figma-pieces-left-out)). On a phone (420 px
+    and under) the row shows Change alone, as Figma E does, so the time
+    reads in full; the Change sheet then carries **Cancel this request**,
+    which opens the same confirm step and `adapter.cancel`. The Change sheet
+    has that link on every screen size.
   - **G** a booked call: lime icon box with the calendar tick, "Call booked ·
     Free Call" (or Paid Call, from the card's `callType`) over the time, no
     buttons. It shows while the newest `booked` card from this Starter has
@@ -750,7 +754,7 @@ Send call request, then Send to the Brand.
 
 | Figma | Why it is left out | What would add it |
 | --- | --- | --- |
-| E: Cancel moves to the card ("Cancel request") and the row keeps only Change | The adapter's client-mode `cancel` answers `backend_not_connected` and writes nothing, so a card button would be a second Cancel that does nothing; it also needs a theme push and a message action for the Starter's card | JP's cancel endpoint (server mode), then a `starters-call-request-cancel` card action handled by this row |
+| E: Cancel moves to the card ("Cancel request") and the row keeps only Change | The adapter's client-mode `cancel` answers `backend_not_connected` and writes nothing, so a card button would be a second Cancel that does nothing; it also needs a theme push and a message action for the Starter's card. Cancel stays on the row on desktop and moves into the Change sheet on a phone | JP's cancel endpoint (server mode), then a `starters-call-request-cancel` card action handled by this row |
 | C: the second sentence "We check it for clashes before the brand books." | Nothing checks a calendar before the Brand books today | JP's booking check |
 | D: "Clashes with Team sync, 4:30 to 5:30 PM", the free-time chips and "Checking your calendar" | No source of the Starter's busy times. The only read is `scheduler/get_availability/v3` (the dashboard's bookable-slots preview), which answers bookable slots after the 24-hour notice and inside the Starter's hours, so any requested time outside those would read as a clash | A busy-times read for the Starter's calendar (Nylas free/busy) from JP |
 | Desktop picker "Free on your calendar" (sky strip) | The same calendar check | The same |

@@ -531,7 +531,9 @@
     // A: "Agreed on a time?" and the small outline button. Figma's leading is
     // 1; 1.3 keeps the "g" from being cut by the ellipsis' overflow clip.
     '.crt-row .ask{flex:1 1 auto;min-width:0;font-size:16px;font-weight:500;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-    '.crt-row .btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 12px;border:1.25px solid #1E211E;border-radius:4px;font-size:13px;font-weight:500;line-height:.9;white-space:nowrap}' +
+    // Figma's small button is 30 px with its 1.25 px border inside: fixed
+    // height, and 12 px sides less the border.
+    '.crt-row .btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 10.75px;border:1.25px solid #1E211E;border-radius:4px;font-size:13px;font-weight:500;line-height:.9;white-space:nowrap}' +
     '.crt-row .btn.primary{background:#1E211E;color:#fff}' +
     '.crt-row .btn.primary:hover{background:#404040;border-color:#404040}' +
     '.crt-row .btn.outline{background:transparent;color:#1E211E}' +
@@ -548,7 +550,9 @@
     '.crt-row .x{flex:none;width:32px;height:32px;border-radius:4px;display:flex;align-items:center;justify-content:center}' +
     '.crt-row .short{display:none}' +
     // Mobile (11181:1651): 12 px sides, the 32 px clock box, and "Send" to fit.
-    '@media (max-width:420px){.crt-row{padding:8px 12px}.crt-row .wrap.clock{width:32px;height:32px}.crt-row .full{display:none}.crt-row .short{display:inline}}'
+    // Request sent shows only Change, as Figma E does, so the time reads in
+    // full; Cancel is in the Change sheet there.
+    '@media (max-width:420px){.crt-row{padding:8px 12px}.crt-row .wrap.clock{width:32px;height:32px}.crt-row .full{display:none}.crt-row .short{display:inline}.crt-row .btn.cancel{display:none}}'
 
   /**
    * The panel page's script. Serialized into the data: URL, so it must not
@@ -589,7 +593,7 @@
       } else if (view.mode === 'sent') {
         row.innerHTML = '<span class="wrap clock">' + icon('clock20') + '</span>' + info('Request sent', view.label) +
           '<button type="button" class="btn outline" data-a="change">Change</button>' +
-          '<button type="button" class="btn outline" data-a="cancel">Cancel</button>'
+          '<button type="button" class="btn outline cancel" data-a="cancel">Cancel</button>'
       } else if (view.mode === 'booked') {
         row.innerHTML = '<span class="wrap ok">' + icon('calok20') + '</span>' +
           info(KINDS[view.callType] ? 'Call booked · ' + KINDS[view.callType] : 'Call booked', view.label)
@@ -672,13 +676,14 @@
     L + ' .scr-tz{display:flex;align-items:center;gap:8px;font-size:13px;line-height:1.7;color:#434B43}' +
     L + ' .scr-tz b{font-size:12px;font-weight:700;color:#1E211E}' +
     L + ' .scr-strip{display:flex;flex-direction:column;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:4px;background:#EEE;font-size:14px;line-height:1.7;color:#1E211E}' +
-    L + ' .scr-link{display:inline-flex;align-items:center;justify-content:center;padding:9px 12px;border:1.25px solid #1E211E;border-radius:4px;background:#1E211E;color:#fff;font-size:13px;font-weight:500;line-height:.9;text-decoration:none;white-space:nowrap;cursor:pointer}' +
+    L + ' .scr-link{display:inline-flex;align-items:center;justify-content:center;height:30px;padding:0 10.75px;border:1.25px solid #1E211E;border-radius:4px;background:#1E211E;color:#fff;font-size:13px;font-weight:500;line-height:.9;text-decoration:none;white-space:nowrap;cursor:pointer}' +
     L + ' .scr-note{padding:10px 12px;border-radius:4px;background:#EEE;font-size:13px;font-weight:500;line-height:1.7;color:#DD5555}' +
     L + ' .scr-note.info{padding:0;background:transparent;font-weight:400;color:#434B43}' +
     L + ' .scr-help,' + L + ' .scr-text{font-size:12px;line-height:1.7;color:#434B43}' +
     L + ' .scr-text{font-size:14px}' +
     L + ' .scr-tz[hidden],' + L + ' .scr-strip[hidden],' + L + ' .scr-note[hidden],' + L + ' .scr-help[hidden]{display:none}' +
-    L + ' .scr-send{display:flex;align-items:center;justify-content:center;width:100%;padding:16px 20px;border:1.25px solid #1E211E;border-radius:4px;background:#1E211E;color:#fff;font-size:14px;font-weight:700;line-height:1;letter-spacing:.28px;text-transform:uppercase;cursor:pointer}' +
+    // Figma's default button: 46 px (42 on a phone) with the border inside.
+    L + ' .scr-send{display:flex;align-items:center;justify-content:center;width:100%;height:46px;padding:0 18.75px;border:1.25px solid #1E211E;border-radius:4px;background:#1E211E;color:#fff;font-size:14px;font-weight:700;line-height:1;letter-spacing:.28px;text-transform:uppercase;cursor:pointer}' +
     L + ' .scr-send:hover{background:#404040;border-color:#404040}' +
     L + ' .scr-send:disabled{background:#E4E4E4;border-color:#E4E4E4;color:#CCCDCC;cursor:default}' +
     L + ' .scr-actions{display:flex;gap:8px}' +
@@ -686,17 +691,21 @@
     L + ' .scr-actions .scr-send.light:hover{background:#1E211E;color:#fff}' +
     // First-time tip 11184:1818: olive, 12 px in from the chat column, above the row.
     L + ' .scr-tip{position:absolute;right:max(12px,calc(62% - 428px));bottom:172px;width:416px;max-width:calc(100% - 24px);background:#434B43;color:#fff;border-radius:4px;padding:14px 16px;display:flex;flex-direction:column;gap:6px;pointer-events:auto}' +
-    L + ' .scr-tip-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;line-height:1.7}' +
-    L + ' .scr-tip-new{padding:4px 6px;border-radius:3px;background:#fff;color:#1E211E;font-size:12px;font-weight:700;line-height:1.7}' +
-    L + ' .scr-tip-body{font-size:12px;line-height:1.7;color:#fff}' +
-    L + ' .scr-tip-ok{width:100%;margin-top:6px;padding:9px 12px;border:1.25px solid #EFFBA8;border-radius:4px;background:#EFFBA8;color:#1E211E;font-size:13px;font-weight:500;line-height:.9;cursor:pointer}' +
+    // 11184:1850 is 138 px: 14 + title 28 + 6 + two 20 px lines + 6 + Got it 30 + 14.
+    L + ' .scr-tip-title{display:flex;align-items:center;gap:8px;height:28px;font-size:14px;font-weight:600;line-height:24px}' +
+    L + ' .scr-tip-new{padding:4px 6px;border-radius:3px;background:#fff;color:#1E211E;font-size:12px;font-weight:700;line-height:20px}' +
+    L + ' .scr-tip-body{font-size:12px;line-height:20px;color:#fff}' +
+    L + ' .scr-tip-ok{width:100%;height:30px;padding:0 10.75px;border:1.25px solid #EFFBA8;border-radius:4px;background:#EFFBA8;color:#1E211E;font-size:13px;font-weight:500;line-height:.9;cursor:pointer}' +
+    // The Change sheet's way to Cancel (the only one on a phone, where the
+    // row shows Change alone).
+    L + ' .scr-sub{align-self:center;padding:4px 8px;border:0;background:transparent;color:#434B43;font-size:13px;font-weight:500;line-height:1.7;text-decoration:underline;cursor:pointer}' +
     // One column (mobile 11181:1651): full-width row, the picker as a bottom
     // sheet over a dark scrim, the tip at full width.
     L + '.scr-narrow .crt-row.scr-overlay-row{left:0;right:0;bottom:88px;width:auto;max-width:none;border-width:2px 0 0;border-radius:0;box-shadow:none}' +
     L + '.scr-narrow .scr-scrim{background:rgba(0,0,0,.45)}' +
     L + '.scr-narrow .scr-box{left:0;right:0;bottom:0;width:auto;max-width:none;border:0;border-radius:20px 20px 0 0;padding:10px 16px 24px;box-shadow:none}' +
     L + '.scr-narrow .scr-grab{display:block}' +
-    L + '.scr-narrow .scr-send{padding:14px 16px}' +
+    L + '.scr-narrow .scr-send{height:42px;padding:0 14.75px}' +
     L + '.scr-narrow .scr-tip{left:12px;right:12px;width:auto;max-width:none}'
 
   /* ------------------------------ the controller ------------------------------ */
@@ -1213,6 +1222,10 @@
         render()
       } else if (action === 'close') {
         closeDialog()
+      } else if (action === 'cancel-request') {
+        // From the Change sheet: the same confirm-then-adapter.cancel as the
+        // row's Cancel.
+        onRowAction('cancel')
       } else if (action === 'connect-calendar' && dialog) {
         // The link opens the dashboard in a new tab; the picker keeps its
         // time and reads the call settings again when this tab is back.
@@ -1239,7 +1252,7 @@
         row.appendChild(h('span', { class: 'wrap clock' }, [ico('clock20')]))
         row.appendChild(info('Request sent', view.label))
         row.appendChild(h('button', { type: 'button', class: 'btn outline', 'data-a': 'change', text: 'Change' }))
-        row.appendChild(h('button', { type: 'button', class: 'btn outline', 'data-a': 'cancel', text: 'Cancel' }))
+        row.appendChild(h('button', { type: 'button', class: 'btn outline cancel', 'data-a': 'cancel', text: 'Cancel' }))
       } else if (view.mode === 'booked') {
         row.appendChild(h('span', { class: 'wrap ok' }, [ico('calok20')]))
         row.appendChild(info(CALL_TYPE_NAMES[view.callType] ? 'Call booked · ' + CALL_TYPE_NAMES[view.callType] : 'Call booked', view.label))
@@ -1412,6 +1425,7 @@
         note,
         help,
         send,
+        kind === 'change' ? h('button', { type: 'button', class: 'scr-sub', 'data-a': 'cancel-request', text: 'Cancel this request' }) : null,
       ])
       if (!openDialog(box, kind === 'change' ? 'change' : 'picker')) return
       const picker = dialog
