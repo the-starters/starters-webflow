@@ -26,6 +26,14 @@ test('the card uses no no-padding flag (TalkJS printed %-e and %-l as written)',
   assert.equal(card.includes('%-'), false);
 });
 
+test('the card passes no timezone to the date filter (TalkJS ignores it and uses the device zone)', () => {
+  const card = readFileSync(join(REPO_THEMES_DIR, 'the-starters-3-0', 'UserMessage.template'), 'utf8');
+  const calls = card.match(/\|\s*date:\s*'[^']*'[^|}]*/g) || [];
+  assert.ok(calls.length >= 14, `found ${calls.length} date calls`);
+  for (const call of calls) assert.doesNotMatch(call, /'\s*,/, call);
+  assert.equal(/starterTz\s*\||brandTz\s*\||viewerTz/.test(card), false);
+});
+
 test('a date directive TalkJS is not known to support is a lint problem, with its line', (t) => {
   const dir = themeWith(t, {
     'UserMessage.template':

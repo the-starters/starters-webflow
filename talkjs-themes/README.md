@@ -401,9 +401,13 @@ Until the controller handles them, TalkJS drops both actions silently.
   the Starter. Only the Brand gets the two buttons, and only on an open card.
   The Starter sees the status; Change and Cancel are in the row (US-004).
 - **Time.** TalkJS's `date` filter reads the ISO string in `startUtc` and
-  takes an IANA zone as a second argument (`date: '%H', tz`). Without one it
-  prints UTC. The card uses `starterTz` for the Starter and `brandTz` for the
-  Brand, or `theme.custom.viewerTz` when the page passes it.
+  formats it in the viewer's own device timezone. It ignores a timezone
+  argument, so the card passes none. Proven on the test app on 2026-12-18: the
+  same card read 5:00 PM (book by 3:00 PM) in a browser set to Asia/Dubai and
+  8:00 AM (book by 6:00 AM) in one set to America/New_York, and a card whose
+  `brandTz` was America/New_York still showed Dubai time in the Dubai browser.
+  So "(your time)" is true for both people, and the card's `starterTz` and
+  `brandTz` never change what it shows.
 - **Date directives.** TalkJS's filter does not know the no-padding flag:
   `%-e` and `%-l` rendered as written on the test app. A directive it does not
   know is printed as is, with no error. The card uses only `%a %b %d %H %M %p`
@@ -419,11 +423,10 @@ Until the controller handles them, TalkJS drops both actions silently.
   A card forged by the Brand shows the buttons to the Starter, so the
   controller (US-006) must create the adapter with the viewer's `role`, which
   answers `not_allowed` to the wrong person's click.
-- **Bad timezones.** The theme cannot check that `starterTz` or `brandTz` is a
-  real IANA zone. LiquidJS's `date` filter throws on an unknown zone, and what
-  TalkJS shows then is not documented: render a card with a bad zone on the
-  test app before the live promote. Passing `theme.custom.viewerTz` from the
-  page (US-006) takes the card's zones out of the date filter entirely.
+- **Timezones on the card.** `starterTz` and `brandTz` only take part in the
+  completeness check (a card without them stays a plain bubble, as the
+  adapter's `parseCard` refuses it). They never reach the date filter, so a
+  forged or invalid zone cannot break the card's time.
 - The profile modal theme (`the-starters-3-0-profile/`) has no card; it shows
   the message text.
 

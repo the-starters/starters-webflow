@@ -764,7 +764,9 @@ members' own messages: system messages and `call_request` cards do not count.
   with no zone named in the Starter's zone.
   This is an open issue for the owner and JP: storing the Brand's browser
   timezone (for example at sign-in) would let read-time read the Brand's
-  "5pm" in the Brand's zone and the card show the Brand's time.
+  "5pm" in the Brand's zone and the picker show the Brand's real time. The
+  card is not affected: it shows each person's own device time (see
+  [Time and call length](#time-and-call-length)).
 
 ### Never
 
@@ -894,20 +896,26 @@ status edits need no theme change.
 
 ### Time and call length
 
-- **Time:** TalkJS's `date` filter is LiquidJS's. It reads the ISO string in
-  `startUtc` and takes an IANA zone as a second argument; without one it
-  prints UTC. The card uses `starterTz` for the Starter and `brandTz` for the
-  Brand, labelled "(your time)". If the page passes
-  `theme: { name, custom: { viewerTz } }` (the browser's own zone), the theme
-  uses that instead, for both people. `messages.js` does not pass it yet; that
-  matters for the Brand, because `brandTz` often falls back to the Starter's
-  zone (see [Data sources](#data-sources-the-brands-timezone-and-the-call-types)).
+- **Time:** each person sees the time in their own device timezone, labelled
+  "(your time)", which is accurate for both. TalkJS's `date` filter reads the
+  ISO string in `startUtc` and formats it in the viewer's browser timezone; it
+  ignores a timezone argument, so the card passes none. Proven on the TalkJS
+  test app on 2026-12-18 with the staging check's Chrome: in Asia/Dubai both
+  people saw the Thursday card as "Thu, 17 Dec · 5:00 PM" (book by 3:00 PM),
+  and the US-002 card, whose `brandTz` is America/New_York, also showed Dubai
+  time to the Brand; with `TZ=America/New_York` the Brand saw
+  "Thu, 17 Dec · 8:00 AM" (book by 6:00 AM), the same 13:00 UTC.
+- **The Brand's timezone gap** (no source for `brandTz`; see
+  [Data sources](#data-sources-the-brands-timezone-and-the-call-types)) no
+  longer affects the card, and US-006 does not need to pass a `viewerTz` for
+  it. It still affects the picker's "Brand sees" line and how read-time reads
+  a Brand's "5pm".
 - **Format:** "Thu, 17 Dec · 5:00 PM". TalkJS's filter does not support the
   no-padding flag (`%-e`, `%-l` rendered as written on the test app on
   2026-12-18), so the card builds the day and hour from `%d` and `%H` with
   number filters; see the themes README, "Date directives".
-- **Book by:** `closesUtc` in the same zone, with the day added when it is not
-  the call's day.
+- **Book by:** `closesUtc` in the viewer's zone too, with the day added when
+  it is not the call's day.
 - **Call length:** fixed per call type, Free Call 30 min and Paid Call 60 min
   (`v3/free-call-settings.js`, `v3/paid-call-settings.js`, decision Q4). An
   open card shows the types in `callTypes`; a booked card shows `callType`. No
@@ -936,11 +944,12 @@ Until US-006 registers them, TalkJS drops the clicks silently.
   shows Book this call and Decline to the Starter, so US-006 must create the
   adapter with the viewer's `role`, which answers `not_allowed` to the
   Starter's click.
-- **Check a timezone.** A forged card can carry a zone that is not a real
-  IANA zone, and LiquidJS's `date` filter throws on one. What TalkJS shows
-  then is not documented, so render such a card on the test app before the
-  live promote. Once `messages.js` passes `viewerTz`, the card's zones no
-  longer reach the date filter.
+- **Check a timezone.** The theme cannot tell a real IANA zone from a forged
+  one. It no longer needs to: `starterTz` and `brandTz` only take part in the
+  completeness check (a card without them stays a plain bubble, as the
+  adapter's `parseCard` refuses it) and never reach the date filter, so an
+  invalid zone on a forged card cannot break the card's time. This closes the
+  review finding about such a zone reaching the filter.
 - No action menu on a card, so nobody can delete or edit the message JP's
   backend edits.
 

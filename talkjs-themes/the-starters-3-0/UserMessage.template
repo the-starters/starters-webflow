@@ -73,12 +73,14 @@ Renders a message sent by a user.
              The Starter sees the status only; their Change and Cancel live in
              the row above the message field (US-004).
 
-             Time: TalkJS formats dates with the LiquidJS date filter, which
-             reads an ISO string and takes an IANA timezone as its second
-             argument, and uses UTC without one. The viewer's zone is the card's
-             starterTz for the Starter and brandTz for the Brand; when the page
-             passes theme custom data viewerTz (the browser's own zone), that
-             wins.
+             Time: TalkJS's date filter reads the ISO string in startUtc and
+             formats it in the viewer's own device timezone. It ignores a
+             timezone argument, so none is passed: on the TalkJS test app the
+             same card read 5:00 PM in a browser set to Asia/Dubai and 8:00 AM
+             in one set to America/New_York (2026-12-18). So "(your time)" is
+             true for both people, and the card's starterTz and brandTz never
+             reach the filter; they are only part of the completeness check
+             below.
 
              Expired: a template has no clock, so a card turns grey only when
              JP's backend edits its status. An open card whose closesUtc has
@@ -89,15 +91,13 @@ Renders a message sent by a user.
 
              An unknown status, no call_request type, or a card without its
              start time or either timezone falls back to the plain bubble below,
-             which shows the message text. The adapter refuses such a card too,
-             and an empty timezone must never reach the date filter. -->
+             which shows the message text. This mirrors the adapter's parseCard,
+             which refuses such a card too. -->
         <t:set crStatus="{{ custom.status }}"/>
         <t:set crDead="{{ crStatus == 'replaced' or crStatus == 'cancelled' or crStatus == 'declined' or crStatus == 'expired' }}"/>
         <t:set crKnownStatus="{{ crStatus == 'open' or crStatus == 'booked' or crDead }}"/>
         <t:set isCallRequest="{{ custom.type == 'call_request' and crKnownStatus and custom.startUtc and custom.starterTz and custom.brandTz }}"/>
         <div t:if="{{ isCallRequest }}" class="call-card {{ crDead | then: 'dead' }} {{ crStatus == 'booked' | then: 'done' }}">
-            <t:set crOwnTz="{{ sender.isMe | then: custom.starterTz | else: custom.brandTz }}"/>
-            <t:set crTz="{{ theme.custom.viewerTz | default: crOwnTz }}"/>
             <!-- "Thu, 17 Dec · 5:00 PM". TalkJS's date filter prints a
                  directive it does not know as written, and it does not know
                  the no-padding flag (a dash after the percent sign), so the
@@ -107,19 +107,19 @@ Renders a message sent by a user.
                  17 becomes 5). Only %a, %b, %d, %H, %M, %p and %Y-%m-%d are
                  used: %Y %m %d %H %M are in TalkJS's own date example, and
                  %a %b %M %p rendered on the TalkJS test app. -->
-            <t:set crStartWeekday="{{ custom.startUtc | date: '%a', crTz }}"/>
-            <t:set crStartDate="{{ custom.startUtc | date: '%d', crTz | plus: 0 }}"/>
-            <t:set crStartMonth="{{ custom.startUtc | date: '%b', crTz }}"/>
-            <t:set crStartHour="{{ custom.startUtc | date: '%H', crTz | plus: 11 | modulo: 12 | plus: 1 }}"/>
-            <t:set crStartMinute="{{ custom.startUtc | date: '%M %p', crTz }}"/>
+            <t:set crStartWeekday="{{ custom.startUtc | date: '%a' }}"/>
+            <t:set crStartDate="{{ custom.startUtc | date: '%d' | plus: 0 }}"/>
+            <t:set crStartMonth="{{ custom.startUtc | date: '%b' }}"/>
+            <t:set crStartHour="{{ custom.startUtc | date: '%H' | plus: 11 | modulo: 12 | plus: 1 }}"/>
+            <t:set crStartMinute="{{ custom.startUtc | date: '%M %p' }}"/>
             <t:set crWhen="{{ crStartWeekday | append: ', ' | append: crStartDate | append: ' ' | append: crStartMonth | append: ' · ' | append: crStartHour | append: ':' | append: crStartMinute }}"/>
-            <t:set crStartDay="{{ custom.startUtc | date: '%Y-%m-%d', crTz }}"/>
-            <t:set crClosesDay="{{ custom.closesUtc | date: '%Y-%m-%d', crTz }}"/>
-            <t:set crClosesWeekday="{{ custom.closesUtc | date: '%a', crTz }}"/>
-            <t:set crClosesDate="{{ custom.closesUtc | date: '%d', crTz | plus: 0 }}"/>
-            <t:set crClosesMonth="{{ custom.closesUtc | date: '%b', crTz }}"/>
-            <t:set crClosesHour="{{ custom.closesUtc | date: '%H', crTz | plus: 11 | modulo: 12 | plus: 1 }}"/>
-            <t:set crClosesMinute="{{ custom.closesUtc | date: '%M %p', crTz }}"/>
+            <t:set crStartDay="{{ custom.startUtc | date: '%Y-%m-%d' }}"/>
+            <t:set crClosesDay="{{ custom.closesUtc | date: '%Y-%m-%d' }}"/>
+            <t:set crClosesWeekday="{{ custom.closesUtc | date: '%a' }}"/>
+            <t:set crClosesDate="{{ custom.closesUtc | date: '%d' | plus: 0 }}"/>
+            <t:set crClosesMonth="{{ custom.closesUtc | date: '%b' }}"/>
+            <t:set crClosesHour="{{ custom.closesUtc | date: '%H' | plus: 11 | modulo: 12 | plus: 1 }}"/>
+            <t:set crClosesMinute="{{ custom.closesUtc | date: '%M %p' }}"/>
             <t:set crClosesTime="{{ crClosesHour | append: ':' | append: crClosesMinute }}"/>
             <t:set crClosesDayTime="{{ crClosesWeekday | append: ', ' | append: crClosesDate | append: ' ' | append: crClosesMonth | append: ' · ' | append: crClosesTime }}"/>
             <t:set crBookBy="{{ crClosesDay == crStartDay | then: crClosesTime | else: crClosesDayTime }}"/>
