@@ -411,3 +411,107 @@ test('no release marker: staff still get the -test Edit Profile link (staff prev
   assert.equal(await createGate(page.win).run(), 'opened')
   assert.equal(page.go.attrs.href, EDIT_PROFILE_CALLS)
 })
+
+// PostHog events (2026-12-16).
+function withEvents(page) {
+  const events = []
+  page.win.posthog = { capture: (name, properties, options) => events.push({ name, properties, options }) }
+  return { ...page, events }
+}
+
+const stripeOnly = () => readiness({ stripe_connect_linked: false })
+
+test('events: opened, then clicked with scroll_only false when the click starts Stripe, then one closed', async () => {
+  const page = withEvents(withScreens(makePage({ ready: stripeOnly() })))
+  await createGate(page.win).run()
+  page.goStripe.click()
+  page.modalClosed(page.dlg)
+  page.modalClosed(page.dlg)
+  assert.deepEqual(page.events.map((e) => e.name), ['v3_setup_popup_opened', 'v3_setup_popup_clicked', 'v3_setup_popup_closed'])
+  assert.deepEqual(page.events[0].properties, { platform: 'v3', step: 'stripe' })
+  assert.deepEqual(page.events[1].properties, { platform: 'v3', step: 'stripe', action: 'go-stripe', scroll_only: false, stripe_card_state: 'start' })
+  assert.deepEqual(page.events[2].properties, { platform: 'v3', step: 'stripe', close_reason: 'button' })
+})
+
+test('events: a scroll-only click says so and gives the card state', async () => {
+  for (const state of ['loading', 'no_start', 'no_card']) {
+    const page = withEvents(withScreens(makePage({ ready: stripeOnly() })))
+    page.startVisible.hidden = true
+    if (state === 'loading') {
+      const loading = new El({ 'data-stripe-connect-element': 'loading' })
+      loading.parent = page.stripeCard
+      page.stripeCard.children.push(loading)
+    }
+    if (state === 'no_card') page.body.children = []
+    await createGate(page.win).run()
+    page.goStripe.click()
+    assert.deepEqual(page.events[1].properties, { platform: 'v3', step: 'stripe', action: 'go-stripe', scroll_only: true, stripe_card_state: state })
+    page.modalClosed(page.dlg)
+    assert.equal(page.events.filter((e) => e.name === 'v3_setup_popup_closed').length, 1)
+  }
+})
+
+test('events: closing without a click is dismissed, and another modal closing is ignored', async () => {
+  const page = withEvents(withScreens(makePage({ ready: readiness({ availability_configured: false, stripe_connect_linked: false }) })))
+  await createGate(page.win).run()
+  page.modalClosed(new El())
+  assert.equal(page.events.length, 1)
+  page.modalClosed(page.dlg)
+  assert.deepEqual(page.events[0].properties, { platform: 'v3', step: 'availability' })
+  assert.equal(page.events[1].properties.close_reason, 'dismissed')
+})
+
+test('events: the Calls link sends clicked at once and still navigates', async () => {
+  const page = withEvents(withScreens(makePage({ ready: readiness({ availability_configured: false }) })))
+  await createGate(page.win).run()
+  assert.equal(page.goCalendar.click().defaultPrevented, false)
+  assert.deepEqual(page.events[1].properties, { platform: 'v3', step: 'availability', action: 'go-calendar' })
+  assert.deepEqual(page.events[1].options, { send_instantly: true, transport: 'sendBeacon' })
+})
+
+test('events: nothing is sent when the dialog does not open', async () => {
+  for (const options of [{ ready: readiness() }, { staff: false, ready: stripeOnly() }, { modal: false, ready: stripeOnly() }]) {
+    const page = withEvents(withScreens(makePage(options)))
+    await createGate(page.win).run()
+    assert.deepEqual(page.events, [])
+  }
+})
+
+test('events: a PostHog that throws never stops Stripe from starting or the dialog from closing', async () => {
+  const page = withScreens(makePage({ ready: stripeOnly() }))
+  page.win.posthog = { capture() { throw new Error('blocked') } }
+  let started = 0
+  page.startVisible.addEventListener('click', () => started++)
+  assert.equal(await createGate(page.win).run(), 'opened')
+  page.goStripe.click()
+  assert.equal(started, 1)
+  assert.deepEqual(page.closed, [MODAL_ID])
+})
+
+test('events: Connect Stripe sends closed at once, not when the paused fade-out ends, and later clicks send nothing', async () => {
+  const page = withEvents(withScreens(makePage({ ready: stripeOnly() })))
+  await createGate(page.win).run()
+  page.goStripe.click()
+  assert.deepEqual(page.events.map((e) => e.name), ['v3_setup_popup_opened', 'v3_setup_popup_clicked', 'v3_setup_popup_closed'])
+  page.goStripe.click()
+  page.modalClosed(page.dlg)
+  assert.equal(page.events.length, 3)
+})
+
+test('events: a Calls link opened in a new tab, then Escape, is dismissed', async () => {
+  const page = withEvents(withScreens(makePage({ ready: readiness({ availability_configured: false }) })))
+  await createGate(page.win).run()
+  page.goCalendar.click()
+  page.modalClosed(page.dlg)
+  assert.equal(page.events[2].properties.close_reason, 'dismissed')
+})
+
+test('events: the card state is read before the Stripe start, which can change the card (blocked tab)', async () => {
+  const page = withEvents(withScreens(makePage({ ready: stripeOnly() })))
+  page.startVisible.addEventListener('click', () => { page.startVisible.hidden = true })
+  await createGate(page.win).run()
+  page.goStripe.click()
+  assert.equal(page.events[1].properties.stripe_card_state, 'start')
+  assert.equal(page.events[1].properties.scroll_only, false)
+  assert.deepEqual(page.events[2].options, { send_instantly: true, transport: 'sendBeacon' })
+})
