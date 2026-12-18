@@ -164,6 +164,45 @@ the tools did not know about, so a freshly taken snapshot sat there while
 `restore` and `export` silently kept using an older one. `--snapshot <path>`
 pins a specific file, and each tool prints which snapshot it loaded.
 
+## Test app target
+
+By default every tool talks to the **live** app (`LmYV8DIA`), exactly as
+before. The staging site's chat uses the TalkJS **test-mode** app instead, and
+`TALKJS_TARGET=test` points every tool there:
+
+| Variable | Value |
+| --- | --- |
+| `TALKJS_TARGET` | `test` (unset means live; any other value is refused) |
+| `TALKJS_TEST_APP_ID` | the test-mode app id; it must start with `t` |
+| `TALKJS_SECRET_KEY` | that app's test key; it must start with `sk_test_` |
+| `TALKJS_TEST_SNAPSHOT_DIR` | optional; a folder with `-test-app` in its name, outside the live one |
+
+Each tool prints which app it targets (`talkjs target: TEST app t…`) before
+it reads or writes anything, and refuses, with exit 1 and nothing sent, when:
+the target value is unknown, the app id does not start with `t`, the key is
+not a test key, `TALKJS_TEST_APP_ID` is set without `TALKJS_TARGET=test`, or a
+test key is used on the live target. On the test target:
+
+- `put-clones` and `promote-to-real` write the test app's themes only.
+- Snapshots go to `.scratch/talkjs-chat-theme-test-app/` (beside the live
+  folder, never in it) and their names end in `-test-app`. Evidence must be
+  inside that folder. `restore` refuses a test snapshot on the live target and
+  a live one on the test target; on the live target any path with `-test-app`
+  in a folder or file name counts as a test snapshot.
+- `export-themes` refuses to write into this folder, even with
+  `TALKJS_THEMES_DIR` set: the committed folders are the live rollback.
+
+Keep the test key in HQ secrets and inject it; never put it on the command
+line. Dry run first, from the repository root:
+
+```sh
+hq secrets exec --only TALKJS_SECRET_KEY -- env TALKJS_TARGET=test TALKJS_TEST_APP_ID=t... node talkjs-themes/tools/put-clones.mjs
+hq secrets exec --only TALKJS_SECRET_KEY -- env TALKJS_TARGET=test TALKJS_TEST_APP_ID=t... node talkjs-themes/tools/put-clones.mjs --confirm
+```
+
+`node --test talkjs-themes/tools/target.test.mjs` covers the guards with no
+network.
+
 ## Promotion (step 6, the live cutover)
 
 `promote-to-real.mjs` is the only tool that writes `the-starters-3-0` and
@@ -325,6 +364,11 @@ compiled, and the rollback path must not grow a new way to fail. A gate wired
 into only one push path would not close this trap; it cost two debugging rounds
 before the lint existed.
 
+The same lint also refuses a `date` format with a directive outside its known
+list (`DATE_DIRECTIVES`: `%a %b %d %H %M %m %p %Y`). TalkJS prints a directive
+it does not know as written, with no error; see "Date directives" below. Add a
+directive to the list only after it has rendered on the test app.
+
 ### Reserve the avatar column with margin, never with row padding
 
 `max-width` on a bubble is a percentage, and it resolves against the message
@@ -334,6 +378,120 @@ bubble ends up narrower than its group's first bubble — a ragged far edge wort
 16px at the desktop 50% cap and 27px at the 644px 85% one. The reservation is a
 `margin` on `.message` for that reason. `staging-qa/talkjs-theme-rig/cap-gate.mjs`
 measures it at both breakpoints.
+
+## Call request card (inbox theme only)
+
+`UserMessage.template` draws a message whose custom data has `type`
+`call_request`, a known `status`, `startUtc`, `starterTz` and `brandTz` as the
+call request card (US-005). The data is the card contract in
+`docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md`. Any other message, an
+unknown status, or a card missing one of those fields stays a normal bubble
+showing the message text.
+
+**Design source:** Jerico's Figma file `QPZC8rJROId5dr19xKosjq`, page
+`11185:37610` "Call Request Updates" (Brand side `11183:1800`, Starter states
+`11182:1774`). It replaced the earlier HTML mockup on 2026-12-18. The card
+follows the frames' sizes, colours and copy; the state map below names the
+frame for each status.
+
+| | Value |
+| --- | --- |
+| Book this call | action `starters-call-request-book` |
+| Decline | action `starters-call-request-decline` |
+| parameters | none: the controller reads the card from `event.message` (the adapter's `fromMessageAction`) |
+| channel | message action (`inbox.onCustomMessageAction`), wired by the Messages controller in US-006 |
+
+Until the controller handles them, TalkJS drops both actions silently.
+
+### State map
+
+The Starter always sends the card, so `sender.isMe` means the viewer is the
+Starter. `{name}` is the other person's name (`the Brand` when the theme
+cannot tell).
+
+| Status | Figma frame | Brand sees | Starter sees |
+| --- | --- | --- | --- |
+| `open` | Ready to book `11183:1807`; Starter: E `11182:1926` | calendar icon, "Call request", date, "6:00 PM · your time", video icon "Video call · link sent when booked", **Book this call**, **Decline**, "Book by {time}" | sky-blue border, "Call request sent", date, time, the video line, yellow pill "Waiting for {name} to book", "Closes {time}" |
+| `booked` | Booked `11183:1880` | green "ok" calendar, green "Call booked", date, time, "Free Call · 30 min · Video call" or "Paid Call · 60 min · Video call" from `callType` ("Video call" without it) | the same |
+| `replaced` | Replaced `11183:1932` | "Call request · Replaced", struck-through date, "{name} sent a new time below." | "You sent a new time below." |
+| `cancelled` | Starter cancelled `11183:1901` | "Call request · Cancelled", "{name} cancelled this request." | "You cancelled this request." |
+| `declined` | Brand declined `11183:1913` | "Call request · Declined", "You declined this time." | "{name} declined this time." |
+| `expired` | Closed: Brand `11183:1960`, Starter F `11182:1971` | "Call request · Closed", "Booking closed 2 hours before the call. Ask {name} for a new time." | "Booking closed 2 hours before the call. {name} didn't book." |
+
+Closed cards (`replaced`, `cancelled`, `declined`, `expired`) strike through
+the date and fade the date and time. "2 hours" appears only when the card's
+own `closesUtc` is exactly 2 hours before `startUtc`; otherwise the copy reads
+"Booking closed before the call", because JP's notice rule may differ.
+
+Width follows the frames: the Brand's cards are 300px (Ready to book
+`11183:1807`) and the Starter's are 272px (E `11182:1926`, F `11182:1971`;
+G `11191:2163` draws no card). The Starter always sends the card, so the
+272px rule is on the `by-me` row. At 644px and below every card is 272px.
+
+### What the Figma frames show that the card leaves out
+
+- **Actions with no contract action or link yet:** the Starter's "Cancel
+  request" (E), "Send a new time" (F and the declined card), and the booked
+  card's "Add to calendar", "Reschedule" and "Cancel". Drawing them would give
+  buttons that do nothing. The Starter's Change and Cancel stay in the row
+  above the message field (US-004).
+- **States the card data cannot express:** "This time is no longer free"
+  (slot taken, Q3 bottom; needs a slot-taken status or flag), "Booked call
+  cancelled" `11191:1976` (needs a cancelled-after-booking status), "Booked
+  call moved" `11191:1988` (needs the previous start time), the join link
+  10 minutes before the call (needs a clock and the link), and "Card declined
+  at booking" `11191:2028` (a booking modal, US-006, not a card).
+- **Call length on an open card:** the Figma open card has none; only the
+  booked card names the call type and length.
+- **Hover colours:** not in Figma. Book this call darkens to `#404040`;
+  Decline fills black with white text. Focus ring and pointer come from the
+  theme's base `button[data-action]` rules.
+
+### Icons
+
+The three icons are Jerico's Figma SVGs, kept in
+`talkjs-themes/assets/call-request-card/` (`icon-cal.svg` 12px,
+`icon-calok.svg` 12px, `icon-video.svg` 14px). A theme cannot host files, so
+the CSS draws each as a percent-encoded `data:image/svg+xml` background on a
+span the size of the SVG, never scaled. `tools/call-card.test.mjs` decodes
+each data URL and checks it matches its asset file, so change the SVG file
+and the CSS together.
+
+### Facts the card is built on
+
+- **Time.** TalkJS's `date` filter reads the ISO string in `startUtc` and
+  formats it in the viewer's own device timezone. It ignores a timezone
+  argument, so the card passes none. Proven on the test app on 2026-12-18: the
+  same card read 5:00 PM (book by 3:00 PM) in a browser set to Asia/Dubai and
+  8:00 AM (book by 6:00 AM) in one set to America/New_York, and a card whose
+  `brandTz` was America/New_York still showed Dubai time in the Dubai browser.
+  So "your time" is true for both people, and the card's `starterTz` and
+  `brandTz` never change what it shows.
+- **Date directives.** TalkJS's filter does not know the no-padding flag:
+  `%-e` and `%-l` rendered as written on the test app. A directive it does not
+  know is printed as is, with no error. The card uses only `%a %b %d %H %M %p`
+  and `%Y-%m-%d`, and strips the leading zero with `plus: 0` (day) and
+  `plus: 11 | modulo: 12 | plus: 1` (12-hour clock), so it reads
+  "Thu, 17 Dec" over "5:00 PM · your time". Check any new directive on the
+  test app first.
+- **No clock.** A template cannot read the time, so a card goes grey only when
+  JP's backend edits its status (`expire` and the others).
+- **No action menu** on a card, so nobody can delete or edit the message that
+  JP's backend edits.
+- **Origin.** The theme's message has no origin field, so a card a browser
+  forged looks the same as one JP's backend sent. JP's endpoints are the guard.
+  A card forged by the Brand shows the buttons to the Starter, so the
+  controller (US-006) must create the adapter with the viewer's `role`, which
+  answers `not_allowed` to the wrong person's click.
+- **Timezones on the card.** `starterTz` and `brandTz` only take part in the
+  completeness check (a card without them stays a plain bubble, as the
+  adapter's `parseCard` refuses it). They never reach the date filter, so a
+  forged or invalid zone cannot break the card's time.
+- **Style block.** No raw `<` anywhere in the card CSS or its comments; the
+  theme parser reads the style block as markup. `tools/call-card.test.mjs`
+  checks this.
+- The profile modal theme (`the-starters-3-0-profile/`) has no card; it shows
+  the message text.
 
 ## Restore
 

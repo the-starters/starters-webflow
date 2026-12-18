@@ -65,6 +65,15 @@
 // then sends the suggested time once through the row's own buttons and checks
 // the row shows Request sent for it.
 //
+// US-005, the call request card. --theme <name> (with --local-code) serves
+// messages.js with its TALKJS_THEME line naming that theme, a clone such as
+// the-starters-3-0-qa, in this checker's Chrome only. --screenshot <dir>
+// (with the full check or --call-request-row) saves one PNG of each role's
+// chat pane after its checks into <dir>, a folder outside git, and prints the
+// file names only. --screenshot-height <px> makes that tab taller and
+// stretches the chat pane (a fixed 45rem on the Messages page) to fill it, in
+// the checker's tab only. None of them sends anything.
+//
 // Exit codes: 0 every check passed, 1 a check failed, 2 setup missing (no
 // saved session, Chrome, or a bad argument). Guide:
 // docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md
@@ -177,6 +186,25 @@ export const LOCAL_CODE_DIR = fileURLToPath(new URL('../v3/', import.meta.url));
 // The files only a Starter's page may request.
 export const CALL_REQUEST_FILES = Object.freeze(['messages-call-request.js', 'call-request-adapter.js']);
 
+// --theme <name> (with --local-code, US-005): the served v3/messages.js gets
+// this one line with the theme name swapped, in this checker's Chrome only, so
+// a clone theme (the-starters-3-0-qa) renders on staging. The file in the
+// checkout is never changed.
+export const MESSAGES_THEME_LINE = "const TALKJS_THEME = 'the-starters-3-0'";
+export const THEME_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+// --screenshot <dir> (US-005): after the role's checks, one PNG of its chat
+// pane (#talkjs-container), at a fixed desktop size, into a folder outside git.
+export const SCREENSHOT_CONTAINER = '#talkjs-container';
+export const SCREENSHOT_VIEWPORT = Object.freeze({ width: 1280, height: 900 });
+const SCREENSHOT_SETTLE_MS = 2500;
+// --screenshot-height <px>: a taller tab for the capture. The Messages page
+// gives #talkjs-container a fixed height (Webflow class messages-app_container,
+// height 45rem), so a taller tab alone shows no more chat; with this option
+// the checker also stretches the pane, in its own tab only, down to the
+// bottom of the taller tab, so older messages fit in the capture.
+export const SCREENSHOT_HEIGHT_RANGE = Object.freeze({ min: 600, max: 2400 });
+
 // --call-request-row and --send-suggested-request (US-004).
 export const ROW_SUGGEST_LIMIT_MS = 5000;
 // The row's own panel-to-overlay fallback is 8 s; the wait allows for it.
@@ -252,6 +280,9 @@ export const CHECKS = Object.freeze({
   seedStarterSeen: 'brand: the Starter\'s Thursday seed message shows for the Brand',
   localCodeSource: 'setup: local code files',
   localCodeServed: (role) => `${role}: this checkout's Messages code served`,
+  localCodeTheme: (theme) => `setup: served messages.js uses theme ${theme}`,
+  screenshotDir: 'setup: screenshot folder',
+  screenshot: (role) => `${role}: chat pane screenshot saved`,
   rowShows: 'starter: call request row shows',
   rowQuery: 'starter: the row files carry the page tag\'s query',
   // The one state the row must show, decided from the conversation's cards
@@ -275,7 +306,7 @@ export const CHECKS = Object.freeze({
 });
 
 const USAGE = [
-  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time [--expect-thursday-5pm] | --seed-thursday-5pm | [--local-code] [--call-request-row | --send-suggested-request]]',
+  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time [--expect-thursday-5pm] | --seed-thursday-5pm | [--local-code [--theme <name>]] [--call-request-row | --send-suggested-request] [--screenshot <dir> [--screenshot-height <px>]]]',
   '  (no flag)                          check /messages for the test Starter and Brand with their saved sessions',
   '  --sign-in [starter|brand]          open Chrome so a person signs in by hand, then save that session',
   '                                     (no role: Starter, then Brand)',
@@ -299,6 +330,12 @@ const USAGE = [
   '                                     sends nothing (read-time may make one OpenAI call on Xano)',
   '  --send-suggested-request           --call-request-row, then SENDS ONE call request card through the row\'s own',
   '                                     buttons and checks Request sent for (owner\'s go only; TalkJS may email the Brand)',
+  '  --theme <name>                     with --local-code: the served messages.js uses this TalkJS theme (a clone such',
+  '                                     as the-starters-3-0-qa); checker only, the checkout is not changed',
+  '  --screenshot <dir>                 with the full check or --call-request-row: after each role\'s checks, save a',
+  '                                     PNG of its chat pane into <dir> (outside git); prints file names only',
+  '  --screenshot-height <px>           with --screenshot: a tab 1280 x <px> (600 to 2400, default 900), with the chat',
+  '                                     pane stretched to its bottom in this tab only, so older messages fit',
   'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
   `Saved sessions live in ${SESSION_DIR_ENV} (default ~/${DEFAULT_SESSION_SUBDIR}), never inside git.`,
   'Exit codes: 0 all checks passed, 1 a check failed, 2 setup missing.',
@@ -397,15 +434,43 @@ export function errorReason(error) {
 const ROLE_FLAGS = Object.freeze({ '--sign-in': 'sign-in', '--forget-sessions': 'forget' });
 // The modes --local-code may go with: the ones that open signed-in /messages.
 const LOCAL_CODE_MODES = Object.freeze(['full', 'call-request-row', 'send-suggested-request']);
+// The modes --screenshot may go with: the ones that send nothing.
+const SCREENSHOT_MODES = Object.freeze(['full', 'call-request-row']);
+// Flags that take a value (`--flag <value>` or `--flag=<value>`). The value is
+// never echoed in an error: it may be something typed by mistake.
+const VALUE_FLAGS = Object.freeze({ '--theme': 'theme', '--screenshot': 'screenshot', '--screenshot-height': 'screenshotHeight' });
 
 export function parseArgs(argv) {
   const modes = new Set();
   let roles = null;
   let expectThursday = false;
   let localCode = false;
+  const values = {};
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const flag = Object.keys(ROLE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
+    const valueFlag = Object.keys(VALUE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
+    if (valueFlag) {
+      const key = VALUE_FLAGS[valueFlag];
+      if (key in values) throw new Error(`use ${valueFlag} once`);
+      let value;
+      if (arg === valueFlag) {
+        value = argv[index + 1];
+        index += 1;
+      } else value = arg.slice(valueFlag.length + 1);
+      if (typeof value !== 'string' || !value.trim() || value.startsWith('-')) throw new Error(`${valueFlag} needs a value`);
+      if (key === 'theme' && !THEME_NAME_PATTERN.test(value)) throw new Error('--theme takes a TalkJS theme name, for example the-starters-3-0-qa');
+      if (key === 'screenshotHeight') {
+        const px = /^\d{1,5}$/.test(value) ? Number(value) : NaN;
+        if (!(px >= SCREENSHOT_HEIGHT_RANGE.min && px <= SCREENSHOT_HEIGHT_RANGE.max)) {
+          throw new Error(`--screenshot-height takes a whole number of pixels from ${SCREENSHOT_HEIGHT_RANGE.min} to ${SCREENSHOT_HEIGHT_RANGE.max}`);
+        }
+        values[key] = px;
+        continue;
+      }
+      values[key] = value;
+      continue;
+    }
     if (arg === '--canary-only') modes.add('canary');
     else if (arg === '--smoke') modes.add('smoke');
     // Exact flag only: it sends a message, so no other spelling selects it.
@@ -443,9 +508,17 @@ export function parseArgs(argv) {
   const mode = modes.size ? [...modes][0] : 'full';
   if (expectThursday && mode !== 'read-time') throw new Error('use --expect-thursday-5pm only with --read-time');
   if (localCode && !LOCAL_CODE_MODES.includes(mode)) throw new Error('use --local-code only with the full check, --call-request-row or --send-suggested-request');
+  if ('theme' in values && !localCode) throw new Error('use --theme only with --local-code');
+  if ('screenshot' in values && !SCREENSHOT_MODES.includes(mode)) throw new Error('use --screenshot only with the full check or --call-request-row');
+  if ('screenshotHeight' in values && !('screenshot' in values)) throw new Error('use --screenshot-height only with --screenshot');
   if (expectThursday) return { mode, expect: 'thursday-5pm' };
-  if (localCode) return { mode, localCode: true };
-  return Object.values(ROLE_FLAGS).includes(mode) ? { mode, roles } : { mode };
+  if (Object.values(ROLE_FLAGS).includes(mode)) return { mode, roles };
+  const result = { mode };
+  if (localCode) result.localCode = true;
+  if ('theme' in values) result.theme = values.theme;
+  if ('screenshot' in values) result.screenshotDir = values.screenshot;
+  if ('screenshotHeight' in values) result.screenshotHeight = values.screenshotHeight;
+  return result;
 }
 
 // The process watchdog: --sign-in waits for a person, the other modes do not.
@@ -1193,6 +1266,67 @@ export function evaluateLocalCodeServed(role, served) {
     if (extra.length) return fail(name, `the Brand's page loaded ${extra.join(', ')}`);
   }
   return { ...pass(name), detail: wanted.join(', ') };
+}
+
+// --theme: the local messages.js with its one TALKJS_THEME line naming
+// `theme`, or null when the file does not hold exactly one such line (then
+// the run stops at setup rather than serve an unknown theme).
+export function withThemeName(source, theme) {
+  if (typeof source !== 'string' || typeof theme !== 'string' || !THEME_NAME_PATTERN.test(theme)) return null;
+  const parts = source.split(MESSAGES_THEME_LINE);
+  if (parts.length !== 2) return null;
+  return parts.join(`const TALKJS_THEME = '${theme}'`);
+}
+
+export function evaluateLocalCodeTheme(theme, swapped) {
+  const name = CHECKS.localCodeTheme(theme);
+  return typeof swapped === 'string' && swapped.includes(`const TALKJS_THEME = '${theme}'`)
+    ? pass(name)
+    : fail(name, 'v3/messages.js does not hold exactly one TALKJS_THEME line to swap', { setup: true });
+}
+
+// --screenshot: the folder, with ~ expanded, refused inside a git work tree
+// (a screenshot of a member's chat must never be committed).
+export function checkScreenshotDir(value, { cwd = process.cwd(), home = homedir() } = {}) {
+  const raw = String(value || '').trim();
+  const expanded = raw === '~' ? home : raw.startsWith('~/') ? join(home, raw.slice(2)) : raw;
+  const dir = resolve(cwd, expanded);
+  const result = !raw
+    ? fail(CHECKS.screenshotDir, 'no folder given', { setup: true })
+    : findGitWorkTree(dir)
+      ? fail(CHECKS.screenshotDir, 'the folder is inside a git work tree; pick one outside git', { setup: true })
+      : pass(CHECKS.screenshotDir);
+  return { dir, result };
+}
+
+// "starter-chat.20261216-101500.png" (UTC). Dots between the parts keep every
+// run of letters, digits and dashes short, so the printed name is never
+// mistaken for a token by sanitize().
+export function screenshotFileName(role, date = new Date()) {
+  if (!ROLES.includes(role)) throw new Error('unknown role');
+  const iso = date.toISOString();
+  return `${role}-chat.${iso.slice(0, 10).replace(/-/g, '')}-${iso.slice(11, 19).replace(/:/g, '')}.png`;
+}
+
+// The DevTools capture clip for the chat pane's box ({ x, y, width, height }
+// in page pixels), or null when the box is missing or empty.
+export function screenshotClip(box) {
+  if (!box || typeof box !== 'object') return null;
+  const values = [box.x, box.y, box.width, box.height].map(Number);
+  if (!values.every(Number.isFinite)) return null;
+  const [x, y, width, height] = values;
+  if (width < 1 || height < 1 || x < 0 || y < 0) return null;
+  return { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(width), height: Math.ceil(height), scale: 1 };
+}
+
+// The PASS line names the file only, never the folder.
+export function evaluateScreenshot(role, saved) {
+  const name = CHECKS.screenshot(role);
+  if (!saved || typeof saved.file !== 'string' || !saved.file) return fail(name, (saved && saved.reason) || 'no screenshot was taken');
+  // With --screenshot-height, the stretched pane's height too, so a run shows
+  // the pane really grew.
+  const detail = Number.isInteger(saved.paneHeight) ? `${saved.file}, pane ${saved.paneHeight} px` : saved.file;
+  return { ...pass(name), detail };
 }
 
 // The conversation_id of a read-time POST body, or ''.
@@ -3332,6 +3466,77 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
   return undefined;
 }
 
+// --screenshot: the chat pane's box in page pixels, from the top frame of the
+// staging page only.
+export function pageChatPaneBox(origin, selector) {
+  if (window.location.origin !== origin || window.top !== window) return null;
+  const pane = document.querySelector(selector);
+  if (!pane) return null;
+  const box = pane.getBoundingClientRect();
+  return { x: box.left + window.scrollX, y: box.top + window.scrollY, width: box.width, height: box.height };
+}
+
+// --screenshot-height: the tab size for the capture. Without the option it is
+// the fixed 1280 x 900 it always was.
+export function screenshotViewport(height = null) {
+  return { width: SCREENSHOT_VIEWPORT.width, height: height === null || height === undefined ? SCREENSHOT_VIEWPORT.height : height };
+}
+
+// --screenshot-height: in the staging top frame only, scroll to the top and
+// stretch the chat pane down to the bottom of a tab `viewportHeight` tall
+// (never shorter than it already is), in this tab only. Returns the pane's
+// new height, or null.
+export function pageStretchChatPane(origin, selector, viewportHeight) {
+  if (window.location.origin !== origin || window.top !== window) return null;
+  const pane = document.querySelector(selector);
+  if (!pane || !(viewportHeight > 0)) return null;
+  window.scrollTo(0, 0);
+  const box = pane.getBoundingClientRect();
+  const px = Math.max(Math.ceil(box.height), Math.floor(viewportHeight - (box.top + window.scrollY)));
+  pane.style.setProperty('height', `${px}px`, 'important');
+  return pane.getBoundingClientRect().height;
+}
+
+// --screenshot: one PNG of this role's chat pane, taken after its checks. The
+// page is set to a fixed desktop size first (this tab only; the saved profile
+// keeps nothing), then given a moment to lay out. With `height`
+// (--screenshot-height) the tab is that tall and the chat pane, which the
+// Messages page sizes at a fixed 45rem, is stretched to the bottom of it, so
+// TalkJS lays out a taller chat and older messages fit. Returns { file, paneHeight }
+// with the file name only, or { reason } with a fixed reason that never names
+// the folder.
+async function saveChatPaneScreenshot(cdp, page, role, dir, height = null) {
+  let clip;
+  let paneHeight = null;
+  try {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { ...screenshotViewport(height), deviceScaleFactor: 1, mobile: false }, page.sessionId);
+    if (height !== null) {
+      paneHeight = await callInPage(cdp, page, pageStretchChatPane, [STAGING_ORIGIN, SCREENSHOT_CONTAINER, height]);
+      if (!(paneHeight > 0)) return { reason: 'the chat pane was not found on the page' };
+    }
+    await sleep(SCREENSHOT_SETTLE_MS);
+    clip = screenshotClip(await callInPage(cdp, page, pageChatPaneBox, [STAGING_ORIGIN, SCREENSHOT_CONTAINER]));
+  } catch (error) {
+    return { reason: `the page could not be measured (${errorReason(error)})` };
+  }
+  if (!clip) return { reason: 'the chat pane was not found on the page' };
+  let data;
+  try {
+    ({ data } = await cdp.send('Page.captureScreenshot', { format: 'png', clip, captureBeyondViewport: true }, page.sessionId, CDP_TIMEOUT_MS));
+  } catch (error) {
+    return { reason: `Chrome did not capture the pane (${errorReason(error)})` };
+  }
+  if (typeof data !== 'string' || !data) return { reason: 'Chrome returned no image' };
+  const file = screenshotFileName(role);
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(join(dir, file), Buffer.from(data, 'base64'), { mode: 0o600, flag: 'wx' });
+  } catch {
+    return { reason: 'the file could not be written to the screenshot folder' };
+  }
+  return paneHeight === null ? { file } : { file, paneHeight: Math.round(paneHeight) };
+}
+
 // US-004 e2e 4 on the Brand's page: no row, no read-time call.
 async function runBrandNoRow(cdp, page, instrumentation, report) {
   await sleep(BRAND_WATCH_MS);
@@ -3350,11 +3555,12 @@ async function runBrandNoRow(cdp, page, instrumentation, report) {
 // step before it closes. With `seed` (--seed-thursday-5pm only) each role's
 // /messages Chrome runs its seed step: the Starter asks, then the Brand
 // answers.
-async function runSignedIn(chrome, profiles, conversationId, report, sensitive, { card = null, readTime = null, seed = null, localCode = null, row = null } = {}) {
+async function runSignedIn(chrome, profiles, conversationId, report, sensitive, { card = null, readTime = null, seed = null, localCode = null, row = null, screenshot = null } = {}) {
   const roles = {};
   for (const role of ROLES) {
     const pending = new Set([CHECKS.signedIn(role), CHECKS.inboxMounted(role), CHECKS.authorized(role), CHECKS.selected(role)]);
     if (localCode) pending.add(CHECKS.localCodeServed(role));
+    if (screenshot) pending.add(CHECKS.screenshot(role));
     if (row && role === 'starter') {
       for (const name of ROW_STARTER_CHECKS) pending.add(name);
       if (row.suggested) for (const name of SUGGESTED_CHECKS) pending.add(name);
@@ -3447,6 +3653,10 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
         else if (role === 'starter') await runCallRequestRow(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role), { suggested: row.suggested });
         else await runBrandNoRow(browser.cdp, page, instrumentation, reportFor(role));
       }
+      // Last, after every check for this role, so the capture cannot disturb one.
+      if (screenshot && !outcome.skipped) {
+        reportFor(role)(evaluateScreenshot(role, await saveChatPaneScreenshot(browser.cdp, page, role, screenshot.dir, screenshot.height)));
+      }
     } catch (error) {
       failRest(role, browser
         ? errorReason(error)
@@ -3484,7 +3694,7 @@ async function startChrome(chrome, report, { role = null, profileDir = null, hea
 // readTime (--read-time only, { expectThursday }) it runs the read-time step
 // for the Starter. With seedThursday (--seed-thursday-5pm only) it runs the
 // seed step for each role.
-async function runFull(env, report, sensitive, { sendTestCard = false, readTime = null, seedThursday = false, localCode = false, row = null } = {}) {
+async function runFull(env, report, sensitive, { sendTestCard = false, readTime = null, seedThursday = false, localCode = false, row = null, theme = null, screenshotDir = null, screenshotHeight = null } = {}) {
   const conversation = parseConversation(env);
   if (conversation.conversationId) sensitive.add(conversation.conversationId);
   const setup = conversationChecks(conversation);
@@ -3511,7 +3721,19 @@ async function runFull(env, report, sensitive, { sendTestCard = false, readTime 
     const sources = {};
     for (const file of LOCAL_CODE_FILES) sources[file] = await readFile(join(LOCAL_CODE_DIR, file), 'utf8').catch(() => null);
     setup.push(evaluateLocalCodeSources(sources));
+    if (theme) {
+      // Only the copy this checker serves changes; the checkout does not.
+      const swapped = withThemeName(sources['messages.js'], theme);
+      setup.push(evaluateLocalCodeTheme(theme, swapped));
+      if (swapped) sources['messages.js'] = swapped;
+    }
     local = { sources };
+  }
+  let screenshot = null;
+  if (screenshotDir) {
+    const checked = checkScreenshotDir(screenshotDir);
+    setup.push(checked.result);
+    screenshot = { dir: checked.dir, height: screenshotHeight };
   }
   const rowState = row ? { suggested: row.suggested ? { attempted: false } : null } : null;
   for (const result of setup) report(result);
@@ -3523,7 +3745,7 @@ async function runFull(env, report, sensitive, { sendTestCard = false, readTime 
   // update it.
   const profiles = {};
   for (const role of ROLES) profiles[role] = sessionFolder(session.dir, role);
-  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, { card, readTime, seed, localCode: local, row: rowState });
+  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, { card, readTime, seed, localCode: local, row: rowState, screenshot });
 }
 
 async function runSmoke(env, report) {
@@ -3602,11 +3824,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     } else if (args.mode === 'seed-thursday-5pm') {
       await runFull(env, report, sensitive, { seedThursday: true });
     } else if (args.mode === 'call-request-row') {
-      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: false } });
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: false }, theme: args.theme || null, screenshotDir: args.screenshotDir || null, screenshotHeight: args.screenshotHeight || null });
     } else if (args.mode === 'send-suggested-request') {
-      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: true } });
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: true }, theme: args.theme || null });
     } else {
-      await runFull(env, report, sensitive, { localCode: args.localCode === true });
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, theme: args.theme || null, screenshotDir: args.screenshotDir || null, screenshotHeight: args.screenshotHeight || null });
     }
   } catch (error) {
     report(fail(CHECKS.run, errorReason(error)));
