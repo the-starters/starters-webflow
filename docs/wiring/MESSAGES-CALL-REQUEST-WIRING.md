@@ -115,6 +115,8 @@ node scripts/staging-messages-e2e.mjs --local-code --send-suggested-request
 # US-005: the full check with messages.js switched to a clone theme in this
 # checker's Chrome, then one PNG of each role's chat pane (sends nothing)
 node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --screenshot ~/.starters-staging-qa/screenshots/us-005
+# The same with a taller tab and chat pane, so older cards fit in the image
+node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --screenshot ~/.starters-staging-qa/screenshots/us-005 --screenshot-height 1600
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -233,6 +235,7 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--send-suggested-request` | Owner's go only. US-004 e2e 3. `--call-request-row`, then sends the suggested time once through the picker's own Send button. See [Suggested send check](#suggested-send-check-owner-go-needed). | All of `--call-request-row`, plus `starter: suggested request sent through the row`, `starter: the row shows Request sent for the suggested time`, `starter: the sent card is the newest open card at the suggested time`. |
 | `--theme <name>` | Goes with `--local-code`. US-005. The served `messages.js` has its one `TALKJS_THEME` line naming `<name>` (a clone such as `the-starters-3-0-qa`), in this checker's Chrome only; the checkout is not changed. A file without exactly one such line stops the run at setup. | `setup: served messages.js uses theme <name>`. |
 | `--screenshot <dir>` | Goes with the full check or `--call-request-row`. US-005. After each role's checks, sets that tab to 1280 × 900 and saves one PNG of `#talkjs-container` (DevTools `Page.captureScreenshot`, clipped to the pane) into `<dir>`, which must be outside any git work tree. Prints file names only. | `setup: screenshot folder`, and per role `<role>: chat pane screenshot saved (<role>-chat.<time>.png)`. |
+| `--screenshot-height <px>` | Goes with `--screenshot`. US-005. The capture tab is 1280 × `<px>` (a whole number from 600 to 2400; without the option it stays 1280 × 900). The Messages page gives `#talkjs-container` a fixed height (Webflow class `messages-app_container`, `height: 45rem`), so a taller tab alone shows no more chat: the checker also scrolls that tab to the top and stretches the pane to the tab's bottom (never shorter), in its own tab only, so TalkJS lays out a taller chat and older messages fit. | The screenshot lines add the pane's height: `<role>: chat pane screenshot saved (<file>, pane <n> px)`. |
 
 ### Output and exit codes
 

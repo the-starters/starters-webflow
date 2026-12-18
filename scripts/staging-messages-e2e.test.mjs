@@ -166,6 +166,9 @@ import {
   rowStateNote,
   suggestedSendSettled,
   MESSAGES_THEME_LINE,
+  SCREENSHOT_HEIGHT_RANGE,
+  pageStretchChatPane,
+  screenshotViewport,
   checkScreenshotDir,
   evaluateLocalCodeTheme,
   evaluateScreenshot,
@@ -3300,4 +3303,78 @@ test('main --local-code --theme --screenshot checks both at setup and stops ther
   assert.equal(inGit.code, EXIT_CODES.setup);
   assert.ok(inGit.lines.includes('FAIL setup: screenshot folder: the folder is inside a git work tree; pick one outside git'));
   assert.equal(existsSync(join(LOCAL_CODE_DIR, 'shots')), false);
+});
+
+test('parseArgs: --screenshot-height goes with --screenshot only, once, a whole number from 600 to 2400', () => {
+  assert.deepEqual(SCREENSHOT_HEIGHT_RANGE, { min: 600, max: 2400 });
+  assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots', '--screenshot-height', '1400']), { mode: 'full', screenshotDir: '/tmp/shots', screenshotHeight: 1400 });
+  assert.deepEqual(parseArgs(['--local-code', '--call-request-row', '--screenshot=/tmp/shots', '--screenshot-height=600']), { mode: 'call-request-row', localCode: true, screenshotDir: '/tmp/shots', screenshotHeight: 600 });
+  assert.deepEqual(parseArgs(['--screenshot-height', '2400', '--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots', screenshotHeight: 2400 });
+  // Absent: exactly the old result, so the old 1280 x 900 capture.
+  assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots' });
+
+  assert.throws(() => parseArgs(['--screenshot-height', '1400']), /use --screenshot-height only with --screenshot/);
+  assert.throws(() => parseArgs(['--local-code', '--screenshot-height', '1400']), /use --screenshot-height only with --screenshot/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', '1400', '--screenshot-height', '1500']), /use --screenshot-height once/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height']), /--screenshot-height needs a value/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', '-900']), /--screenshot-height needs a value/);
+  const range = '--screenshot-height takes a whole number of pixels from 600 to 2400';
+  for (const bad of ['599', '2401', '0', '1400.5', '1e3', '1400px', ' 1400', 'tall', '00000600000']) {
+    assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', bad]), (error) => error.message === range, bad);
+  }
+  // A height never selects a sending mode, and the send modes still refuse --screenshot.
+  assert.throws(() => parseArgs(['--send-suggested-request', '--screenshot', '/a', '--screenshot-height', '1400']), /use --screenshot only with/);
+});
+
+test('--screenshot-height sets the tab height; without it the tab stays 1280 x 900', () => {
+  assert.deepEqual(screenshotViewport(), { width: 1280, height: 900 });
+  assert.deepEqual(screenshotViewport(null), { width: 1280, height: 900 });
+  assert.deepEqual(screenshotViewport(1400), { width: 1280, height: 1400 });
+});
+
+test('--screenshot-height stretches the fixed-height chat pane to the bottom of the tab, in the staging top frame only', () => {
+  // The Messages page sizes #talkjs-container at a fixed 45rem (720 px), so a
+  // taller tab alone gives TalkJS no more room; the checker sets its height.
+  const run = ({ origin = 'https://the-starters-3-0.webflow.io', isTop = true, top = 96, height = 720, viewport = 1400, missing = false } = {}) => {
+    const set = {};
+    let scrolledTo = null;
+    const pane = {
+      style: { setProperty: (name, value, priority) => { set[name] = [value, priority]; } },
+      getBoundingClientRect: () => ({ left: 0, top, width: 1280, height: set.height ? Number.parseInt(set.height[0], 10) : height }),
+    };
+    const window = { location: { origin }, scrollX: 0, scrollY: 0, scrollTo: (x, y) => { scrolledTo = [x, y]; } };
+    window.top = isTop ? window : {};
+    const document = { querySelector: (selector) => (selector === '#talkjs-container' && !missing ? pane : null) };
+    const result = vm.runInNewContext(`(${pageStretchChatPane.toString()})(origin, '#talkjs-container', viewport)`, { window, document, origin: 'https://the-starters-3-0.webflow.io', viewport });
+    return { result, set, scrolledTo };
+  };
+  const stretched = run();
+  assert.equal(stretched.result, 1304);
+  assert.deepEqual(stretched.set.height, ['1304px', 'important']);
+  assert.deepEqual(stretched.scrolledTo, [0, 0]);
+  // Never shorter than it already is.
+  assert.equal(run({ viewport: 700 }).result, 720);
+  // Refused off staging, in a frame, with no pane, or with no height.
+  for (const options of [{ origin: 'https://evil.example' }, { isTop: false }, { missing: true }, { viewport: 0 }]) {
+    const refused = run(options);
+    assert.equal(refused.result, null, JSON.stringify(options));
+    assert.deepEqual(refused.set, {});
+  }
+});
+
+test('the screenshot line names the stretched pane height only when the pane was stretched', () => {
+  assert.equal(formatLine(evaluateScreenshot('brand', { file: 'brand-chat.20261218-101507.png', paneHeight: 1304 })), 'PASS brand: chat pane screenshot saved (brand-chat.20261218-101507.png, pane 1304 px)');
+  assert.equal(formatLine(evaluateScreenshot('brand', { file: 'brand-chat.20261218-101507.png' })), 'PASS brand: chat pane screenshot saved (brand-chat.20261218-101507.png)');
+});
+
+test('main --screenshot --screenshot-height checks the folder at setup and stops there without sessions', async (t) => {
+  const sessionDir = await tempDir(t);
+  const shots = join(await tempDir(t), 'shots');
+  const { code, lines } = await runMain(['--screenshot', shots, '--screenshot-height', '1400'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.ok(lines.includes('PASS setup: screenshot folder'));
+  assert.equal(existsSync(shots), false);
+  const bad = await runMain(['--screenshot', shots, '--screenshot-height', '5000'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(bad.code, EXIT_CODES.setup);
+  assert.equal(bad.lines[0], 'FAIL arguments: --screenshot-height takes a whole number of pixels from 600 to 2400');
 });
