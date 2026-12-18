@@ -114,6 +114,61 @@
     return null;
   }
 
+  // Rows with data-popup-skip-affiliates="true" (the Friends of The Starters invite) do not show
+  // to signed-in members who already joined the affiliate program. The answer comes from our own
+  // affiliate server (aff-api /me, the-starters/marketplace-ops), asked once per page with the
+  // member's Memberstack token; a joined member is then remembered in this browser under
+  // thestarters:aff-joined:<member id> (the sign-up page v3/affiliate-join.js writes it too).
+  // Any failure or timeout skips the row for this page view only. Under ?popup-as= the rule
+  // follows the override list: "affiliate" counts as joined, otherwise not.
+  const AFF_API = 'https://fquyhwkttuhxjzfrdhjt.supabase.co/functions/v1/aff-api';
+  const AFF_JOINED_PREFIX = 'thestarters:aff-joined:';
+  const AFF_JOINED_STATUSES = ['ready', 'pending', 'suspended', 'needs_review'];
+  const AFF_TIMEOUT_MS = 4000;
+  // aff-api runs next to its database (Singapore), not near the visitor: it makes several
+  // database calls per request (same pin as v3/affiliate-join.js).
+  const AFF_REGION_PIN = '?forceFunctionRegion=ap-southeast-1';
+  const skipsAffiliates = (entry) => entry.value('skip-affiliates') === 'true';
+
+  function affApiBase() {
+    const value = typeof window.STARTERS_AFF_API_BASE === 'string' ? window.STARTERS_AFF_API_BASE.trim() : '';
+    return /^https:\/\/[^\s/]+(\/\S*)?$/.test(value) ? value.replace(/\/+$/, '') : AFF_API;
+  }
+
+  async function askAffiliateServer() {
+    const memberstack = window.$memberstackDom;
+    if (!memberstack || typeof memberstack.getMemberCookie !== 'function') return 'affiliate-unknown';
+    const current = await memberstack.getCurrentMember();
+    const id = current?.data?.id;
+    if (typeof id !== 'string' || !id) return 'affiliate-unknown';
+    try { if (window.localStorage.getItem(AFF_JOINED_PREFIX + id) === '1') return 'affiliate'; } catch (_) {}
+    const token = await memberstack.getMemberCookie();
+    if (typeof token !== 'string' || !token) return 'affiliate-unknown';
+    const response = await window.fetch(affApiBase() + '/me' + AFF_REGION_PIN, {
+      method: 'POST', mode: 'cors', credentials: 'omit',
+      headers: { 'content-type': 'text/plain;charset=UTF-8' }, body: JSON.stringify({ member_token: token }),
+    });
+    const reply = response?.ok ? await response.json() : null;
+    if (reply?.ok !== true) return 'affiliate-unknown';
+    if (reply.status === 'none') return null;
+    if (reply.status === 'not_eligible') return 'affiliate-not-eligible';
+    if (!AFF_JOINED_STATUSES.includes(reply.status)) return 'affiliate-unknown';
+    try { window.localStorage.setItem(AFF_JOINED_PREFIX + id, '1'); } catch (_) {}
+    return 'affiliate';
+  }
+
+  let affiliateCheck;
+  function affiliateReason() {
+    if (overrides) return Promise.resolve(overrides.has('affiliate') ? 'affiliate' : null);
+    if (!affiliateCheck) {
+      affiliateCheck = Promise.race([
+        askAffiliateServer(),
+        new Promise((resolve) => setTimeout(() => resolve('affiliate-timeout'), AFF_TIMEOUT_MS)),
+      ]).catch(() => 'affiliate-unknown');
+    }
+    return affiliateCheck;
+  }
+
   function openOffsiteLinksInNewTab(dialog) {
     for (const link of dialog.querySelectorAll('a[href]')) {
       let url;
@@ -183,6 +238,17 @@
           else debug(candidate.key, 'seen');
         }
         if (blocked() || currentPath() !== path) return null;
+      }
+      if (audience !== 'signed-out' && candidates.some(skipsAffiliates)) {
+        const reason = await affiliateReason();
+        if (blocked() || currentPath() !== path) return null;
+        if (reason) {
+          for (let i = candidates.length - 1; i >= 0; i -= 1) {
+            if (!skipsAffiliates(candidates[i])) continue;
+            debug(candidates[i].key, reason);
+            candidates.splice(i, 1);
+          }
+        }
       }
       const requiresSignals = candidates.some((entry) => DATE_RULES.some((rule) => ruleValue(entry, rule) !== null));
       let signals;
