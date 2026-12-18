@@ -879,13 +879,16 @@ cards with the page's own adapter (`parseCard`, the parse `listCards` uses).
 It takes this Starter's cards and when each chat message was sent, never ids
 or text. It then decides one state with the row's own rules
 (`expectedRowState`; `scripts/staging-messages-e2e.test.mjs` checks it
-against the row's `openRequest` and `rowView`):
+against the row's `openRequest`, `bookedCall` and `rowView`). A `booked`
+card whose call has not ended (start plus 30 minutes for a Free Call, 60 for
+a Paid Call or an unknown type) counts like an open card when no card is
+open, because the row (Figma G) keeps it in view:
 
 | The conversation holds | Expected state | Checks |
 | --- | --- | --- |
-| No open, still-bookable card from this Starter; or the newest one is at another time and older than both seed messages | The Thursday 5pm suggestion | `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send` |
+| No open, still-bookable card and no booked call that has not ended from this Starter; or the newest such card (an open one first) is at another time and older than both seed messages | The Thursday 5pm suggestion | `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send` |
 | This Starter's newest open, still-bookable card is at the agreed Thursday 5pm, and no chat message newer than it except the seed messages | Request sent for the agreed Thursday 5pm | `starter: call request row shows Request sent for the agreed Thursday 5pm` (on the panel or overlay, and in the row's own state, exactly that time), `starter: the row offers Change and Cancel, and no suggestion showed` (Change and Cancel there, no Send call request or dismiss, and no suggestion at any point in this page load), `starter: Request sent for shows within 5 s of the inbox mount` |
-| Anything else: a newer chat message that might settle another time, an open card at another time newer than the agreed time, the agreed time already past, or a conversation that cannot be read | Not decided | `starter: expected row state: not decided` fails with the reason, and the three state checks print `not run` |
+| Anything else: a booked call at the agreed time (the row shows the booked call, which no check reads), a newer chat message that might settle another time, an open or booked card at another time newer than the agreed time, the agreed time already past, or a conversation that cannot be read | Not decided | `starter: expected row state: not decided` fails with the reason, and the three state checks print `not run` |
 
 The decision prints as `starter: expected row state: <state>` with why in
 brackets. The read-time and Brand checks are the same in both states.

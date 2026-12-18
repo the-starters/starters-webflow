@@ -1459,20 +1459,30 @@ export function evaluateRowInTime(value, mode = 'suggest') {
   return result({ ...pass(name), detail: `${seconds.toFixed(1)} s` });
 }
 
+// The row's booked call (Figma G, bookedCall in v3/messages-call-request.js)
+// stays until the call ends: start plus 30 minutes for a Free Call, 60 for a
+// Paid Call or an unknown type.
+export const BOOKED_CALL_MINUTES = Object.freeze({ free: 30, paid: 60 });
+
 // The one state the Starter's row must show, decided from the conversation
 // alone (pageRowConversation), never from the row, with the row's own rules
-// (openRequest and rowView in v3/messages-call-request.js):
+// (openRequest, bookedCall and rowView in v3/messages-call-request.js):
 //   'sent'     this Starter's newest open, still-bookable card is at the agreed
 //              time, and no chat message newer than it could settle another
 //              time (only the seed messages, which agree that time, may be
 //              newer). The suggestion would be the open request's own time,
 //              which the row never suggests.
-//   'suggest'  no such card; or the newest one is at another time and older
-//              than every seed message, so the agreed time is the newer word.
-//   null       anything else: the check cannot know what the row should show,
-//              and `reason` says why in fixed words.
-// `read`: { ok, now, cards: [{ status, startUtc, closesUtc, createdAt }],
-// chat: [{ createdAt, seed }] }; `expectedStartUtc`: the agreed Thursday 5pm.
+//   'suggest'  no open card and no booked call that has not ended; or the
+//              newest such card (the open one first) is at another time and
+//              older than every seed message, so the agreed time is the newer
+//              word.
+//   null       anything else, including a booked call at the agreed time (the
+//              row shows the booked call, which no check reads): the check
+//              cannot know what the row should show, and `reason` says why in
+//              fixed words.
+// `read`: { ok, now, cards: [{ status, startUtc, closesUtc, callType,
+// createdAt }], chat: [{ createdAt, seed }] }; `expectedStartUtc`: the agreed
+// Thursday 5pm.
 export function expectedRowState(read, expectedStartUtc) {
   const expectedAt = Date.parse(expectedStartUtc || '');
   if (!Number.isFinite(expectedAt)) return { state: null, reason: 'no send time for the Starter\'s seed message' };
@@ -1485,17 +1495,26 @@ export function expectedRowState(read, expectedStartUtc) {
   const cards = (Array.isArray(read.cards) ? read.cards : []).filter(Boolean).slice().sort((a, b) => at(b.createdAt) - at(a.createdAt));
   const chat = (Array.isArray(read.chat) ? read.chat : []).filter(Boolean);
   const open = cards.find((card) => card.status === 'open' && Date.parse(card.closesUtc) > now) || null;
-  if (!open) return { state: 'suggest', detail: 'no open request' };
-  const newer = chat.filter((message) => at(message.createdAt) > at(open.createdAt));
+  const callMs = (card) => (card.callType === 'free' ? BOOKED_CALL_MINUTES.free : BOOKED_CALL_MINUTES.paid) * 60000;
+  const booked = cards.find((card) => card.status === 'booked' && Date.parse(card.startUtc) + callMs(card) > now) || null;
+  // The row never suggests a booked call's own time: with no open request at
+  // the agreed time it shows the booked call or the open request at another time.
+  if (booked && Date.parse(booked.startUtc) === expectedAt && !(open && Date.parse(open.startUtc) === expectedAt)) {
+    return { state: null, reason: 'the Starter has a booked call at the agreed time' };
+  }
+  const anchor = open || booked;
+  if (!anchor) return { state: 'suggest', detail: 'no open request' };
+  const what = open ? 'the open request' : 'the booked call';
+  const newer = chat.filter((message) => at(message.createdAt) > at(anchor.createdAt));
   if (newer.some((message) => message.seed !== true)) {
-    return { state: null, reason: 'a chat message newer than the open request may settle another time' };
+    return { state: null, reason: `a chat message newer than ${what} may settle another time` };
   }
-  if (Date.parse(open.startUtc) === expectedAt) return { state: 'sent', detail: 'open request at the agreed time' };
+  if (open && Date.parse(open.startUtc) === expectedAt) return { state: 'sent', detail: 'open request at the agreed time' };
   const seeds = chat.filter((message) => message.seed === true);
-  if (seeds.length && seeds.every((message) => at(message.createdAt) > at(open.createdAt))) {
-    return { state: 'suggest', detail: 'the open request is at another time, older than the agreed time' };
+  if (seeds.length && seeds.every((message) => at(message.createdAt) > at(anchor.createdAt))) {
+    return { state: 'suggest', detail: `${what} is at another time, older than the agreed time` };
   }
-  return { state: null, reason: 'an open request at another time is newer than the agreed time' };
+  return { state: null, reason: `${open ? 'an open request' : 'a booked call'} at another time is newer than the agreed time` };
 }
 
 export function evaluateRowExpected(decision) {
@@ -2186,7 +2205,7 @@ export async function pageThursdaySeed(origin, clientOwner, sentKey, input) {
 // Cards are parsed with the page's own adapter (StartersCallRequestAdapter.
 // parseCard, the parse listCards uses); only this Starter's cards count.
 // Returns the page clock, this Starter's cards as { status, startUtc,
-// closesUtc, createdAt } and each chat message (not a card, not a system
+// closesUtc, callType, createdAt } and each chat message (not a card, not a system
 // message) as { createdAt, seed }, where seed means its text is one of
 // input.seedTexts. Never an id or message text. Read only.
 export async function pageRowConversation(origin, clientOwner, input) {
@@ -2267,7 +2286,7 @@ export async function pageRowConversation(origin, clientOwner, input) {
         card = null;
       }
       if (card && senderId && senderId === memberId) {
-        cards.push({ status: String(card.status), startUtc: String(card.startUtc), closesUtc: String(card.closesUtc), createdAt });
+        cards.push({ status: String(card.status), startUtc: String(card.startUtc), closesUtc: String(card.closesUtc), callType: String(card.callType || ''), createdAt });
       }
       continue;
     }

@@ -1069,7 +1069,10 @@ test('C: with no calendar the picker links to the dashboard calendar, keeps the 
   assert.equal(snapshot.picker.sendEnabled, false)
   const link = p.container.querySelector('[data-a="connect-calendar"]')
   assert.equal(link.tagName, 'A')
-  assert.equal(link.getAttribute('href'), CALENDAR_PAGE)
+  // A fixed same-site path (the Starter dashboard's Calendar section), never
+  // another origin and never built from data.
+  assert.equal(CALENDAR_PAGE, '/starter-dashboard')
+  assert.equal(link.getAttribute('href'), '/starter-dashboard')
   assert.equal(link.getAttribute('target'), '_blank')
   assert.equal(link.getAttribute('rel'), 'noopener noreferrer')
   assert.equal(link.textContent, 'Connect calendar')
