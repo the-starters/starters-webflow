@@ -24,13 +24,23 @@
  *                  in_grant_id and the same redirect_uri. If the Google
  *                  account belongs to another Starter (403) it stops here and
  *                  the current calendar stays. If #1457 refuses to bind over
- *                  the current grant, grants/delete/v3 (#1660) removes that
- *                  grant and grants/add/v3 runs once more.
+ *                  the current grant, the same endpoint is asked to switch
+ *                  with the calls kept (in_preserve_bookings, 2026-12-16): the
+ *                  old grant, its calls and the Free and Paid offers stay, so
+ *                  2 is the last step. This never runs before the "another
+ *                  Starter" check: a refusal after the server starts a switch
+ *                  leaves that switch open. If the switch is off for this
+ *                  Starter, or is refused and a grants/delete/v3 dry run proves
+ *                  that no switch is open, the older way runs:
+ *                  grants/delete/v3 (#1660) removes that grant and
+ *                  grants/add/v3 runs once more.
  *                  With an OAuth code (single-use) the order is delete, then
  *                  add, as before.
  *               4. onboarding/calendar/ensure-default/v3 (#12047) with the same
  *                  hours and timezone: manager "calendar" for a Google grant, Free config.
- *             A hosted return of the Starter's current grant skips 2.
+ *             A hosted return of the Starter's current grant skips 2, but first
+ *             finishes a switch kept in this browser, or stops if the dry run
+ *             says a switch is open.
  *             Paid call (2026-12-15): grants/delete/v3 also deletes the Paid
  *             call, and #12047 puts back only the Free call. So the active Paid
  *             call is read before the delete (a failed read stops here, nothing
@@ -43,7 +53,7 @@
  *             nothing.
  *             Result: BroadcastChannel 'starters-calendar-connect-return'
  *             {type: 'calendar-connected' | 'calendar-connect-failed',
- *             memberId, reason?: 'taken' | 'active-calls' | 'paid-not-restored'}, then the popup closes (or says it can be closed).
+ *             memberId, reason?: 'taken' | 'active-calls' | 'paid-not-restored' | 'switch-open'}, then the popup closes (or says it can be closed).
  */
 ;(function (global) {
   'use strict'
@@ -56,6 +66,8 @@
   const PAID_KEEP_KEY = 'starters-paid-call-keep:'
   const PAID_KEEP_MAX_AGE_MS = 60 * 60 * 1000
   const RESTORE_POLL_MS = 3000
+  const SWITCH_KEY = 'starters-calendar-switch:'
+  const SWITCH_TRIES = 6
   const CALLBACK_KEYS = ['code', 'state', 'grant_id', 'success', 'email', 'provider', 'error', 'error_code', 'error_description', 'error_uri']
   const OVERLAY_ID = 'starters-google-connect-return'
   const COPY = {
@@ -66,10 +78,30 @@
     taken: 'This Google account is already connected to another Starter. Close this tab and use a different Google account.',
     'active-calls': 'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again. You can close this tab.',
   }
+  COPY['switch-open'] = 'Your calendar switch didn’t finish. Your calls are safe. Close this tab and connect the Google account you chose for the switch again. If it still fails, contact support.'
+  // Checked before anything else on the server, so that request started nothing.
+  const SWITCH_OFF = /preservation is not enabled/i
+  const REPLACE_REFUSAL = /requires preservation mode/i
+  // Scheduling/replace_default_calendar_v3 (fn 4946): the switch has started and
+  // is still running, or it stopped part-way and needs the same request again.
+  const SWITCH_OTHER = /resolve the previous calendar switch/i
+  const SWITCH_RUNNING = /switch is already in progress/i
+  const SWITCH_OPEN = /needs reconciliation|requires reconciliation|reconcile before retrying|resolve the previous calendar switch|complete the calendar switch/i
+  // grants/delete/v3 (#1660) checks this before anything else, also in a dry run.
+  const DELETE_SWITCH_OPEN = /complete the calendar switch before disconnecting/i
   const TAKEN_MESSAGE = 'Google calendar is already connected to another Starter'
   // grants/delete/v3 (#1660, fn 4066) refuses to remove the current calendar while it
   // has pending, rescheduled or upcoming confirmed calls (400). Older and current wording.
   const ACTIVE_CALLS_REFUSAL = /resolve (?:active bookings|pending and upcoming calls)/i
+
+  function messageOf(error) {
+    const message = error && error.data && (error.data.message || error.data.error)
+    return typeof message === 'string' ? message : ''
+  }
+
+  function isSwitchOpen(error) {
+    return Boolean(error && (error.switchOpen || SWITCH_OPEN.test(messageOf(error))))
+  }
 
   function hasActiveCalls(error) {
     const message = error && error.data && (error.data.message || error.data.error)
@@ -298,6 +330,7 @@
     const memberId = deps.memberId
     // An older onboarding-calendar.js passes no get: the Paid call is then not kept.
     const paidCall = typeof deps.get === 'function' ? createPaidCallKeeper(win, { get: deps.get, post, warn, wait: deps.wait }) : null
+    const wait = deps.wait || function (ms) { return new Promise(function (resolve) { win.setTimeout(resolve, ms) }) }
     const callback = deps.callback === undefined ? captureCallback(win) : deps.callback
 
     function readIntent() {
@@ -311,6 +344,93 @@
 
     function clearIntent() {
       try { win.localStorage.removeItem(INTENT_KEY) } catch (_error) { /* storage unavailable */ }
+    }
+
+    // The server finishes a half-done switch only for the same transition ID, so
+    // every ID stays in this browser until a switch is complete or the server
+    // proves that none is open. Last used is last. v1 held one entry.
+    function readSwitches(id) {
+      try {
+        const kept = JSON.parse(win.localStorage.getItem(SWITCH_KEY + id) || 'null')
+        const entries = kept && kept.v === 1 ? [kept] : kept && kept.v === 2 && Array.isArray(kept.switches) ? kept.switches : []
+        return entries.filter(function (entry) { return entry && entry.transitionId && entry.from && entry.to })
+      } catch (_error) { /* unreadable: nothing kept */ }
+      return []
+    }
+
+    function forgetSwitches(id) {
+      try { win.localStorage.removeItem(SWITCH_KEY + id) } catch (_error) { /* storage unavailable */ }
+    }
+
+    // 'open', 'clear' or 'unclear'. The dry run changes nothing.
+    async function checkOpenSwitch(currentGrant) {
+      try {
+        await post('/grants/delete/v3', { in_grant_id: currentGrant, in_dry_run: true })
+        return 'clear'
+      } catch (error) {
+        if (DELETE_SWITCH_OPEN.test(messageOf(error))) return 'open'
+        return hasActiveCalls(error) ? 'clear' : 'unclear'
+      }
+    }
+
+    // true only when the server says a calendar switch of this Starter is open.
+    async function switchIsOpen() {
+      try {
+        const starter = await post('/starter/get_by_memberstack/v3', { member_id: await memberId() })
+        return Boolean(starter && starter.nylas_grant_id) && await checkOpenSwitch(starter.nylas_grant_id) === 'open'
+      } catch (_error) {
+        return false
+      }
+    }
+
+    // Switches with every call kept. true = done. false = no switch started and
+    // none is open, so the older way can run. Anything less certain throws.
+    async function switchKeepingCalls(id, from, currentGrant, payload) {
+      const to = payload.in_grant_id
+      const earlier = readSwitches(id)
+      const current = earlier.find(function (entry) { return entry.from === from && entry.to === to }) || { transitionId: newId(), from, to }
+      const switches = earlier.filter(function (entry) { return entry !== current }).concat(current)
+      win.localStorage.setItem(SWITCH_KEY + id, JSON.stringify({ v: 2, switches }))
+      const body = Object.assign({}, payload, {
+        in_preserve_bookings: true,
+        in_replace_grant_id: from,
+        in_transition_id: current.transitionId,
+      })
+      let unknown = false
+      let retriedOpen = false
+      for (let attempt = 0; attempt < SWITCH_TRIES; attempt++) {
+        if (attempt) await wait(RESTORE_POLL_MS)
+        try {
+          const result = await post('/grants/add/v3', body)
+          if (!result || result.transition_id !== current.transitionId || result.grant_id !== to ||
+              result.previous_grant_retained !== true || result.default_selected !== true || result.services_ready !== true) {
+            throw Object.assign(new Error('calendar switch returned no complete result'), { switchOpen: true })
+          }
+          forgetSwitches(id)
+          return true
+        } catch (error) {
+          if (error.switchOpen) throw error
+          const message = messageOf(error)
+          // A switch to another account is open: its ID is still kept.
+          if (SWITCH_OTHER.test(message)) throw error
+          // No answer (timeout, network) or still running: ask again, same ID.
+          if (!message || SWITCH_RUNNING.test(message)) { unknown = true; continue }
+          if (isSwitchOpen(error)) {
+            unknown = true
+            if (retriedOpen) break
+            retriedOpen = true
+            continue
+          }
+          const neverStarted = SWITCH_OFF.test(message) && !earlier.length
+          if (!unknown && (neverStarted || await checkOpenSwitch(currentGrant) === 'clear')) {
+            warn('calendar switch with calls kept was refused', message)
+            forgetSwitches(id)
+            return false
+          }
+          throw Object.assign(error, { switchOpen: true })
+        }
+      }
+      throw Object.assign(new Error('calendar switch did not finish'), { switchOpen: true })
     }
 
     // options.offerIntroCall: the Free call choice on the page that started the
@@ -364,13 +484,6 @@
           in_timezone: (starter && starter.timezone) || '',
           offer_intro_call: intent.offerIntroCall !== false,
         }
-        if (!callback.code && starter && starter.nylas_grant_id === callback.grantId) {
-          added = true
-          // An earlier try may have connected this account but stopped before its Paid call.
-          if (paidCall) paidIntent = paidCall.kept(id)
-          await ensureDefaults()
-          return finishConnected()
-        }
         const grantPayload = {
           member_id: id,
           in_redirect_uri: intent.redirectUri,
@@ -378,6 +491,25 @@
         }
         if (callback.code) grantPayload.code = callback.code
         else grantPayload.in_grant_id = callback.grantId
+        if (!callback.code && starter && starter.nylas_grant_id === callback.grantId) {
+          // A switch can stop after the new calendar is selected: finish it first.
+          const kept = readSwitches(id)
+          const open = kept.filter(function (entry) { return entry.to === callback.grantId }).pop()
+          if (open) {
+            if (await switchKeepingCalls(id, open.from, callback.grantId, grantPayload)) return finishConnected()
+          } else {
+            const state = await checkOpenSwitch(callback.grantId)
+            if (state === 'open' || (kept.length && state !== 'clear')) {
+              throw Object.assign(new Error('calendar switch is still open'), { switchOpen: true })
+            }
+            if (state === 'clear') forgetSwitches(id)
+          }
+          added = true
+          // An earlier try may have connected this account but stopped before its Paid call.
+          if (paidCall) paidIntent = paidCall.kept(id)
+          await ensureDefaults()
+          return finishConnected()
+        }
         const removeCurrent = async function () {
           if (paidCall) paidIntent = await paidCall.capture(id)
           try {
@@ -390,6 +522,7 @@
             throw error
           }
           deleted = true
+          forgetSwitches(id)
         }
         let grant = null
         if (starter && starter.nylas_grant_id && !callback.code) {
@@ -398,10 +531,17 @@
           // Google account never removes the Starter's calendar (Kaeser
           // 2026-11-16: two refused connects removed the platform calendar and
           // its Free call). Only the "replace" refusal removes and retries.
+          // Without an answer it is asked once more: it cannot bind over the
+          // current grant, so a repeat is safe. Other errors change nothing.
+          const tryAdd = function () { return post('/grants/add/v3', grantPayload) }
           try {
-            grant = await post('/grants/add/v3', grantPayload)
+            grant = await tryAdd().catch(function (error) {
+              if (messageOf(error)) throw error
+              return tryAdd()
+            })
           } catch (error) {
-            if (isTaken(error)) throw error
+            if (!REPLACE_REFUSAL.test(messageOf(error))) throw error
+            if (await switchKeepingCalls(id, starter.nylas_grant_id, starter.nylas_grant_id, grantPayload)) return finishConnected()
             await removeCurrent()
             grant = await post('/grants/add/v3', grantPayload)
           }
@@ -431,7 +571,7 @@
             warn('platform restore failed', restoreError && restoreError.message)
           }
         }
-        const reason = isTaken(error) ? 'taken' : hasActiveCalls(error) ? 'active-calls' : undefined
+        const reason = isSwitchOpen(error) ? 'switch-open' : isTaken(error) ? 'taken' : hasActiveCalls(error) ? 'active-calls' : undefined
         if (id) signal('calendar-connect-failed', id, reason)
         showOverlay(reason || 'failed')
         return false
@@ -480,7 +620,7 @@
       if (win.console) win.console.warn.apply(win.console, ['[calendar-google-connect]'].concat(Array.prototype.slice.call(arguments)))
     }
 
-    return { start, returnPending, completeReturn }
+    return { start, returnPending, completeReturn, switchIsOpen }
   }
 
   const exported = { captureCallback, pageRedirectUri, createGoogleConnect, createPaidCallKeeper, grantIsGone, RETURN_CHANNEL, INTENT_KEY }
