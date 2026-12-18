@@ -28,16 +28,18 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   and the checker sees the deployed row. See
   [Starter action row and time picker](#starter-action-row-and-time-picker).
 - The call request card (US-005) is built in the `the-starters-3-0` theme
-  to Jerico's Figma design. Only the earlier mockup version is on the
-  TalkJS test-mode app's clone; the live app is untouched.
+  to Jerico's Figma design, merged to `main` in #1231. Since 2026-12-18 the
+  Figma version is the `the-starters-3-0` theme on the TalkJS test-mode app
+  that staging uses (byte-identical to `main`), so staging draws the card; the
+  live app is untouched.
   See [Call request card](#call-request-card).
 - The Brand's card buttons (US-006), Book this call and Decline, are built
   and unit tested, front end only and staging only. Book raises the book event
   and falls back to the Schedule a call chooser; Decline asks, then calls the
   adapter, which in client mode writes nothing. JP's booking flow connects
-  later. Live on staging with this branch's code and the clone theme
-  (2026-12-18): e2e 3 passed; e2e 1 and 2 wait for an open card. See
-  [Brand card buttons](#brand-card-buttons).
+  later. Live on staging with this branch's code and staging's default theme
+  (2026-12-18, no `--theme`): e2e 3 passed; e2e 1 and 2 wait for an open
+  card. See [Brand card buttons](#brand-card-buttons).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15, with a per-load refresh marker on both tags so browsers never
   run a cached copy; thestarters.com still loads releases with the old tags
@@ -130,9 +132,9 @@ node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa -
 
 # US-006: the full check, then on the Brand's page the card's Book this call
 # and Decline, pressed inside the TalkJS chat. Never books, pays or sends; the
-# Decline confirm runs only in client mode, where it writes nothing. The
-# clone theme draws the card (see "Staging check of the buttons").
-node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --card-buttons
+# Decline confirm runs only in client mode, where it writes nothing. Needs no
+# --theme: staging's default theme draws the card.
+node scripts/staging-messages-e2e.mjs --local-code --card-buttons
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -454,10 +456,12 @@ declined):
 | Run | Result |
 | --- | --- |
 | `--canary-only` | 3 passed. |
-| `--local-code --card-buttons` (default theme) | 22 passed, 5 failed. The card buttons installed as a Brand (client mode, Schedule a call on the page); all five Messages files served to the Starter, the Brand got the two Messages files, the adapter and the card buttons, never the row. The default `the-starters-3-0` theme on staging's TalkJS app draws no card, so no card could be pressed. |
+| `--local-code --card-buttons` (default theme), before the checker fixes below | 22 passed, 5 failed. The card buttons installed as a Brand (client mode, Schedule a call on the page); all five Messages files served to the Starter, the Brand got the two Messages files, the adapter and the card buttons, never the row. No card was found to press. This was first put down to the default theme; it was the checker, which then still read the page's own session instead of the TalkJS frame and missed TalkJS's scoped class names (see "while fixing"). The default `the-starters-3-0` theme on staging's TalkJS app does draw the card. |
 | `--local-code --theme the-starters-3-0-qa --screenshot` | 25 passed. The Brand's image shows the Thu 17 Dec card with Book this call and Decline. |
 | `--local-code --theme the-starters-3-0-qa --card-buttons`, while fixing | Found three things unit tests could not: the checker looked for the TalkJS frame in the page's own session (fixed: frame targets first); TalkJS draws theme classes scoped by component, `UserMessage__call-card` (fixed: the checker matches the scoped names); and TalkJS's action event carries the conversation at `message.conversation.id`, so the adapter answered `invalid` (fixed in `fromMessageAction`; the card buttons' tests now use the real event shape). |
 | Same, final | 24 passed, 4 failed. **e2e 3 passed live:** Book this call on the Thu 17 Dec card (status open, close time passed) showed "This call request is no longer open." and raised no event, opened no chooser and no dialog. e2e 1 and 2: `not decided`, no open card from the test Starter (the Fri 18 Dec card is declined), so the book, chooser and decline checks did not run. |
+| Orchestrator re-check: `--local-code --card-buttons`, no `--theme` | 23 passed, 4 failed (one line fewer: no theme setup line). Staging's default `the-starters-3-0` theme is byte-identical to `main` and draws the card. e2e 3 passed; the 4 failures are only the missing open card and the three e2e 1 and 2 lines that need it. |
+| US-006 review: `--canary-only`, then `--local-code --card-buttons` (review fixes: conversation ids that disagree are refused, the decline dialog takes the focus, the decline-listener guard) | 3 passed; then 23 passed, 4 failed, the same 4 lines. e2e 3 passed live with the review's `fromMessageAction`, so TalkJS's real event names one conversation. Nothing booked, paid, sent or declined. |
 
 ## Hand-off contract and adapter
 
@@ -982,10 +986,11 @@ US-005; the buttons' handler is US-006 (see
   2026-12-18; sizes, colours, icons and copy follow the frames.
 - **Status:** built in
   [`talkjs-themes/the-starters-3-0/UserMessage.template`](../../talkjs-themes/the-starters-3-0/UserMessage.template),
-  template lint clean. The mockup version (commit a7521de1) is on the TalkJS
-  **test-mode** app's clone `the-starters-3-0-qa`; the Figma version is not
-  pushed yet. The live app is not touched until the owner says so. The
-  committed folder is the rollback.
+  template lint clean, merged to `main` in #1231. Since 2026-12-18 the Figma
+  version is the `the-starters-3-0` theme on the TalkJS **test-mode** app
+  that staging uses, byte-identical to `main`, so staging's `/messages` draws
+  the card with its default theme. The live app is not touched until the
+  owner says so. The committed folder is the rollback.
 - **Where it shows:** `/messages` only. The profile modal theme
   (`the-starters-3-0-profile`) has no card and shows the message text.
 
@@ -1096,8 +1101,8 @@ nothing registers them and TalkJS drops the clicks silently. See
 
 ### Checking it on staging
 
-After the test-app push (the orchestrator's step, with the TalkJS test key in
-HQ secrets):
+The Figma card is on the test-mode app's default theme since 2026-12-18, so
+the check also runs without `--theme`. With the clone:
 
 ```sh
 node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --screenshot ~/.starters-staging-qa/screenshots/us-005
@@ -1122,10 +1127,11 @@ the events and the adapter are in the
 | Press | What happens |
 | --- | --- |
 | Book this call, open card | The adapter raises `starters:call-request-book` with `requestId`, `startUtc`, `callTypes`, `conversationId`, `messageId` and `mode`. A listener that calls `preventDefault()` takes the booking over and nothing else happens. Otherwise the existing Schedule a call chooser from `v3/messages-calls.js` opens. If it cannot open (no bookable call type, or no chooser on the page), a note says "Booking couldn’t open for this Starter right now." |
-| Decline, open card | A dialog asks "Decline this call request?" ("This tells the Starter this time doesn’t work for you.") with Keep it and Decline. Keep it, the x, the scrim and Escape close it. Decline calls `adapter.decline` once, which raises `starters:call-request-decline`. In client mode it then answers `backend_not_connected` and a note says "This goes live when the booking backend is connected."; nothing is written. In server mode it posts to JP's decline endpoint. |
+| Decline, open card | A dialog asks "Decline this call request?" ("This tells the Starter this time doesn’t work for you.") with Keep it and Decline. Keep it takes the focus (the press came from inside the TalkJS frame, which would otherwise keep the keyboard), and the focus goes back to the chat when the dialog closes. Keep it, the x, the scrim and Escape close it. Decline calls `adapter.decline` once, which raises `starters:call-request-decline`. In client mode it then answers `backend_not_connected` and a note says "This goes live when the booking backend is connected."; nothing is written. In server mode it posts to JP's decline endpoint. |
 | Either button, card not open | A note says "This call request is no longer open." and nothing else happens: no event, no chooser, no dialog. Not open means a status other than `open`, or `closesUtc` at or before now (the theme cannot read the clock, so a card past its close time still shows the buttons). |
 | Either button, Starter | The adapter answers `not_allowed` (a card forged by a Brand shows the Brand's buttons to the Starter). Nothing shows. |
 | A card the adapter cannot read | Nothing shows (the theme draws such a card as a plain bubble anyway). |
+| An event with no conversation, or naming two different ones | Nothing shows and the Decline dialog does not open; the adapter answers `invalid` (`conversationId`). |
 
 Notes sit over the chat column for 12 seconds, with an OK button. Notes and
 the dialog are text only: every string is set with `textContent`, never
@@ -1217,14 +1223,14 @@ is a bottom sheet with a grabber and a dark scrim, as the picker's.
 ### Staging check of the buttons
 
 ```sh
-node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --card-buttons
+node scripts/staging-messages-e2e.mjs --local-code --card-buttons
 ```
 
-**The theme.** The card is drawn only by a theme that has it. On
-2026-12-18 the staging chat drew the card with `--theme the-starters-3-0-qa`
-(the clone on the TalkJS app staging uses) and drew no card with the
-default `the-starters-3-0`, so until the card theme is the one staging's
-`messages.js` names, run the check with `--theme the-starters-3-0-qa`.
+**The theme.** The run needs no `--theme`. Staging's `messages.js` names
+`the-starters-3-0`, and on the TalkJS test-mode app staging uses that theme
+is byte-identical to `main` and draws the card (re-checked 2026-12-18: e2e 3
+passed with the default theme). `--theme` stays available for trying a
+clone.
 
 Read only by default. All of the full check, then on the Brand's page, after
 the inbox mounts:
@@ -1261,7 +1267,11 @@ the inbox mounts:
    before any event, presses the dialog's Decline once, then checks one
    decline event for the card, `backend_not_connected` and the goes-live
    note. In server mode it stops before the confirm, since that would
-   decline for real.
+   decline for real. It also stops before pressing Decline unless the
+   checker's own event recorder is the only `starters:call-request-decline`
+   listener on the page (read through DevTools, failing closed): a listener
+   that takes the event over, such as JP's flow once it lands, could decline
+   for real even in client mode. A decline taken over by a listener fails.
 
 **The card it needs.** e2e 1 and 2 need one open call request card from the
 test Starter in the shared test conversation, with `closesUtc` at least 10
@@ -1271,8 +1281,9 @@ Thu 17 Dec card serves e2e 3 for as long as it stays open with its close
 time passed.
 
 It never books, pays or sends: it presses nothing inside the chooser, the
-Decline confirm runs only in client mode, and the requestIds it reads stay
-in the checker's process and are never printed.
+Decline confirm runs only in client mode with no other decline listener on
+the page, and the requestIds it reads stay in the checker's process and are
+never printed.
 
 ## PostHog events
 

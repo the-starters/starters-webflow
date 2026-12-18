@@ -281,13 +281,18 @@
    */
   // TalkJS's UI action events carry the conversation on the message
   // (`message.conversation.id`; seen live on staging, 2026-12-18); the event's
-  // own `conversation` and `message.conversationId` are read too.
+  // own `conversation` and `message.conversationId` are read too. When they
+  // name different conversations the id is left empty, so book() and
+  // decline() refuse it as invalid rather than act on the wrong conversation.
   function fromMessageAction(event) {
     const message = (event && event.message) || {}
     const conversation = (event && event.conversation) || {}
     const messageConversation = (message && message.conversation) || {}
+    const named = [conversation.id, message.conversationId, messageConversation.id]
+      .filter((id) => id !== undefined && id !== null && id !== '')
+      .map(String)
     return {
-      conversationId: String(conversation.id || message.conversationId || messageConversation.id || ''),
+      conversationId: named.every((id) => id === named[0]) && named.length ? named[0] : '',
       messageId: String(message.id || ''),
       custom: message.custom || null,
     }

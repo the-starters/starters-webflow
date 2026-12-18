@@ -129,6 +129,10 @@ class Node {
     if (list.includes(handler)) list.splice(list.indexOf(handler), 1)
   }
 
+  focus() {
+    this.ownerDocument.activeElement = this
+  }
+
   click() {
     if (this.disabled) return
     const event = { type: 'click', target: this }
@@ -400,6 +404,35 @@ test('Keep it, the x, the scrim and Escape close the decline dialog without decl
   }
 })
 
+test('the decline dialog takes the focus on Keep it, so Escape reaches it, and gives it back to the chat when it closes', async () => {
+  for (const close of ['escape', 'keep', 'confirm', 'moved away']) {
+    const p = page()
+    // The press comes from the TalkJS frame, which holds the focus.
+    const frame = new Node(p.doc, 'iframe')
+    p.container.appendChild(frame)
+    p.doc.activeElement = frame
+    await p.press('decline', card())
+    const dialog = p.dialog()
+    const keep = dialog.querySelectorAll('[data-a="close"]')[2]
+    assert.equal(keep.textContent, TEXT.keep)
+    assert.equal(p.doc.activeElement, keep, close)
+    assert.equal(dialog.querySelector('[role]').getAttribute('aria-modal'), 'true')
+    const elsewhere = new Node(p.doc, 'input')
+    if (close === 'escape') p.doc.key('Escape')
+    else if (close === 'keep') keep.click()
+    else if (close === 'confirm') {
+      dialog.querySelector('[' + CONFIRM_ATTRIBUTE + ']').click()
+      await settle()
+    } else {
+      // The person moved on to something else: the focus stays there.
+      elsewhere.focus()
+      p.doc.key('Escape')
+    }
+    assert.equal(p.dialog(), null, close)
+    assert.equal(p.doc.activeElement, close === 'moved away' ? elsewhere : frame, close)
+  }
+})
+
 test('a listener that takes the decline over gets the event, and nothing else shows', async () => {
   const p = page()
   p.on('starters:call-request-decline', (event) => event.preventDefault())
@@ -468,6 +501,10 @@ test('a malformed card (the theme would draw it as a bubble) shows nothing', asy
   await p.calls.actions.get(ACTIONS.book)({ action: ACTIONS.book, params: {}, message: { id: 'msg_x', custom: card() } })
   await settle()
   assert.deepEqual(p.controller.snapshot().last, { action: 'book', result: 'invalid', handled: false, field: 'conversationId' })
+  // An event that names two different conversations acts on neither.
+  await p.calls.actions.get(ACTIONS.decline)({ action: ACTIONS.decline, params: {}, conversation: { id: 'dm_other' }, message: { id: 'msg_x', conversation: { id: CONVERSATION }, custom: card() } })
+  await settle()
+  assert.deepEqual(p.controller.snapshot().last, { action: 'decline', result: 'invalid', handled: false, field: 'conversationId' })
   assert.equal(p.note(), '')
   assert.equal(p.dialog(), null)
   assert.equal(p.calls.events.length, 0)

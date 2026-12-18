@@ -188,7 +188,7 @@ test('cardText shows the Brand time first, the Starter time when it differs, and
 })
 
 test('fromMessageAction maps a TalkJS custom message action event', () => {
-  const event = { action: 'book-call', conversation: { id: CONVERSATION }, message: { id: 'msg_card1', conversationId: 'other', custom: OPEN_CUSTOM } }
+  const event = { action: 'book-call', conversation: { id: CONVERSATION }, message: { id: 'msg_card1', conversationId: CONVERSATION, conversation: { id: CONVERSATION }, custom: OPEN_CUSTOM } }
   assert.deepEqual(fromMessageAction(event), { conversationId: CONVERSATION, messageId: 'msg_card1', custom: OPEN_CUSTOM })
   assert.deepEqual(fromMessageAction({ message: { id: 'm', conversationId: 'c2' } }), { conversationId: 'c2', messageId: 'm', custom: null })
   // As TalkJS's UI raises it: the conversation sits on the message.
@@ -197,6 +197,31 @@ test('fromMessageAction maps a TalkJS custom message action event', () => {
     { conversationId: CONVERSATION, messageId: 'msg_card1', custom: OPEN_CUSTOM },
   )
   assert.deepEqual(fromMessageAction(null), { conversationId: '', messageId: '', custom: null })
+})
+
+test('a click whose event names two different conversations is refused, with no event', async () => {
+  const mismatched = [
+    { conversation: { id: CONVERSATION }, message: { id: 'msg_card1', conversationId: 'dm_other', custom: OPEN_CUSTOM } },
+    { conversation: { id: 'dm_other' }, message: { id: 'msg_card1', conversation: { id: CONVERSATION }, custom: OPEN_CUSTOM } },
+    { message: { id: 'msg_card1', conversationId: CONVERSATION, conversation: { id: 'dm_other' }, custom: OPEN_CUSTOM } },
+  ]
+  for (const mode of ['client', 'server']) {
+    const { adapter, window, http } = setup({ mode, role: 'brand' })
+    const books = listen(window, EVENTS.book, false)
+    const declines = listen(window, EVENTS.decline, false)
+    for (const event of mismatched) {
+      const input = fromMessageAction({ action: 'starters-call-request-book', params: {}, ...event })
+      assert.equal(input.conversationId, '')
+      for (const action of ['book', 'decline']) {
+        const result = await adapter[action](input)
+        assert.equal(result.reason, 'invalid', mode + ' ' + action)
+        assert.equal(result.field, 'conversationId', mode + ' ' + action)
+      }
+    }
+    assert.equal(books.length, 0)
+    assert.equal(declines.length, 0)
+    assert.equal(http.calls.length, 0)
+  }
 })
 
 /* ------------------------------ config ------------------------------ */

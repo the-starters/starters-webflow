@@ -18,8 +18,10 @@ Install steps and staging checks live in the
   ([`v3/call-request-card-actions.js`](../../v3/call-request-card-actions.js)).
 - JP's endpoints do not exist yet. Until they do, client mode posts open cards
   on staging and every other write answers `backend_not_connected`.
-- No card has been sent live yet. The first live send (US-002 e2e test 1)
-  waits for the owner's go. The steps are in the
+- Client mode has sent cards live on staging. The first live send (US-002
+  e2e test 1) ran with the owner's go on 2026-12-15: one card sent as the
+  test Starter, read back by both people with `call_request` custom data and
+  status `open`. The steps and results are in the
   [wiring guide](MESSAGES-CALL-REQUEST-WIRING.md#live-send-check-owner-go-needed).
 
 ## Who owns what
@@ -447,7 +449,11 @@ method resolves, never rejects.
 - `fromMessageAction(event)` turns a TalkJS `onCustomMessageAction` event into
   the input `book()` and `decline()` take. TalkJS puts the conversation on the
   message (`event.message.conversation.id`), so it reads that as well as
-  `event.conversation.id` and `event.message.conversationId`.
+  `event.conversation.id` and `event.message.conversationId`. When they name
+  different conversations it leaves the id empty, and `book()` and
+  `decline()` answer `invalid` (`conversationId`) with no event. Whether the
+  conversation really holds the card is for JP's endpoints to check, by
+  `request_id` (see "Custom data from a browser is not trusted").
   `parseCard(custom)` reads a message's custom data.
 - Options: `mode` (tests and console checks only), `role` (`starter` or
   `brand`; when set, the adapter refuses the other role's actions with

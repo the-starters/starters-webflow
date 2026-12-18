@@ -228,11 +228,22 @@
       }, NOTE_MS)
     }
 
+    function focusQuietly(node) {
+      try {
+        if (node && node.isConnected !== false && typeof node.focus === 'function') node.focus({ preventScroll: true })
+      } catch (error) {}
+    }
+
+    // Focus goes back to where it was (the TalkJS chat frame) when it was in
+    // the dialog or got lost with it; never taken from anything else.
     function closeDialog() {
       if (!dialog) return
       const closing = dialog
       dialog = null
+      const active = doc ? doc.activeElement : null
+      const lost = !active || active === doc.body || closing.node.contains(active)
       closing.node.remove()
+      if (lost) focusQuietly(closing.restoreTo)
     }
 
     function reasonText(reason) {
@@ -320,6 +331,12 @@
         }
         return warn('decline refused (not_allowed)')
       }
+      // No conversation, or an event naming two: the adapter would refuse
+      // the confirm (invalid), so the dialog does not open.
+      if (!input.conversationId) {
+        remember('decline', { ok: false, reason: 'invalid', field: 'conversationId' })
+        return warn('decline refused (invalid)')
+      }
       const check = openCard(input.custom)
       if (!check.card) {
         const refused = { ok: false, reason: 'invalid', field: 'custom' }
@@ -336,17 +353,23 @@
     function openConfirm(input) {
       if (!ensureLayer()) return
       measure()
+      // The press came from inside the TalkJS frame, which keeps the focus
+      // (and the keyboard, Escape included) until the dialog takes it.
+      const restoreTo = doc.activeElement || null
       const confirm = h('button', { type: 'button', class: 'cra-button', [CONFIRM_ATTRIBUTE]: true, text: TEXT.decline })
-      const box = h('div', { class: 'cra-box', role: 'dialog', 'aria-label': TEXT.declineTitle }, [
+      const keep = h('button', { type: 'button', class: 'cra-button light', 'data-a': 'close', text: TEXT.keep })
+      const box = h('div', { class: 'cra-box', role: 'dialog', 'aria-modal': 'true', 'aria-label': TEXT.declineTitle }, [
         h('div', { class: 'cra-grab', 'aria-hidden': 'true' }),
         h('div', { class: 'cra-title' }, [TEXT.declineTitle, h('button', { type: 'button', class: 'cra-close', 'data-a': 'close', 'aria-label': 'Close' })]),
         h('div', { class: 'cra-body', text: TEXT.declineBody }),
-        h('div', { class: 'cra-actions' }, [h('button', { type: 'button', class: 'cra-button light', 'data-a': 'close', text: TEXT.keep }), confirm]),
+        h('div', { class: 'cra-actions' }, [keep, confirm]),
       ])
       const shade = h('div', { class: 'cra-shade', [DIALOG_ATTRIBUTE]: true }, [h('div', { class: 'cra-scrim', 'data-a': 'close' }), box])
       layer.appendChild(shade)
-      const own = { node: shade, sending: false }
+      const own = { node: shade, sending: false, restoreTo }
       dialog = own
+      // Keep it, the safe choice, takes the focus.
+      focusQuietly(keep)
       confirm.addEventListener('click', async () => {
         if (own.sending || dialog !== own || !live()) return
         own.sending = true

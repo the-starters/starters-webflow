@@ -363,7 +363,8 @@ const USAGE = [
   '                                     (US-006): Book on a card that is no longer open shows the note; with an open',
   '                                     card, Book raises the event and opens the Schedule a call chooser (closed again,',
   '                                     nothing picked) and Decline asks first, then calls adapter.decline (client mode',
-  '                                     only, which writes nothing). Sends, books and pays nothing',
+  '                                     only, which writes nothing). Sends, books and pays nothing. Needs no --theme:',
+  '                                     staging\'s TalkJS app draws the card with the default the-starters-3-0 theme',
   '  --theme <name>                     with --local-code: the served messages.js uses this TalkJS theme (a clone such',
   '                                     as the-starters-3-0-qa); checker only, the checkout is not changed',
   '  --screenshot <dir>                 with the full check or --call-request-row: after each role\'s checks, save a',
@@ -1842,11 +1843,26 @@ export function evaluateCardButtonsDecline(asked, after, before, requestId) {
   if (!last || last.action !== 'decline') return fail(name, 'the confirm did not reach adapter.decline');
   const events = cardEventsOf(after, CARD_DECLINE_EVENT).slice(cardEventsOf(before, CARD_DECLINE_EVENT).length);
   if (events.length !== 1 || !requestId || events[0].requestId !== requestId) return fail(name, 'adapter.decline did not raise one decline event for the card');
-  if (last.handled) return { ...pass(name), detail: 'a listener took the decline over' };
+  // The guard before the press allows only the checker's own recorder, which
+  // never takes the event over; anything else may have declined for real.
+  if (last.handled) return fail(name, 'another listener took the decline over, which this check must never let happen');
   if (last.result !== 'backend_not_connected') return fail(name, `the adapter answered ${reasonCode(last.result)}, not backend_not_connected`);
   if (!snapshot.note || snapshot.note !== after.notConnectedText) return fail(name, 'the goes-live note did not show');
   if (snapshot.dialog) return fail(name, 'the dialog stayed open');
   return { ...pass(name), detail: 'client mode, nothing written' };
+}
+
+// Before Decline is pressed: the page's window must hold exactly one
+// starters:call-request-decline listener, the checker's own recorder (which
+// never calls preventDefault). Any other listener, such as JP's booking flow
+// once it lands, could take the confirm over and decline for real, client
+// mode or not. `count` comes from DevTools' DOMDebugger.getEventListeners
+// (null when it could not be read): it fails closed.
+export function declineListenersGuard(count) {
+  if (count === 1) return { ok: true };
+  if (!Number.isInteger(count) || count < 0) return { ok: false, reason: 'not run: the page\'s decline listeners could not be read, so the confirm could reach another flow' };
+  if (count === 0) return { ok: false, reason: 'not run: the checker\'s own decline recorder is missing' };
+  return { ok: false, reason: `not run: ${count - 1} other listener(s) on the decline event could take the decline over for real; this check never declines for real` };
 }
 
 // What the row reported after the one Send click.
@@ -3987,6 +4003,23 @@ const CARD_BUTTONS_CHECKS = Object.freeze([
 
 const readCardButtons = (cdp, page) => callInPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS]).catch(() => null);
 
+// How many `type` listeners the page's window holds, through DevTools
+// (the list Chrome's getEventListeners(window) shows). Types only, never a
+// handler's source. null when it cannot be read.
+async function windowListenerCount(cdp, page, type) {
+  const objectGroup = 'staging-messages-e2e-listeners';
+  try {
+    const { result: win } = await cdp.send('Runtime.evaluate', { expression: 'window', objectGroup }, page.sessionId, EVAL_TIMEOUT_MS);
+    if (!win || !win.objectId) return null;
+    const { listeners } = await cdp.send('DOMDebugger.getEventListeners', { objectId: win.objectId }, page.sessionId, EVAL_TIMEOUT_MS);
+    return Array.isArray(listeners) ? listeners.filter((listener) => listener && listener.type === type).length : null;
+  } catch {
+    return null;
+  } finally {
+    cdp.send('Runtime.releaseObjectGroup', { objectGroup }, page.sessionId).catch(() => {});
+  }
+}
+
 // US-006 e2e 1 to 3 on the Brand's page. Presses the card's own buttons in
 // the TalkJS chat; never books, pays or sends: the chooser is closed again
 // without anything picked, and Decline is confirmed only in client mode,
@@ -4060,6 +4093,10 @@ async function runCardButtons(cdp, page, selectedId, instrumentation, report) {
   if (!beforeDecline || !beforeDecline.snapshot || beforeDecline.snapshot.mode !== 'client') {
     return notRun('not run: the adapter is not in client mode, where Decline writes nothing; this check never declines for real');
   }
+  // Client mode alone is not enough: a listener that takes the event over
+  // (JP's flow, later) would decline for real. Only the checker's recorder.
+  const guard = declineListenersGuard(await windowListenerCount(cdp, page, CARD_DECLINE_EVENT));
+  if (!guard.ok) return notRun(guard.reason);
   const decline = await pressCard(cdp, chat, 'decline', target.domIndex);
   if (!decline || decline.ok !== true) return notRun('the card\'s Decline could not be pressed');
   const asked = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],

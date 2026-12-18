@@ -186,6 +186,7 @@ import {
   DECLINE_CONFIRM_KEY,
   STARTER_ONLY_FILES,
   cardButtonsSettled,
+  declineListenersGuard,
   decideCardButtons,
   evaluateCardButtonsBookEvent,
   evaluateCardButtonsChooser,
@@ -3696,7 +3697,8 @@ test('e2e 2: Decline asks first, then calls adapter.decline once; client mode sh
   const done = { last: { action: 'decline', result: 'backend_not_connected', handled: false }, note: NOT_CONNECTED_TEXT, events: [declineEvent('req_c')] };
   assert.deepEqual(evaluateCardButtonsDecline(asked, buttonsValue(done), before, 'req_c'), { ...pass(name), detail: 'client mode, nothing written' });
   assert.equal(NOT_CONNECTED_TEXT, 'This goes live when the booking backend is connected.');
-  assert.deepEqual(evaluateCardButtonsDecline(asked, buttonsValue({ ...done, last: { action: 'decline', result: 'ok', handled: true }, note: '' }), before, 'req_c'), { ...pass(name), detail: 'a listener took the decline over' });
+  // Another listener taking the decline over may have declined for real.
+  assert.deepEqual(evaluateCardButtonsDecline(asked, buttonsValue({ ...done, last: { action: 'decline', result: 'ok', handled: true }, note: '' }), before, 'req_c'), fail(name, 'another listener took the decline over, which this check must never let happen'));
   const cases = [
     [buttonsValue(), buttonsValue(done), 'Decline did not ask first'],
     [null, buttonsValue(done), 'Decline did not ask first'],
@@ -3711,6 +3713,16 @@ test('e2e 2: Decline asks first, then calls adapter.decline once; client mode sh
     [asked, buttonsValue({ ...done, dialog: 'decline' }), 'the dialog stayed open'],
   ];
   for (const [ask, after, reason] of cases) assert.deepEqual(evaluateCardButtonsDecline(ask, after, before, 'req_c'), fail(name, reason), reason);
+});
+
+test('e2e 2 presses Decline only when the checker\'s recorder is the one decline listener on the page', () => {
+  assert.deepEqual(declineListenersGuard(1), { ok: true });
+  assert.deepEqual(declineListenersGuard(2), { ok: false, reason: 'not run: 1 other listener(s) on the decline event could take the decline over for real; this check never declines for real' });
+  assert.deepEqual(declineListenersGuard(0), { ok: false, reason: 'not run: the checker\'s own decline recorder is missing' });
+  // Unreadable fails closed.
+  for (const unknown of [null, undefined, -1, 1.5, '1', NaN]) {
+    assert.deepEqual(declineListenersGuard(unknown), { ok: false, reason: 'not run: the page\'s decline listeners could not be read, so the confirm could reach another flow' }, String(unknown));
+  }
 });
 
 // A stand-in Brand page for the four --card-buttons page functions.
