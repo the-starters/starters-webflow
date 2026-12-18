@@ -144,6 +144,7 @@ import {
   evaluateRowSent,
   evaluateRowSentControls,
   expectedRowState,
+  BOOKED_CALL_MINUTES,
   messagesScriptOf,
   pageRowConversation,
   rowShowsSent,
@@ -2954,6 +2955,9 @@ const AGREED = '2026-12-17T16:00:00.000Z';
 const OTHER_TIME = '2026-12-18T09:00:00.000Z';
 const ROW_NOW = Date.parse('2026-12-15T20:00:00.000Z');
 const minutes = (iso, delta) => new Date(Date.parse(iso) + delta * 60000).toISOString();
+// A call that started 40 minutes before ROW_NOW: over for a Free Call (30
+// minutes), still on for a Paid Call (60).
+const ENDED_FREE = minutes(new Date(ROW_NOW).toISOString(), -40);
 
 // A conversation as TalkJS lists it, newest first, built from steps in time
 // order: the seed question and reply, other chat messages, and call request
@@ -2976,7 +2980,7 @@ function rowConversation(steps) {
         plaintext: 'Call request',
         custom: step.broken ? { type: 'call_request', status: 'open' } : adapterModule.toCustomData({
           requestId: `req_${index + 1}`, status: step.status || 'open', startUtc: step.card, closesUtc,
-          starterTz: ROW_TZ, brandTz: ROW_TZ, callTypes: ['free'],
+          starterTz: ROW_TZ, brandTz: ROW_TZ, callTypes: ['free'], callType: step.callType,
         }),
       });
     }
@@ -3020,14 +3024,15 @@ function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, a
 }
 
 // What the row itself shows for `list` with the agreed time as its
-// suggestion, using its own readMessages, openRequest and rowView. The
-// suggestion's message is the seed reply (the AI quotes it) or, failing a
-// quote match, the newest chat message.
+// suggestion, using its own readMessages, openRequest, bookedCall and rowView
+// (as its controller's viewFor does). The suggestion's message is the seed
+// reply (the AI quotes it) or, failing a quote match, the newest chat message.
 function rowOwnView(list, sourceAt) {
   const { cards } = rowModule.readMessages(list, STARTER_ID, adapterModule.parseCard);
   const open = rowModule.openRequest(cards, ROW_NOW, null, null);
+  const booked = rowModule.bookedCall(cards, ROW_NOW);
   const suggestion = { at: new Date(AGREED), sourceAt, status: 'agreed' };
-  return rowModule.rowView({ now: ROW_NOW, suggestion, dismissed: new Set(), open, starterTz: ROW_TZ });
+  return rowModule.rowView({ now: ROW_NOW, suggestion, dismissed: new Set(), open, booked, starterTz: ROW_TZ });
 }
 
 test('the expected row state: one state from the conversation\'s cards, agreeing with the row\'s own rules', async () => {
@@ -3043,6 +3048,10 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
     ['a card the adapter cannot read is skipped', ['ask', 'reply', { card: AGREED, broken: true }], 'suggest', 'no open request'],
     ['an older open request at another time', [{ card: OTHER_TIME }, 'ask', 'reply'], 'suggest', 'the open request is at another time, older than the agreed time'],
     ['the newest open request wins', ['ask', 'reply', { card: OTHER_TIME }, { card: AGREED }], 'sent', 'open request at the agreed time'],
+    // Figma G: a booked call that has not ended is the row's anchor when no request is open.
+    ['an older booked call at another time', [{ card: OTHER_TIME, status: 'booked' }, 'ask', 'reply'], 'suggest', 'the booked call is at another time, older than the agreed time'],
+    ['an open request comes before a booked call', ['ask', 'reply', { card: OTHER_TIME, status: 'booked' }, { card: AGREED }], 'sent', 'open request at the agreed time'],
+    ['a booked Free Call that has ended', ['ask', 'reply', { card: ENDED_FREE, status: 'booked', callType: 'free' }], 'suggest', 'no open request'],
   ];
   for (const [label, steps, state, detail] of cases) {
     const list = rowConversation(steps);
@@ -3067,6 +3076,11 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
     ['a newer chat message may settle another time', ['ask', 'reply', { card: AGREED }, { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the open request may settle another time'],
     ['an open request at another time is newer than the agreed time', ['ask', 'reply', { card: OTHER_TIME }], 'an open request at another time is newer than the agreed time'],
     ['an open request at another time between the seed messages', ['ask', { card: OTHER_TIME }, 'reply'], 'an open request at another time is newer than the agreed time'],
+    ['a booked call at the agreed time', ['ask', 'reply', { card: AGREED, status: 'booked' }], 'the Starter has a booked call at the agreed time'],
+    ['a booked call at the agreed time, an older open request at another time', [{ card: OTHER_TIME }, 'ask', 'reply', { card: AGREED, status: 'booked' }], 'the Starter has a booked call at the agreed time'],
+    ['a booked call at another time is newer than the agreed time', ['ask', 'reply', { card: OTHER_TIME, status: 'booked' }], 'a booked call at another time is newer than the agreed time'],
+    ['a newer chat message after a booked call', [{ card: OTHER_TIME, status: 'booked' }, 'ask', 'reply', { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the booked call may settle another time'],
+    ['a booked Paid Call started 40 minutes ago has not ended', ['ask', 'reply', { card: ENDED_FREE, status: 'booked', callType: 'paid' }], 'a booked call at another time is newer than the agreed time'],
   ];
   for (const [label, steps, reason] of undecided) {
     const read = await rowConversationPage(rowConversation(steps)).run();
@@ -3075,6 +3089,15 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
   // The row itself would show Request sent for the other time there.
   const otherNewer = rowConversation(['ask', 'reply', { card: OTHER_TIME }]);
   assert.deepEqual([rowOwnView(otherNewer, otherNewer[1].createdAt).mode, rowOwnView(otherNewer, otherNewer[1].createdAt).label], ['sent', rowLabel(OTHER_TIME, ROW_TZ)]);
+  // A booked call at the agreed time: the row shows the booked call (no check
+  // reads G), or the open request at another time, never the suggestion.
+  for (const list of [rowConversation(['ask', 'reply', { card: AGREED, status: 'booked' }]), rowConversation([{ card: OTHER_TIME }, 'ask', 'reply', { card: AGREED, status: 'booked' }])]) {
+    const seedTimes = list.filter((message) => [SEED_MESSAGES.starter, SEED_MESSAGES.brand].includes(message.plaintext)).map((message) => message.createdAt);
+    for (const sourceAt of seedTimes) assert.notEqual(rowOwnView(list, sourceAt).mode, 'suggest');
+  }
+  assert.equal(rowOwnView(rowConversation(['ask', 'reply', { card: AGREED, status: 'booked' }]), ROW_NOW).mode, 'booked');
+  // The checker's call lengths are the row's.
+  assert.deepEqual(BOOKED_CALL_MINUTES, rowModule.CALL_MINUTES);
 
   const read = await rowConversationPage(rowConversation(['ask', 'reply'])).run();
   assert.deepEqual(expectedRowState(read, null), { state: null, reason: 'no send time for the Starter\'s seed message' });
@@ -3096,7 +3119,7 @@ test('pageRowConversation reads only on staging, in the top frame, with the page
   assert.deepEqual(read, {
     ok: true,
     now: ROW_NOW,
-    cards: [{ status: 'open', startUtc: AGREED, closesUtc: minutes(AGREED, -120), createdAt: list[0].createdAt }],
+    cards: [{ status: 'open', startUtc: AGREED, closesUtc: minutes(AGREED, -120), callType: '', createdAt: list[0].createdAt }],
     chat: [{ createdAt: list[1].createdAt, seed: true }, { createdAt: list[2].createdAt, seed: true }],
   });
 });
@@ -3135,6 +3158,14 @@ test('expected Request sent for: exactly the agreed time, on the surface and in 
   ];
   for (const [visible, value, reason] of cases) assert.deepEqual(evaluateRowSent(visible, value, label), { ...fail(CHECKS.rowSentShows, reason), ...slot }, reason);
   assert.equal(evaluateRowSent(shown, sentRow, '').reason, 'not run: no send time for the Starter\'s seed message');
+
+  // The Figma row (US-004 restyle): "Request sent" over the time.
+  const figma = { mode: 'sent', text: `Request sent${label}ChangeCancel`, controls: ['change', 'cancel'] };
+  assert.equal(rowShowsSent(figma, label), true);
+  assert.equal(rowShowsSent({ ...figma, text: 'Request sentFri, 18 Dec · 10:00 AMChangeCancel' }, label), false);
+  assert.deepEqual(evaluateRowSent(figma, sentRow, label), { ...pass(CHECKS.rowSentShows), ...slot });
+  assert.deepEqual(evaluateSuggestedShows(figma, label), pass(CHECKS.suggestedShows));
+  assert.equal(evaluateRowSent({ ...figma, text: 'Request sentFri, 18 Dec · 10:00 AMChangeCancel' }, sentRow, label).reason, 'the row shows Request sent for another time');
 });
 
 test('expected Request sent for: Change and Cancel offered, nothing of a suggestion, never a suggestion this load', () => {

@@ -6,9 +6,9 @@ const adapterApi = require('./call-request-adapter')
 
 const {
   createController, install, hostAllowed, gate, mentionsTime, spot, format, inputValues, fromInputs,
-  city, readMessages, readAnswer, quoteSourceAt, textMatch, callTypesFrom, openRequest, rowView,
-  panelUrl, selectionOf, READ_TIME_URL, SETTINGS_URLS, PANEL_FALLBACK_MS, FROM_PANEL, TO_PANEL,
-  TIP_KEY_PREFIX, DISMISSED_KEY_PREFIX, LAYER_ATTRIBUTE, PANEL_MARKER,
+  city, readMessages, readAnswer, quoteSourceAt, textMatch, callTypesFrom, openRequest, bookedCall, rowView,
+  panelUrl, selectionOf, READ_TIME_URL, SETTINGS_URLS, PANEL_FALLBACK_MS, PANEL_HEIGHT, FROM_PANEL, TO_PANEL,
+  TIP_KEY_PREFIX, DISMISSED_KEY_PREFIX, LAYER_ATTRIBUTE, PANEL_MARKER, ICONS, ICON_FILES, CALENDAR_PAGE, CALL_MINUTES,
 } = row
 
 const STAGING = 'the-starters-3-0.webflow.io'
@@ -383,6 +383,9 @@ function page(options = {}) {
       selectionEvent = event
       for (const handler of calls.selectedHandlers) handler(event)
     },
+    fireWindow(type, event = {}) {
+      for (const handler of windowListeners.get(type) || []) handler(Object.assign({ type }, event))
+    },
     postFromPanel(data, source = panelWindow) {
       for (const handler of windowListeners.get('message') || []) handler({ data: Object.assign({ type: FROM_PANEL, nonce: 'nonce-1' }, data), source })
     },
@@ -633,20 +636,36 @@ test('the panel says ready, draws each view the top window sends with its nonce,
   assert.deepEqual(actions(), ['rendered', 'ready'])
   assert.ok(panel.posted.every((entry) => entry.message.type === FROM_PANEL && entry.message.nonce === 'nonce-x' && entry.target === '*'))
 
+  // A: the Figma idle row.
+  assert.equal(panel.row.textContent, 'Agreed on a time?Send call request')
+  assert.match(panel.row.innerHTML, /class="btn outline" data-a="open-picker">Send call request<span class="ico i-cal12"/)
+
   panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'suggest', label: THURSDAY_LABEL, proposed: true } })
-  assert.match(panel.row.innerHTML, /Send call request/)
-  assert.match(panel.row.innerHTML, /Not agreed yet/)
+  assert.match(panel.row.innerHTML, /<span class="full">Send call request<\/span><span class="short">Send<\/span>/)
+  assert.match(panel.row.innerHTML, /From the chat · not agreed yet/)
+  assert.match(panel.row.innerHTML, /data-a="dismiss" aria-label="Dismiss"><span class="ico i-x20"/)
   assert.equal(panel.row.className, 'crt-row sug')
   const rendered = panel.posted[panel.posted.length - 1].message
   assert.equal(rendered.action, 'rendered')
   assert.equal(rendered.mode, 'suggest')
   assert.ok(rendered.text.includes(THURSDAY_LABEL))
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'suggest', label: THURSDAY_LABEL, proposed: false } })
+  assert.match(panel.row.innerHTML, /<span class="k">From the chat<\/span><b>Thu, 17 Dec · 5:00 PM<\/b>/)
 
   panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'sent', label: '<b>x</b>' } })
-  assert.match(panel.row.innerHTML, /Request sent for/)
+  assert.match(panel.row.innerHTML, /<span class="k">Request sent<\/span>/)
   assert.match(panel.row.innerHTML, /data-a="change"/)
   assert.match(panel.row.innerHTML, /data-a="cancel"/)
   assert.ok(panel.row.innerHTML.includes('&lt;b&gt;x&lt;/b&gt;'))
+  assert.equal(panel.row.className, 'crt-row')
+
+  // G: the booked call, with its type, and no buttons (no Join yet).
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'booked', label: THURSDAY_LABEL, callType: 'free' } })
+  assert.equal(panel.row.textContent, 'Call booked · Free Call' + THURSDAY_LABEL)
+  assert.doesNotMatch(panel.row.innerHTML, /data-a=/)
+  assert.equal(panel.posted[panel.posted.length - 1].message.mode, 'booked')
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'booked', label: THURSDAY_LABEL, callType: '<i>' } })
+  assert.equal(panel.row.textContent, 'Call booked' + THURSDAY_LABEL)
 
   // Wrong nonce, wrong type, or not from the top window: ignored.
   const before = panel.posted.length
@@ -672,7 +691,7 @@ test('install refuses every host but the staging site and localhost, and touches
 test('e2e 1: the Brand\'s "yes" to Thursday 5pm shows as the suggestion in the panel, after one read-time call', async () => {
   const p = page()
   assert.equal(p.calls.panels.length, 1)
-  assert.equal(p.calls.panels[0].height, 56)
+  assert.equal(p.calls.panels[0].height, 64)
   assert.equal(p.calls.panels[0].show, true)
   assert.ok(p.calls.panels[0].url.startsWith('data:text/html'))
   assert.deepEqual(p.calls.subscriptions, [CONVERSATION])
@@ -921,7 +940,7 @@ function rowButton(p, action) {
   return p.container.querySelector('[data-starters-call-request-row]').querySelector('[data-a="' + action + '"]')
 }
 
-test('e2e 3: the picker opens with the suggested time and sends it through the adapter; the row then shows Request sent for', async () => {
+test('e2e 3: the picker opens with the suggested time and sends it through the adapter; the row then shows Request sent', async () => {
   const p = await overlayPage()
   rowButton(p, 'open-picker').click()
   await settle()
@@ -931,6 +950,11 @@ test('e2e 3: the picker opens with the suggested time and sends it through the a
   assert.deepEqual({ date: snapshot.picker.date, time: snapshot.picker.time }, { date: '2026-12-17', time: '17:00' })
   assert.equal(snapshot.picker.sendEnabled, true)
   assert.deepEqual(snapshot.callTypes, ['free'])
+  // Who books what, from the Starter's call types; client mode closes booking 2 hours before.
+  assert.equal(snapshot.picker.help, 'Brandy books a Free Call. Booking closes 2 hours before the call.')
+  assert.equal(snapshot.picker.calendarLink, false)
+  // Same timezone for both: no "sees" line.
+  assert.equal(p.container.querySelector('[data-starters-call-request-tz]').hasAttribute('hidden'), true)
   assert.deepEqual(p.calls.settings.map((call) => [call.type, call.method, /^Bearer bearer-\d+$/.test(call.authorization)]), [['free', 'GET', true], ['paid', 'GET', true]])
   const send = p.container.querySelector('[data-starters-call-request-send]')
   assert.equal(send.textContent, 'Send to Brandy')
@@ -953,14 +977,13 @@ test('e2e 3: the picker opens with the suggested time and sends it through the a
   assert.equal(snapshot.dialog, '')
   assert.deepEqual(snapshot.view, { mode: 'sent', label: THURSDAY_LABEL, proposed: false })
   const overlay = p.container.querySelector('[data-starters-call-request-row]')
-  assert.ok(overlay.textContent.includes('Request sent for'))
-  assert.ok(overlay.textContent.includes(THURSDAY_LABEL))
+  assert.equal(overlay.textContent, 'Request sent' + THURSDAY_LABEL + 'ChangeCancel')
   assert.ok(rowButton(p, 'change'))
   assert.ok(rowButton(p, 'cancel'))
   // Sending closes the first-time tip for good.
   assert.equal(p.storageMap.get(TIP_KEY_PREFIX + ME), '1')
 
-  // The card arriving in the conversation keeps the row on Request sent for,
+  // The card arriving in the conversation keeps the row on Request sent,
   // and is not a chat message for the gate.
   const reads = p.calls.readTime.length
   p.deliver(CONVERSATION, [cardMessage('msg_card_new', THURSDAY_5PM, NOW + 10, { requestId: 'req-new-1' })].concat(SEED))
@@ -1010,10 +1033,9 @@ test('the client-mode too-soon rule shows inline for a time under 2 hours away',
   assert.equal(p.calls.sends.length, 0)
 })
 
-test('the picker explains, and will not send, when the Starter offers no call type or has no calendar', async () => {
+test('the picker explains, and will not send, when the Starter offers no call type or the settings cannot be read', async () => {
   const cases = [
     [{ free: json(200, BOOKABLE(false)), paid: json(200, BOOKABLE(false)) }, 'no_call_types'],
-    [{ free: json(200, { readiness: { calendar_connected: false, bookable: false } }), paid: json(404, {}) }, 'calendar_not_connected'],
     [{ free: json(500, {}), paid: json(200, BOOKABLE(false)) }, 'unavailable'],
   ]
   for (const [settings, reason] of cases) {
@@ -1022,6 +1044,8 @@ test('the picker explains, and will not send, when the Starter offers no call ty
     await settle()
     const snapshot = p.controller.snapshot()
     assert.equal(snapshot.picker.note, adapterApi.REASONS[reason], reason)
+    assert.equal(snapshot.picker.calendarLink, false)
+    assert.equal(snapshot.picker.help, '')
     assert.equal(snapshot.picker.sendEnabled, false)
     p.container.querySelector('[data-starters-call-request-send]').click()
     await settle()
@@ -1029,12 +1053,71 @@ test('the picker explains, and will not send, when the Starter offers no call ty
   }
 })
 
+test('C: with no calendar the picker links to the dashboard calendar, keeps the time, and reads the settings again when the tab is back', async () => {
+  let connected = false
+  const p = await overlayPage({
+    settings: {
+      get free() { return json(200, connected ? BOOKABLE(true) : { readiness: { calendar_connected: false, bookable: false } }) },
+      get paid() { return json(404, {}) },
+    },
+  })
+  rowButton(p, 'open-picker').click()
+  await settle()
+  let snapshot = p.controller.snapshot()
+  assert.equal(snapshot.picker.calendarLink, true)
+  assert.equal(snapshot.picker.note, '')
+  assert.equal(snapshot.picker.sendEnabled, false)
+  const link = p.container.querySelector('[data-a="connect-calendar"]')
+  assert.equal(link.tagName, 'A')
+  // A fixed same-site path (the Starter dashboard's Calendar section), never
+  // another origin and never built from data.
+  assert.equal(CALENDAR_PAGE, '/starter-dashboard')
+  assert.equal(link.getAttribute('href'), '/starter-dashboard')
+  assert.equal(link.getAttribute('target'), '_blank')
+  assert.equal(link.getAttribute('rel'), 'noopener noreferrer')
+  assert.equal(link.textContent, 'Connect calendar')
+  p.container.querySelector('[data-starters-call-request-send]').click()
+  await settle()
+  assert.equal(p.calls.sends.length, 0)
+
+  // A focus without the link pressed reads nothing.
+  const reads = p.calls.settings.length
+  p.fireWindow('focus')
+  await settle()
+  assert.equal(p.calls.settings.length, reads)
+
+  // The Starter connects a calendar in the other tab and comes back.
+  link.click()
+  connected = true
+  p.fireWindow('focus')
+  await settle()
+  snapshot = p.controller.snapshot()
+  assert.equal(p.calls.settings.length, reads + 2)
+  assert.equal(snapshot.picker.calendarLink, false)
+  assert.deepEqual({ date: snapshot.picker.date, time: snapshot.picker.time }, { date: '2026-12-17', time: '17:00' })
+  assert.equal(snapshot.picker.sendEnabled, true)
+  // Only once per press.
+  p.fireWindow('focus')
+  await settle()
+  assert.equal(p.calls.settings.length, reads + 2)
+})
+
 test('the picker shows the Brand\'s time when read-time says the time was meant in another timezone', async () => {
   const p = await overlayPage({ readTime: json(200, { ...AGREED, start_utc: '2026-12-17T14:00:00.000Z', timezone: 'America/New_York', quote: '9am EST' }) })
   rowButton(p, 'open-picker').click()
   await settle()
-  const tz = p.container.querySelector('[data-starters-call-request-send]').parentNode.querySelector('div')
-  assert.ok(p.container.textContent.includes('Brandy sees Thu, 17 Dec · 9:00 AM (New York)'), tz && tz.textContent)
+  const tz = p.container.querySelector('[data-starters-call-request-tz]')
+  assert.equal(tz.hasAttribute('hidden'), false)
+  // Same day for both: the Brand's time only, in bold (11180:1844).
+  assert.equal(tz.textContent, 'Brandy sees 9:00 AM in New York')
+  assert.equal(tz.querySelector('b').textContent, '9:00 AM')
+  // Another day for the Brand: the date too.
+  const time = p.container.querySelector('[data-starters-call-request-time]')
+  time.value = '02:00'
+  time.dispatch('input')
+  assert.equal(tz.textContent, 'Brandy sees Wed, 16 Dec · 8:00 PM in New York')
+  time.value = '15:00'
+  time.dispatch('input')
   p.container.querySelector('[data-starters-call-request-send]').click()
   await settle()
   assert.equal(p.calls.sends[0].params.custom.brandTz, 'America/New_York')
@@ -1115,8 +1198,7 @@ test('Q6: the first-time tip shows once per member', async () => {
   const p = await overlayPage()
   assert.equal(p.controller.snapshot().tip, true)
   const tip = p.container.querySelector('[data-starters-call-request-tip]')
-  assert.ok(tip.textContent.includes('New: send a call request'))
-  assert.ok(tip.textContent.includes('Agreed on a time in chat? Send it here and the brand can book it in one click.'))
+  assert.equal(tip.textContent, 'NewSend a call requestAgreed on a time in the chat? Send it here and the brand can book it from the chat.Got it')
   tip.querySelector('[data-a="tip-got-it"]').click()
   assert.equal(p.controller.snapshot().tip, false)
   assert.equal(p.storageMap.get(TIP_KEY_PREFIX + ME), '1')
@@ -1266,4 +1348,202 @@ test('the snapshot never carries member or conversation ids', async () => {
   assert.ok(!text.includes(ME))
   assert.ok(!text.includes(BRAND))
   assert.ok(!text.includes(CONVERSATION))
+})
+
+/* ---------- the Figma design (US-004 restyle) ---------- */
+
+const fs = require('node:fs')
+const path = require('node:path')
+const ASSETS = path.join(__dirname, '..', 'assets', 'call-request-row')
+
+function panelStyle() {
+  const html = decodeURIComponent(panelUrl('n').slice('data:text/html;charset=utf-8,'.length))
+  return /<style>([\s\S]*?)<\/style>/.exec(html)[1]
+}
+
+test('each row icon is the exact Figma SVG file, drawn at its own size as a data URL', () => {
+  assert.deepEqual(fs.readdirSync(ASSETS).sort(), Object.values(ICON_FILES).map(([file]) => file).sort())
+  const style = panelStyle()
+  for (const [name, [file, size]] of Object.entries(ICON_FILES)) {
+    const svg = fs.readFileSync(path.join(ASSETS, file), 'utf8')
+    assert.equal(ICONS[name], svg, file + ' differs from the module')
+    assert.match(svg, new RegExp('width="' + size + '" height="' + size + '"'), file + ' size')
+    if (name === 'down16') continue
+    const rule = new RegExp('\\.i-' + name + '\\{width:' + size + 'px;height:' + size + 'px;background-image:url\\("data:image/svg\\+xml,([^"]+)"\\)\\}').exec(style)
+    assert.ok(rule, name + ' has no rule in the panel page')
+    assert.equal(decodeURIComponent(rule[1]), svg)
+  }
+  assert.doesNotMatch(style, /background-size/)
+  // No raw markup inside the panel page's stylesheet.
+  assert.equal(style.includes('<'), false)
+})
+
+test('the panel page wears the Figma tokens: 64 px row, silver top line, sunny-melon spotted time, 36 px icon boxes', () => {
+  const style = panelStyle()
+  assert.equal(PANEL_HEIGHT, 64)
+  assert.ok(style.includes('.crt-row{height:64px;display:flex;align-items:center;gap:12px;padding:10px 16px;border-top:2px solid #EEE;background:#fff;'))
+  assert.ok(style.includes('.crt-row.sug{background:#EFFBA8}'))
+  assert.ok(style.includes('.crt-row.sug .wrap{background:#434B43}'))
+  assert.ok(style.includes('.crt-row .wrap.ok{background:#81D187}'))
+  assert.ok(style.includes('.crt-row .btn.primary{background:#1E211E;color:#fff}'))
+  // A phone shows E with Change alone (Figma E), so the time reads in full.
+  assert.ok(style.includes('@media (max-width:420px){.crt-row{padding:8px 12px}.crt-row .wrap.clock{width:32px;height:32px}.crt-row .full{display:none}.crt-row .short{display:inline}.crt-row .btn.cancel{display:none}}'))
+  // Small buttons are Figma's 30 px with the 1.25 px border inside.
+  assert.ok(style.includes('.crt-row .btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 10.75px;border:1.25px solid #1E211E;'))
+  const panel = runPanel(panelUrl('nonce-x'))
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'sent', label: THURSDAY_LABEL } })
+  assert.match(panel.row.innerHTML, /<button type="button" class="btn outline cancel" data-a="cancel">Cancel<\/button>/)
+})
+
+test('QA: Figma button and tip sizes (30 px small buttons, 46 / 42 px Send, a 138 px tip)', async () => {
+  const p = await overlayPage()
+  const css = p.doc.head.children[0].textContent
+  const L = '[' + LAYER_ATTRIBUTE + ']'
+  assert.ok(css.includes(L + ' .scr-link{display:inline-flex;align-items:center;justify-content:center;height:30px;padding:0 10.75px;border:1.25px solid #1E211E;'))
+  assert.ok(css.includes(L + ' .scr-tip-ok{width:100%;height:30px;padding:0 10.75px;border:1.25px solid #EFFBA8;'))
+  assert.ok(css.includes(L + ' .scr-send{display:flex;align-items:center;justify-content:center;width:100%;height:46px;padding:0 18.75px;'))
+  assert.ok(css.includes(L + '.scr-narrow .scr-send{height:42px;padding:0 14.75px}'))
+  // Tip 11184:1850: 14 + 28 + 6 + 40 + 6 + 30 + 14 = 138, with no extra margin on Got it.
+  assert.ok(css.includes('padding:14px 16px;display:flex;flex-direction:column;gap:6px;'))
+  assert.ok(css.includes(L + ' .scr-tip-title{display:flex;align-items:center;gap:8px;height:28px;font-size:14px;font-weight:600;line-height:24px}'))
+  assert.ok(css.includes(L + ' .scr-tip-new{padding:4px 6px;border-radius:3px;background:#fff;color:#1E211E;font-size:12px;font-weight:700;line-height:20px}'))
+  assert.ok(css.includes(L + ' .scr-tip-body{font-size:12px;line-height:20px;color:#fff}'))
+  assert.doesNotMatch(css, /scr-tip-ok\{[^}]*margin/)
+})
+
+test('QA: on a phone Cancel lives in the Change sheet; it confirms, then cancels through the adapter', async () => {
+  const friday = '2026-12-18T09:00:00.000Z'
+  const p = await overlayPage({
+    messages: [cardMessage('c1', friday, NOW - 1000)],
+    adapterOptions: { mode: 'server' },
+    serverFetch: async () => json(200, { request: { request_id: 'req_c1', status: 'cancelled', start_utc: friday, closes_utc: '2026-12-18T07:00:00.000Z', starter_tz: TZ, brand_tz: TZ, call_types: ['free'] } }),
+  })
+  // The row's own Cancel is the one a phone hides.
+  assert.equal(rowButton(p, 'cancel').getAttribute('class'), 'btn outline cancel')
+  rowButton(p, 'change').click()
+  await settle()
+  assert.equal(p.controller.snapshot().dialog, 'change')
+  const link = p.container.querySelector('[data-a="cancel-request"]')
+  assert.equal(link.textContent, 'Cancel this request')
+  link.click()
+  // The same confirm step as the row's Cancel.
+  assert.equal(p.controller.snapshot().dialog, 'cancel')
+  p.container.querySelector('[data-starters-call-request-cancel]').click()
+  await settle()
+  assert.equal(p.controller.snapshot().dialog, '')
+  assert.equal(p.controller.snapshot().view.mode, 'default')
+  assert.equal(p.calls.sends.length, 0)
+
+  // A new request's sheet has no Cancel.
+  const fresh = await overlayPage()
+  rowButton(fresh, 'open-picker').click()
+  await settle()
+  assert.equal(fresh.container.querySelector('[data-a="cancel-request"]'), null)
+})
+
+test('QA: in client mode the Change sheet\'s Cancel shows the adapter\'s reason, and nothing is sent', async () => {
+  const friday = '2026-12-18T09:00:00.000Z'
+  const p = await overlayPage({ messages: [cardMessage('c1', friday, NOW - 1000)] })
+  rowButton(p, 'change').click()
+  await settle()
+  p.container.querySelector('[data-a="cancel-request"]').click()
+  p.container.querySelector('[data-starters-call-request-cancel]').click()
+  await settle()
+  assert.ok(p.container.textContent.includes(adapterApi.REASONS.backend_not_connected))
+  assert.equal(p.controller.snapshot().view.mode, 'sent')
+  assert.equal(p.calls.sends.length, 0)
+})
+
+test('G: a booked call keeps its row until the call is over, by call type', () => {
+  const start = '2026-12-16T09:00:00.000Z'
+  const at = Date.parse(start)
+  const booked = (extra) => readMessages([cardMessage('b1', start, NOW - 1000, Object.assign({ status: 'booked', callType: 'free' }, extra))], ME, adapterApi.parseCard).cards
+  assert.equal(bookedCall(booked(), at + 29 * 60000).requestId, 'req_b1')
+  assert.equal(bookedCall(booked(), at + CALL_MINUTES.free * 60000), null)
+  assert.equal(bookedCall(booked({ callType: 'paid' }), at + 59 * 60000).requestId, 'req_b1')
+  assert.equal(bookedCall(booked({ callType: 'paid' }), at + 60 * 60000), null)
+  // No known type: the longer call.
+  assert.equal(bookedCall(booked({ callType: undefined }), at + 59 * 60000).requestId, 'req_b1')
+  assert.equal(bookedCall(booked({ status: 'open' }), NOW), null)
+  assert.equal(bookedCall([], NOW), null)
+})
+
+test('G: the row view puts an open request first, then a booked call, and a newer different time above both', () => {
+  const base = { now: NOW, dismissed: new Set(), open: null, starterTz: TZ }
+  const booked = { startUtc: THURSDAY_5PM, createdAt: NOW - 5000, callType: 'paid' }
+  assert.deepEqual(rowView({ ...base, suggestion: null, booked }), { mode: 'booked', label: THURSDAY_LABEL, startUtc: THURSDAY_5PM, callType: 'paid' })
+  assert.equal(rowView({ ...base, suggestion: null, booked: { ...booked, callType: 'other' } }).callType, '')
+  const open = { startUtc: '2026-12-18T09:00:00.000Z', createdAt: NOW - 4000 }
+  assert.equal(rowView({ ...base, suggestion: null, booked, open }).mode, 'sent')
+  // The booked call's own time never comes back as a suggestion.
+  const same = { at: new Date(THURSDAY_5PM), sourceAt: NOW - 1000, status: 'agreed' }
+  assert.equal(rowView({ ...base, suggestion: same, booked }).mode, 'booked')
+  // A newer message with another time does.
+  const other = { at: new Date('2026-12-18T09:00:00.000Z'), sourceAt: NOW - 1000, status: 'agreed' }
+  assert.equal(rowView({ ...base, suggestion: other, booked }).mode, 'suggest')
+  assert.equal(rowView({ ...base, suggestion: { ...other, sourceAt: NOW - 9000 }, booked }).mode, 'booked')
+})
+
+test('G: a booked card in the chat shows the booked row with its call type, no buttons, and no tip', async () => {
+  const p = await overlayPage({ messages: [cardMessage('b1', THURSDAY_5PM, NOW - 1000, { status: 'booked', callType: 'free' })] })
+  const overlay = p.container.querySelector('[data-starters-call-request-row]')
+  assert.equal(overlay.getAttribute('data-starters-call-request-row'), 'booked')
+  assert.equal(overlay.textContent, 'Call booked · Free Call' + THURSDAY_LABEL)
+  assert.equal(overlay.querySelectorAll('[data-a]').length, 0)
+  const snapshot = p.controller.snapshot()
+  assert.equal(snapshot.view.mode, 'booked')
+  assert.equal(snapshot.shown.mode, 'booked')
+  assert.ok(snapshot.firstShownAt.booked > 0)
+  assert.equal(snapshot.tip, false)
+})
+
+test('the drawn-over rows match the panel page: A, B with the short mobile label, and E keeps Change and Cancel', async () => {
+  const idle = await overlayPage({ messages: [chatMessage('h1', BRAND, 'Thanks for the portfolio!', NOW - 1000)] })
+  const a = idle.container.querySelector('[data-starters-call-request-row]')
+  assert.equal(a.textContent, 'Agreed on a time?Send call request')
+  assert.equal(rowButton(idle, 'open-picker').getAttribute('class'), 'btn outline')
+
+  const spotted = await overlayPage()
+  const b = spotted.container.querySelector('[data-starters-call-request-row]')
+  assert.equal(b.getAttribute('class'), 'crt-row scr-overlay-row sug')
+  assert.equal(b.textContent, 'From the chat' + THURSDAY_LABEL + 'Send call requestSend')
+  assert.equal(rowButton(spotted, 'dismiss').getAttribute('aria-label'), 'Dismiss')
+
+  const friday = '2026-12-18T09:00:00.000Z'
+  const sent = await overlayPage({ messages: [cardMessage('c1', friday, NOW - 1000)] })
+  assert.ok(rowButton(sent, 'change'))
+  assert.ok(rowButton(sent, 'cancel'))
+})
+
+test('the first-time tip, the picker and its sheet carry the Figma pieces', async () => {
+  const p = await overlayPage()
+  const tip = p.container.querySelector('[data-starters-call-request-tip]')
+  assert.equal(tip.querySelector('[data-a="tip-got-it"]').getAttribute('class'), 'scr-tip-ok')
+  rowButton(p, 'open-picker').click()
+  await settle()
+  const send = p.container.querySelector('[data-starters-call-request-send]')
+  const box = send.parentNode
+  assert.equal(box.getAttribute('class'), 'scr-box')
+  // The grabber (shown on a phone), the title with the x icon, the two fields.
+  assert.equal(box.children[0].getAttribute('class'), 'scr-grab')
+  assert.equal(box.children[1].textContent, 'Send a call request')
+  assert.ok(box.querySelector('[data-a="close"]'))
+  assert.equal(box.children[2].getAttribute('class'), 'scr-fields')
+  const css = p.doc.head.children[0].textContent
+  assert.ok(css.includes('.scr-box{position:absolute;right:max(16px,calc(62% - 400px));bottom:160px;width:384px;'))
+  assert.ok(css.includes('.scr-send:disabled{background:#E4E4E4;border-color:#E4E4E4;color:#CCCDCC;cursor:default}'))
+  assert.ok(css.includes('.scr-narrow .scr-box{left:0;right:0;bottom:0;width:auto;max-width:none;border:0;border-radius:20px 20px 0 0;padding:10px 16px 24px;box-shadow:none}'))
+  assert.ok(css.includes('.scr-narrow .scr-scrim{background:rgba(0,0,0,.45)}'))
+  assert.ok(css.includes('.scr-tip{position:absolute;right:max(12px,calc(62% - 428px));bottom:172px;width:416px;'))
+})
+
+test('server mode leaves the closing rule out of the picker\'s help line, and two call types read as a choice', async () => {
+  const p = await overlayPage({
+    adapterOptions: { mode: 'server' },
+    settings: { free: json(200, BOOKABLE(true)), paid: json(200, BOOKABLE(true)) },
+    serverFetch: async () => json(500, {}),
+  })
+  rowButton(p, 'open-picker').click()
+  await settle()
+  assert.equal(p.controller.snapshot().picker.help, 'Brandy picks Free Call or Paid Call when booking.')
 })
