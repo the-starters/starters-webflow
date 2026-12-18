@@ -46,6 +46,11 @@
  *   - Seen-state persists per member in Memberstack member JSON under
  *     json.tours[tourId], so a tour shows once per member, not per device.
  *     Logged-out visitors on public pages fall back to localStorage.
+ *   - A tour and a shared modal (.modal_dialog) are never open together:
+ *     driver.js turns off pointer events on the whole page and an open modal
+ *     makes the tour popover inert, so neither could be clicked. An automatic
+ *     or ?tour= start waits until the modal closes, and a modal that opens
+ *     during a tour closes the tour.
  *   - driver.js (MIT) JS + CSS load from jsDelivr on demand, pinned to an
  *     exact version, only when the page actually has an eligible tour.
  *
@@ -70,6 +75,7 @@
   var DRIVER_LOAD_TIMEOUT_MS = 15000
   var MEMBERSTACK_TIMEOUT_MS = 10000
   var SETTLE_DELAY_MS = 1000
+  var MODAL_POLL_MS = 200
   var GUEST_STORAGE_KEY = 'thestarters:v3-tours-seen'
 
   // Identical to v3/route-guard.js, v3/auth-route.js and opportunities-3.0.js
@@ -505,7 +511,18 @@
     }
   }
 
-  async function memberMarkSeen(memberstack, tourId) {
+  function guestUnmarkSeen(tourId) {
+    try {
+      var seen = guestSeenIds().filter(function (id) {
+        return id !== tourId
+      })
+      window.localStorage.setItem(GUEST_STORAGE_KEY, JSON.stringify(seen))
+    } catch (error) {
+      // Blocked storage: nothing was stored.
+    }
+  }
+
+  async function memberSetSeen(memberstack, tourId, seen) {
     try {
       await queueMemberJsonWrite(async function () {
         var response = await memberstack.getMemberJSON()
@@ -516,7 +533,8 @@
             tours[id] = json.tours[id]
           })
         }
-        tours[tourId] = new Date().toISOString()
+        if (seen) tours[tourId] = new Date().toISOString()
+        else delete tours[tourId]
         json.tours = tours
         await memberstack.updateMemberJSON({ json: json })
       })
@@ -643,11 +661,100 @@
     }
   }
 
+  // ---------------------------------------------------------------------
+  // Shared modals (global-embeds/modal/modal.js)
+  // ---------------------------------------------------------------------
+
+  // Set when the visitor used a button of the setup dialog
+  // (v3/starter-setup-gate.js): they are setting up Stripe or their hours, so
+  // the tour leaves them alone until a later visit.
+  var setupActionUsed = false
+  // Called when a modal closes a tour that is still on its first step.
+  var onInterrupted = null
+
+  function modalIsOpen() {
+    return Boolean(document.querySelector('.modal_dialog[open]'))
+  }
+
+  // Resolves once no shared modal is open: true when a tour may start.
+  function waitForModalsClosed() {
+    return new Promise(function (resolve) {
+      if (!modalIsOpen()) return resolve(!setupActionUsed)
+      var timer = window.setInterval(function () {
+        if (modalIsOpen()) return
+        window.clearInterval(timer)
+        resolve(!setupActionUsed)
+      }, MODAL_POLL_MS)
+    })
+  }
+
+  function tourIsActive() {
+    if (document.querySelector('.driver-popover')) return true
+    return Boolean(
+      activeInstance &&
+        typeof activeInstance.isActive === 'function' &&
+        activeInstance.isActive(),
+    )
+  }
+
+  function wireModals() {
+    document.addEventListener(
+      'click',
+      function (event) {
+        var target = event.target
+        if (
+          target &&
+          typeof target.closest === 'function' &&
+          target.closest('.modal_dialog [data-setup-action]')
+        ) {
+          setupActionUsed = true
+        }
+      },
+      true,
+    )
+    window.addEventListener('modal-open', function () {
+      if (!tourIsActive()) return
+      var interrupted = onInterrupted
+      onInterrupted = null
+      var onFirstStep = activeInstance.isFirstStep()
+      activeInstance.destroy()
+      tourStartInFlight = false
+      if (interrupted && onFirstStep) interrupted()
+    })
+  }
+
+  // Starts a tour as soon as no modal is open. A modal that opens while the
+  // tour is still on its first step takes over: the tour counts as not seen and
+  // starts again after the modal closes. Later steps count as seen.
+  // setSeen(boolean) persists the seen-state; null for a replay.
+  async function startWhenClear(tour, setSeen) {
+    if (!(await waitForModalsClosed())) return
+    // Hydration may have removed the tour's markup entirely; re-check.
+    if (!document.querySelector(tour.steps[0].selector)) return
+    var instance = await startTour(tour)
+    if (!instance) {
+      // A modal opened while driver.js was loading.
+      if (modalIsOpen()) return startWhenClear(tour, setSeen)
+      return
+    }
+    onInterrupted = function () {
+      Promise.resolve(setSeen && setSeen(false))
+        .then(function () {
+          return startWhenClear(tour, setSeen)
+        })
+        .catch(function (error) {
+          console.error('[v3-onboarding-tour] Tour restart failed', error)
+        })
+    }
+    if (setSeen) await setSeen(true)
+  }
+
   async function startTour(tour) {
-    if (tourStartInFlight || document.querySelector('.driver-popover')) {
+    if (tourStartInFlight || modalIsOpen() || tourIsActive()) {
       return null
     }
     tourStartInFlight = true
+    onInterrupted = null
     restoreOpenedDisclosure()
     if (endWatchInterval !== null) {
       window.clearInterval(endWatchInterval)
@@ -658,6 +765,10 @@
     try {
       injectThemeStyle()
       var driverFactory = await loadDriver()
+      if (modalIsOpen()) {
+        tourStartInFlight = false
+        return null
+      }
       // Build once: disclosure steps whose control is hidden get dropped, so
       // the built count (not tour.steps) decides the progress indicator.
       var driverSteps = buildDriverSteps(tour)
@@ -871,6 +982,7 @@
     if (!tours.length) return
     wireManualTriggers(tours)
     wireKeyboardShortcut(tours)
+    wireModals()
     var replay = replayRequestFromQuery(window.location.search)
 
     // Wait for the route guard where present, so a redirecting page never
@@ -916,8 +1028,7 @@
         return
       }
       await waitForSettle()
-      if (!document.querySelector(requested.steps[0].selector)) return
-      await startTour(requested)
+      await startWhenClear(requested, null)
       return
     }
 
@@ -935,14 +1046,17 @@
     if (!target) return
 
     await waitForSettle()
-    // Hydration may have removed the tour's markup entirely; re-check.
-    if (!document.querySelector(target.steps[0].selector)) return
-
-    var instance = await startTour(target)
-    if (instance && target.once) {
-      if (member && member.id) await memberMarkSeen(memberstack, target.id)
-      else guestMarkSeen(target.id)
-    }
+    await startWhenClear(
+      target,
+      target.once
+        ? function (seen) {
+            if (member && member.id) {
+              return memberSetSeen(memberstack, target.id, seen)
+            }
+            return seen ? guestMarkSeen(target.id) : guestUnmarkSeen(target.id)
+          }
+        : null,
+    )
   }
 
   window.StartersV3OnboardingTour = {
