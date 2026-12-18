@@ -28,7 +28,8 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   and the checker sees the deployed row. See
   [Starter action row and time picker](#starter-action-row-and-time-picker).
 - The call request card (US-005) is built in the `the-starters-3-0` theme
-  and not pushed to TalkJS yet; it goes to the TalkJS test-mode app first.
+  to Jerico's Figma design. Only the earlier mockup version is on the
+  TalkJS test-mode app's clone; the live app is untouched.
   See [Call request card](#call-request-card).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15, with a per-load refresh marker on both tags so browsers never
@@ -870,59 +871,84 @@ theme from the card's custom data
 ([contract](MESSAGES-CALL-REQUEST-CONTRACT.md#the-card)). The theme part is
 US-005; the buttons' handler is US-006 (filled in below by US-006).
 
+- **Design source:** Jerico's Figma file `QPZC8rJROId5dr19xKosjq`, page
+  `11185:37610` "Call Request Updates" (Brand side `11183:1800`, Starter
+  states `11182:1774`). It replaced the owner-approved HTML mockup on
+  2026-12-18; sizes, colours, icons and copy follow the frames.
 - **Status:** built in
-  [`talkjs-themes/the-starters-3-0/UserMessage.template`](../../talkjs-themes/the-starters-3-0/UserMessage.template)
-  from the owner-approved mockup, template lint clean. Not pushed to any
-  TalkJS app yet. It goes to the TalkJS **test-mode** app first (the one the
-  staging site uses), through the theme tools' test target; the live app is
-  not touched until the owner says so. The committed folder is the rollback.
+  [`talkjs-themes/the-starters-3-0/UserMessage.template`](../../talkjs-themes/the-starters-3-0/UserMessage.template),
+  template lint clean. The mockup version (commit a7521de1) is on the TalkJS
+  **test-mode** app's clone `the-starters-3-0-qa`; the Figma version is not
+  pushed yet. The live app is not touched until the owner says so. The
+  committed folder is the rollback.
 - **Where it shows:** `/messages` only. The profile modal theme
   (`the-starters-3-0-profile`) has no card and shows the message text.
 
 ### What each person sees
 
 The Starter sends the card, so the theme knows the viewer from `sender.isMe`.
+`{name}` is the other person's name.
 
-| Status | Brand | Starter |
+| Status | Figma frame | Brand | Starter |
+| --- | --- | --- | --- |
+| `open` | Ready to book `11183:1807`; Starter E `11182:1926` | Calendar icon, "Call request", "Thu, 26 Nov", "6:00 PM · your time", video icon "Video call · link sent when booked", **Book this call**, **Decline**, "Book by 4:00 PM" | Sky-blue border, "Call request sent", the date and time, the video line, yellow pill "Waiting for {name} to book", "Closes 4:00 PM" |
+| `booked` | Booked `11183:1880` | Green calendar, "Call booked", the date and time, "Free Call · 30 min · Video call" or "Paid Call · 60 min · Video call" from `callType` | The same (no Starter frame; the Brand card is reused) |
+| `replaced` | Replaced `11183:1932` | "Call request · Replaced", struck-through date, "{name} sent a new time below." | "You sent a new time below." |
+| `cancelled` | Starter cancelled `11183:1901` | "Call request · Cancelled", "{name} cancelled this request." | "You cancelled this request." |
+| `declined` | Brand declined `11183:1913` | "Call request · Declined", "You declined this time." | "{name} declined this time." |
+| `expired` | Closed: Brand `11183:1960`, Starter F `11182:1971` | "Call request · Closed", "Booking closed 2 hours before the call. Ask {name} for a new time." | "Booking closed 2 hours before the call. {name} didn't book." |
+
+Closed cards strike through the date and fade the date and time. "2 hours"
+appears only when the card's `closesUtc` is exactly 2 hours before
+`startUtc`; otherwise the copy says "Booking closed before the call", since
+JP's notice rule may differ. Any other status, a card without `startUtc`,
+`starterTz` or `brandTz`, or a message without `type` `call_request`, stays a
+normal bubble with the message text. JP's status edits need no theme change.
+
+Width: 300px on desktop, 272px at 644px and below (the Figma mobile frames).
+
+### What the Figma frames show that the card leaves out
+
+| Figma element | Why it is left out | What would add it |
 | --- | --- | --- |
-| `open` | "Call request", Call with the Starter, the time (your time), the call length, **Book this call**, **Decline**, Book by the closing time | "Call request sent", Call with the Brand, the time, the call length, Waiting for the Brand to book by the closing time |
-| `replaced` | Greyed. "Starter sent a new time below." | Greyed. "You sent a new time below." |
-| `cancelled` | Greyed. "Starter cancelled this request." | Greyed. "You cancelled this request." |
-| `declined` | Greyed. "You declined this time." | Greyed. "Brand declined this time." |
-| `expired` | Greyed. "Booking closed before you booked. Ask Starter for a new time." | Greyed. "Booking closed before Brand booked." |
-| `booked` | Green. "Call booked", Free Call · 30 min or Paid Call · 60 min from `callType`, the time, Confirmed | The same |
-
-"Starter" and "Brand" stand for the other person's name. Any other status,
-a card without `startUtc`, `starterTz` or `brandTz`, or a message without
-`type` `call_request`, stays a normal bubble with the message text. JP's
-status edits need no theme change.
+| Starter "Cancel request" on the open card (E) | No card action for it; Cancel is in the row (US-004) | A `starters-call-request-cancel` message action handled in US-006 |
+| "Send a new time" on the Closed (F) and declined cards | No card action; Change is in the row | A message action that opens the US-004 picker |
+| Booked card "Add to calendar", "Reschedule", "Cancel" | No calendar link, no reschedule or cancel-booking flow | Booking data from US-006 and JP |
+| "This time is no longer free" (slot taken, Q3) | No status or flag for it | A `slot_taken` status or flag from JP |
+| "Booked call cancelled" `11191:1976` | No status after `booked` | A cancelled-after-booking status |
+| "Booked call moved" `11191:1988` | The card has no previous start time | A `previousStartUtc` field |
+| Join link 10 minutes before the call | A template has no clock and no link | JP editing the card with the link |
+| "Card declined at booking" `11191:2028` | A booking modal, not a card | US-006 |
+| Call length on an open card | Figma's open card shows none | Nothing; only the booked card names it |
+| Hover colours | Not in Figma | Book darkens to `#404040`; Decline fills black |
 
 ### Time and call length
 
 - **Time:** each person sees the time in their own device timezone, labelled
-  "(your time)", which is accurate for both. TalkJS's `date` filter reads the
+  "· your time", which is accurate for both. TalkJS's `date` filter reads the
   ISO string in `startUtc` and formats it in the viewer's browser timezone; it
   ignores a timezone argument, so the card passes none. Proven on the TalkJS
   test app on 2026-12-18 with the staging check's Chrome: in Asia/Dubai both
-  people saw the Thursday card as "Thu, 17 Dec · 5:00 PM" (book by 3:00 PM),
-  and the US-002 card, whose `brandTz` is America/New_York, also showed Dubai
-  time to the Brand; with `TZ=America/New_York` the Brand saw
-  "Thu, 17 Dec · 8:00 AM" (book by 6:00 AM), the same 13:00 UTC.
+  people saw the Thursday card at 5:00 PM (book by 3:00 PM), and the US-002
+  card, whose `brandTz` is America/New_York, also showed Dubai time to the
+  Brand; with `TZ=America/New_York` the Brand saw 8:00 AM (book by 6:00 AM),
+  the same 13:00 UTC.
 - **The Brand's timezone gap** (no source for `brandTz`; see
-  [Data sources](#data-sources-the-brands-timezone-and-the-call-types)) no
-  longer affects the card, and US-006 does not need to pass a `viewerTz` for
-  it. It still affects the picker's "Brand sees" line and how read-time reads
-  a Brand's "5pm".
-- **Format:** "Thu, 17 Dec · 5:00 PM". TalkJS's filter does not support the
-  no-padding flag (`%-e`, `%-l` rendered as written on the test app on
-  2026-12-18), so the card builds the day and hour from `%d` and `%H` with
-  number filters; see the themes README, "Date directives".
-- **Book by:** `closesUtc` in the viewer's zone too, with the day added when
-  it is not the call's day.
+  [Data sources](#data-sources-the-brands-timezone-and-the-call-types)) does
+  not affect the card, and US-006 does not need to pass a `viewerTz` for it.
+  It still affects the picker's "Brand sees" line and how read-time reads a
+  Brand's "5pm".
+- **Format:** two lines, as in Figma: "Thu, 17 Dec" over
+  "5:00 PM · your time". TalkJS's filter does not support the no-padding flag
+  (`%-e`, `%-l` rendered as written on the test app on 2026-12-18), so the
+  card builds the day and hour from `%d` and `%H` with number filters; see the
+  themes README, "Date directives".
+- **Book by / Closes:** `closesUtc` in the viewer's zone too, with the day
+  added when it is not the call's day.
 - **Call length:** fixed per call type, Free Call 30 min and Paid Call 60 min
-  (`v3/free-call-settings.js`, `v3/paid-call-settings.js`, decision Q4). An
-  open card shows the types in `callTypes`; a booked card shows `callType`. No
-  contract field is needed.
+  (`v3/free-call-settings.js`, `v3/paid-call-settings.js`, decision Q4). Only
+  a booked card shows it, from `callType`; the open card says "Video call ·
+  link sent when booked", as Figma does. No contract field is needed.
 
 ### Buttons
 
@@ -931,9 +957,11 @@ status edits need no theme change.
 | Book this call | `starters-call-request-book` | none |
 | Decline | `starters-call-request-decline` | none |
 
-Both are message actions. The controller reads the card from the event's
-message with the adapter's `fromMessageAction`, so the buttons carry no data.
-Until US-006 registers them, TalkJS drops the clicks silently.
+Both are message actions, shown only to the Brand on an open card, full width
+and stacked as in Figma (Book filled black, Decline outlined). The controller
+reads the card from the event's message with the adapter's
+`fromMessageAction`, so the buttons carry no data. Until US-006 registers
+them, TalkJS drops the clicks silently.
 
 ### What a theme cannot do
 
@@ -948,11 +976,12 @@ Until US-006 registers them, TalkJS drops the clicks silently.
   adapter with the viewer's `role`, which answers `not_allowed` to the
   Starter's click.
 - **Check a timezone.** The theme cannot tell a real IANA zone from a forged
-  one. It no longer needs to: `starterTz` and `brandTz` only take part in the
+  one. It does not need to: `starterTz` and `brandTz` only take part in the
   completeness check (a card without them stays a plain bubble, as the
   adapter's `parseCard` refuses it) and never reach the date filter, so an
-  invalid zone on a forged card cannot break the card's time. This closes the
-  review finding about such a zone reaching the filter.
+  invalid zone on a forged card cannot break the card's time.
+- **Host files.** The Figma icons are inlined as CSS data URLs; the SVG
+  sources are in `talkjs-themes/assets/call-request-card/`.
 - No action menu on a card, so nobody can delete or edit the message JP's
   backend edits.
 
@@ -967,9 +996,10 @@ node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa -
 
 It serves this checkout's Messages code with the clone theme in the
 checker's Chrome only, runs the full check, and saves one PNG of each
-person's chat pane. The newest cards in the shared conversation are open
-(client mode), so the Brand's image should show Book this call and Decline
-and the Starter's the status only.
+person's chat pane (`--screenshot-height` makes the pane taller). The
+staging conversation holds one `replaced` card and one `open` card, so the
+Brand's image should show the grey Replaced card and the open card with Book
+this call and Decline, and the Starter's the same cards with the waiting pill.
 
 ## PostHog events
 
