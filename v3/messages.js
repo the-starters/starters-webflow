@@ -69,9 +69,16 @@
  * module loads v3/call-request-adapter.js and v3/messages-call-request.js from
  * the same jsDelivr ref as itself, with its own query string (so a refresh
  * value on the page tag refreshes them too), and installs the row after the
- * mount. On every other host, and for every Brand, it requests neither file.
- * Any failure there leaves the inbox as it is. Wiring:
+ * mount. On every other host it requests neither file, and a Brand never gets
+ * the row. Any failure there leaves the inbox as it is. Wiring:
  * docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action-row-and-time-picker
+ *
+ * Card buttons (US-006, staging only, behind the same host gate): for a
+ * Brand or a Starter it also loads v3/call-request-card-actions.js (and the
+ * adapter) and installs it after the mount with the member's role and the
+ * Schedule a call controller, so the card's Book this call and Decline
+ * buttons reach the adapter. On every other host nothing of this loads.
+ * Wiring: docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#brand-card-buttons
  */
 ;(function () {
   'use strict'
@@ -1136,69 +1143,110 @@
   }
 
   /**
-   * Start downloading the call request files for a Starter on a staging host,
-   * before TalkJS is ready. Returns the download, or null when nothing loads.
+   * Start downloading the call request files on a staging host, before
+   * TalkJS is ready: the adapter and the card buttons (US-006) for a Brand
+   * or a Starter, and the row (US-004) for a Starter only. Returns
+   * { role, row, cardActions } (the downloads), or null when nothing loads.
    * The host is checked first, so on every other host nothing else runs, and
    * it never throws: the inbox mount must not depend on it.
-   * @returns {Promise|null}
+   * @returns {{role: 'brand'|'starter', row: Promise|null, cardActions: Promise}|null}
    */
   function prepareCallRequest(member) {
     let base = ''
     let query = ''
+    let family = null
     try {
       base = callRequestScriptBase(
         MESSAGES_SCRIPT_SRC,
         window.location && window.location.hostname,
       )
-      if (!base || roleFamily(member) !== 'talent') return null
+      if (!base) return null
+      family = roleFamily(member)
+      if (family !== 'talent' && family !== 'brand') return null
       query = callRequestQuery(MESSAGES_SCRIPT_SRC)
     } catch {
       return null
     }
-    const loading = Promise.all([
-      loadCallRequestScript(base, 'call-request-adapter.js', query, () =>
-        Boolean(
-          window.StartersCallRequestAdapter &&
-            typeof window.StartersCallRequestAdapter.create === 'function',
-        ),
+    const adapter = loadCallRequestScript(base, 'call-request-adapter.js', query, () =>
+      Boolean(
+        window.StartersCallRequestAdapter &&
+          typeof window.StartersCallRequestAdapter.create === 'function',
       ),
-      loadCallRequestScript(base, 'messages-call-request.js', query, () =>
+    )
+    const row = family === 'talent'
+      ? Promise.all([
+        adapter,
+        loadCallRequestScript(base, 'messages-call-request.js', query, () =>
+          Boolean(
+            window.StartersMessagesCallRequest &&
+              typeof window.StartersMessagesCallRequest.install === 'function',
+          ),
+        ),
+      ])
+      : null
+    const cardActions = Promise.all([
+      adapter,
+      loadCallRequestScript(base, 'call-request-card-actions.js', query, () =>
         Boolean(
-          window.StartersMessagesCallRequest &&
-            typeof window.StartersMessagesCallRequest.install === 'function',
+          window.StartersCallRequestCardActions &&
+            typeof window.StartersCallRequestCardActions.install === 'function',
         ),
       ),
     ])
-    loading.catch(() => {})
-    return loading
+    adapter.catch(() => {})
+    if (row) row.catch(() => {})
+    cardActions.catch(() => {})
+    return { role: family === 'talent' ? 'starter' : 'brand', row, cardActions }
   }
 
   /**
-   * Record the latest conversation selection from before the mount (the row
-   * may load after TalkJS selected one), and return the function that
-   * installs the row once the inbox is mounted. Never throws and never
-   * rejects: a failure only warns on staging.
+   * For the row, record the latest conversation selection from before the
+   * mount (it may load after TalkJS selected one). Returns the function that
+   * installs the row (Starter) and the card buttons (Brand and Starter) once
+   * the inbox is mounted. Never throws and never rejects: a failure only
+   * warns on staging.
    */
-  function watchCallRequest(loading, inbox) {
-    if (!loading) return function () {}
+  function watchCallRequest(prepared, inbox) {
+    if (!prepared) return function () {}
     let latest = null
-    try {
-      if (typeof inbox.onConversationSelected === 'function') {
-        inbox.onConversationSelected((event) => {
-          latest = event
-        })
-      }
-    } catch (error) {}
+    if (prepared.row) {
+      try {
+        if (typeof inbox.onConversationSelected === 'function') {
+          inbox.onConversationSelected((event) => {
+            latest = event
+          })
+        }
+      } catch (error) {}
+    }
     return function startCallRequest(context) {
-      loading
+      if (prepared.row) {
+        prepared.row
+          .then(() => {
+            if (!context.isCurrent()) return
+            window.StartersMessagesCallRequest.install(
+              Object.assign({ inbox, selection: () => latest }, context),
+            )
+          })
+          .catch((error) => {
+            warn('The call request row did not start', error)
+          })
+      }
+      // The Book this call and Decline buttons on the card. The adapter is
+      // created with this member's role, so a Starter's click on a card a
+      // Brand forged is refused.
+      prepared.cardActions
         .then(() => {
           if (!context.isCurrent()) return
-          window.StartersMessagesCallRequest.install(
-            Object.assign({ inbox, selection: () => latest }, context),
-          )
+          window.StartersCallRequestCardActions.install({
+            inbox,
+            role: prepared.role,
+            container: context.container,
+            calls: context.calls || null,
+            isCurrent: context.isCurrent,
+          })
         })
         .catch((error) => {
-          warn('The call request row did not start', error)
+          warn('The call request card buttons did not start', error)
         })
     }
   }
@@ -1252,6 +1300,7 @@
         session,
         member,
         container,
+        calls: calls || null,
         isCurrent: () => messagesGeneration === openingGeneration,
       })
 

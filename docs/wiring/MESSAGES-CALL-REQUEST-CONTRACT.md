@@ -14,7 +14,8 @@ Install steps and staging checks live in the
 - Contract version 1, written in US-002 on 2026-12-15.
 - The adapter is built and unit tested, in client mode. Since US-004,
   `/messages` loads it for Starters on the staging site with the Starter row;
-  US-006 (card buttons) will load it for the card.
+  since US-006 it also loads it for Brands, with the card buttons
+  ([`v3/call-request-card-actions.js`](../../v3/call-request-card-actions.js)).
 - JP's endpoints do not exist yet. Until they do, client mode posts open cards
   on staging and every other write answers `backend_not_connected`.
 - No card has been sent live yet. The first live send (US-002 e2e test 1)
@@ -401,8 +402,9 @@ the booking is confirmed.
 
 A listener that takes the booking calls `event.preventDefault()`, and
 `adapter.book()` answers `handled: true`. When no listener does,
-`handled` is `false` and the page (US-006) opens the existing Schedule a call
-chooser from [`v3/messages-calls.js`](../../v3/messages-calls.js).
+`handled` is `false` and the page's card buttons (US-006) open the existing
+Schedule a call chooser from [`v3/messages-calls.js`](../../v3/messages-calls.js).
+See [Brand card buttons](MESSAGES-CALL-REQUEST-WIRING.md#brand-card-buttons).
 
 ### `starters:call-request-decline`
 
@@ -443,8 +445,10 @@ method resolves, never rejects.
   and `cards` for `listCards`. `request` is the card with `callTypes` as an
   array, `conversationId` and `messageId`.
 - `fromMessageAction(event)` turns a TalkJS `onCustomMessageAction` event into
-  the input `book()` and `decline()` take. `parseCard(custom)` reads a
-  message's custom data.
+  the input `book()` and `decline()` take. TalkJS puts the conversation on the
+  message (`event.message.conversation.id`), so it reads that as well as
+  `event.conversation.id` and `event.message.conversationId`.
+  `parseCard(custom)` reads a message's custom data.
 - Options: `mode` (tests and console checks only), `role` (`starter` or
   `brand`; when set, the adapter refuses the other role's actions with
   `not_allowed`), `getSession` (defaults to the page's active `/messages`

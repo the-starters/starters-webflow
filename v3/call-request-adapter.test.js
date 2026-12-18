@@ -191,6 +191,11 @@ test('fromMessageAction maps a TalkJS custom message action event', () => {
   const event = { action: 'book-call', conversation: { id: CONVERSATION }, message: { id: 'msg_card1', conversationId: 'other', custom: OPEN_CUSTOM } }
   assert.deepEqual(fromMessageAction(event), { conversationId: CONVERSATION, messageId: 'msg_card1', custom: OPEN_CUSTOM })
   assert.deepEqual(fromMessageAction({ message: { id: 'm', conversationId: 'c2' } }), { conversationId: 'c2', messageId: 'm', custom: null })
+  // As TalkJS's UI raises it: the conversation sits on the message.
+  assert.deepEqual(
+    fromMessageAction({ action: 'starters-call-request-book', params: {}, message: { id: 'msg_card1', conversation: { id: CONVERSATION }, custom: OPEN_CUSTOM } }),
+    { conversationId: CONVERSATION, messageId: 'msg_card1', custom: OPEN_CUSTOM },
+  )
   assert.deepEqual(fromMessageAction(null), { conversationId: '', messageId: '', custom: null })
 })
 

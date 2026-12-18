@@ -1826,11 +1826,12 @@ function callRequestScripts(loaded) {
   return loaded.calls.scripts.filter((script) => script.dataset.startersCallRequest === 'true')
 }
 
-// Plays the two call request files arriving: each defines its global, then
-// its tag's onload fires.
-function deliverCallRequest(loaded, install) {
+// Plays the call request files arriving: each defines its global, then its
+// tag's onload fires. The card buttons (US-006) record their installs.
+function deliverCallRequest(loaded, install, cardActionsInstall = () => {}) {
   loaded.window.StartersCallRequestAdapter = { create() {} }
   loaded.window.StartersMessagesCallRequest = { install }
+  loaded.window.StartersCallRequestCardActions = { install: cardActionsInstall }
   for (const script of callRequestScripts(loaded)) script.onload()
 }
 
@@ -1848,6 +1849,7 @@ test('a Starter on the staging site loads the adapter and the row from messages.
   assert.deepEqual(scripts.map((script) => script.src), [
     MAIN_BASE + 'call-request-adapter.js?v=1.59.732',
     MAIN_BASE + 'messages-call-request.js?v=1.59.732',
+    MAIN_BASE + 'call-request-card-actions.js?v=1.59.732',
   ])
   assert.ok(scripts.every((script) => script.async === true))
   assert.equal(loaded.calls.mounted.length, 1)
@@ -1881,6 +1883,7 @@ test('the call request files keep the ref messages.js was served from', async ()
   assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
     'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@v1.59.733/v3/call-request-adapter.js',
     'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@v1.59.733/v3/messages-call-request.js',
+    'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@v1.59.733/v3/call-request-card-actions.js',
   ])
   deliverCallRequest(loaded, () => {})
   await settle()
@@ -1897,6 +1900,7 @@ test('localhost QA loads the call request files from the page\'s own server', as
   assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
     'http://localhost:8080/v3/call-request-adapter.js',
     'http://localhost:8080/v3/messages-call-request.js',
+    'http://localhost:8080/v3/call-request-card-actions.js',
   ])
   deliverCallRequest(loaded, () => {})
   await settle()
@@ -1917,6 +1921,7 @@ test('on staging the call request files carry messages.js\'s own query, refresh 
     assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
       base + 'call-request-adapter.js' + query,
       base + 'messages-call-request.js' + query,
+      base + 'call-request-card-actions.js' + query,
     ], currentScriptSrc)
     deliverCallRequest(loaded, () => {})
     await settle()
@@ -1946,6 +1951,7 @@ test('an unsafe or overlong query on messages.js is dropped: the call request fi
     assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
       MAIN_BASE + 'call-request-adapter.js',
       MAIN_BASE + 'messages-call-request.js',
+      MAIN_BASE + 'call-request-card-actions.js',
     ], currentScriptSrc)
     deliverCallRequest(loaded, () => {})
     await settle()
@@ -1962,6 +1968,7 @@ test('an unsafe or overlong query on messages.js is dropped: the call request fi
   assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
     MAIN_BASE + 'call-request-adapter.js' + longest,
     MAIN_BASE + 'messages-call-request.js' + longest,
+    MAIN_BASE + 'call-request-card-actions.js' + longest,
   ])
   deliverCallRequest(loaded, () => {})
   await settle()
@@ -2088,13 +2095,13 @@ test('the staging host upper-cased still counts as staging', async () => {
     currentScriptSrc: MAIN_SRC,
   })
   await settle()
-  assert.equal(callRequestScripts(loaded).length, 2)
+  assert.equal(callRequestScripts(loaded).length, 3)
   deliverCallRequest(loaded, () => {})
   await settle()
 })
 
-test('Brands, unmapped and conflicting plans never request the call request files', async () => {
-  for (const plans of [[PAID_BRAND_PLAN], [], [PAID_BRAND_PLAN, TALENT_PLAN]]) {
+test('unmapped and conflicting plans never request the call request files', async () => {
+  for (const plans of [[], [PAID_BRAND_PLAN, TALENT_PLAN]]) {
     const loaded = loadMessages({
       member: withPlans(plans),
       search: '',
@@ -2104,6 +2111,168 @@ test('Brands, unmapped and conflicting plans never request the call request file
     await settle()
     assert.deepEqual(callRequestScripts(loaded), [])
     assert.equal(loaded.calls.mounted.length, 1)
+  }
+})
+
+/* ------------------------- card buttons (US-006) ------------------------- */
+
+const SCHEDULE_CONTROLLER = { select() {}, open: async () => true }
+
+// The page's messages-calls.js: install() returns the Schedule a call controller.
+function withScheduleCalls(loaded) {
+  loaded.window.StartersMessagesCalls = { install: () => SCHEDULE_CONTROLLER }
+  return loaded
+}
+
+test('a Brand on the staging site loads the adapter and the card buttons, never the row, and installs the buttons as a Brand with the Schedule a call controller', async () => {
+  const rows = []
+  const buttons = []
+  const loaded = withScheduleCalls(loadMessages({
+    member: withPlans([PAID_BRAND_PLAN]),
+    search: '',
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_SRC,
+  }))
+  await settle()
+  assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), [
+    MAIN_BASE + 'call-request-adapter.js?v=1.59.732',
+    MAIN_BASE + 'call-request-card-actions.js?v=1.59.732',
+  ])
+  // No row, so no extra selection listener: only the identity one.
+  assert.equal(loaded.calls.conversationSelected.length, 1)
+  deliverCallRequest(loaded, (options) => rows.push(options), (options) => buttons.push(options))
+  await settle()
+  assert.equal(rows.length, 0)
+  assert.equal(buttons.length, 1)
+  const options = buttons[0]
+  assert.equal(options.role, 'brand')
+  assert.equal(options.container, loaded.container)
+  assert.equal(typeof options.inbox.mount, 'function')
+  assert.equal(options.isCurrent(), true)
+  assert.deepEqual(loaded.errors, [])
+})
+
+test('the Brand\'s card buttons get the Schedule a call controller messages-calls.js returned', async () => {
+  const buttons = []
+  // messages-calls.js arrives with the page, before the mount reads it.
+  const loaded = withScheduleCalls(loadMessages({ member: withPlans([PAID_BRAND_PLAN]), search: '', hostname: STAGING_HOST, currentScriptSrc: MAIN_SRC }))
+  await settle()
+  deliverCallRequest(loaded, () => {}, (options) => buttons.push(options))
+  await settle()
+  assert.equal(buttons.length, 1)
+  assert.equal(buttons[0].calls, SCHEDULE_CONTROLLER)
+})
+
+test('a Starter on the staging site gets the card buttons too, as a Starter, so a forged card\'s buttons are refused', async () => {
+  const buttons = []
+  const rows = []
+  const loaded = loadMessages({ member: withPlans([TALENT_PLAN]), search: '', hostname: STAGING_HOST, currentScriptSrc: MAIN_SRC })
+  await settle()
+  deliverCallRequest(loaded, (options) => rows.push(options), (options) => buttons.push(options))
+  await settle()
+  assert.equal(rows.length, 1)
+  assert.equal(buttons.length, 1)
+  assert.equal(buttons[0].role, 'starter')
+  assert.equal(buttons[0].calls, null)
+})
+
+test('a card buttons file that fails to load leaves the row and the inbox working', async () => {
+  const rows = []
+  const loaded = loadMessages({ member: withPlans([TALENT_PLAN]), search: '?with=' + OTHER_ID, hostname: STAGING_HOST, currentScriptSrc: MAIN_SRC })
+  await settle()
+  const [adapter, row, buttons] = callRequestScripts(loaded)
+  loaded.window.StartersCallRequestAdapter = { create() {} }
+  loaded.window.StartersMessagesCallRequest = { install: (options) => rows.push(options) }
+  adapter.onload()
+  row.onload()
+  buttons.onerror()
+  await settle()
+  assert.equal(rows.length, 1)
+  assert.equal(loaded.calls.mounted.length, 1)
+  assert.equal(loaded.calls.selected.length, 1)
+  assert.deepEqual(loaded.errors, [])
+  assert.ok(loaded.warnings.some((line) => /card buttons did not start/.test(line)))
+})
+
+test('a stale mount never installs the card buttons', async () => {
+  const buttons = []
+  let releaseFirstMount
+  let mountAttempt = 0
+  const firstMount = new Promise((resolve) => {
+    releaseFirstMount = resolve
+  })
+  const loaded = loadMessages({
+    member: withPlans([PAID_BRAND_PLAN]),
+    search: '',
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_SRC,
+    onMount: () => {
+      mountAttempt += 1
+      return mountAttempt === 1 ? firstMount : Promise.resolve()
+    },
+  })
+  await settle(2)
+  deliverCallRequest(loaded, () => {}, (options) => buttons.push(options))
+  const firstLifecycle = loaded.calls.authSessions[0]
+  firstLifecycle.onInvalidate()
+  await firstLifecycle.onReconnect()
+  await settle()
+  releaseFirstMount()
+  await settle()
+  assert.equal(buttons.length, 1)
+  assert.equal(buttons[0].isCurrent(), true)
+  assert.equal(callRequestScripts(loaded).length, 2)
+})
+
+test('on thestarters.com a Brand\'s page adds nothing: no file, listener, action, timer or install, even with the button code already on the page', async () => {
+  const SELECTED = { conversation: { id: 'conv_shared' }, others: [{ id: OTHER_ID, name: 'Starter' }], me: { id: MY_ID } }
+  for (const hostname of ['thestarters.com', 'www.thestarters.com']) {
+    const used = []
+    const runs = {}
+    for (const [label, plans] of [['brand', [PAID_BRAND_PLAN]], ['starter', [TALENT_PLAN]], ['no plan', []]]) {
+      const loaded = loadMessages({
+        member: withPlans(plans),
+        search: '?with=' + OTHER_ID,
+        hostname,
+        currentScriptSrc: 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
+      })
+      loaded.window.STARTERS_DEBUG = true
+      loaded.window.StartersCallRequestAdapter = { create() { used.push('adapter') } }
+      loaded.window.StartersCallRequestCardActions = { install() { used.push('card buttons') } }
+      loaded.window.StartersMessagesCallRequest = { install() { used.push('row') } }
+      await settle()
+      for (const handler of loaded.calls.conversationSelected) handler(SELECTED)
+      await settle()
+      runs[label] = {
+        scripts: loaded.calls.scripts.map((script) => script.src),
+        timers: loaded.calls.timers.map((timer) => timer.ms),
+        selectionListeners: loaded.calls.conversationSelected.length,
+        messageActions: [...loaded.calls.messageActions.keys()].sort(),
+        mounted: loaded.calls.mounted.length,
+        selected: loaded.calls.selected.length,
+        errors: loaded.errors,
+      }
+    }
+    assert.deepEqual(runs.brand, runs['no plan'], hostname)
+    assert.deepEqual(runs.starter, runs['no plan'], hostname)
+    assert.ok(!runs.brand.messageActions.some((action) => /call-request/.test(action)), hostname)
+    assert.ok(runs.brand.scripts.every((src) => !/call-request/.test(src)), hostname)
+    assert.deepEqual(used, [], hostname)
+  }
+})
+
+test('thestarters.com and lookalike hosts never request the card buttons for a Brand, not even with STARTERS_DEBUG', async () => {
+  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'other-site.webflow.io', 'the-starters-3-0.webflow.io.evil.example', 'abc.trycloudflare.com']) {
+    const loaded = loadMessages({
+      member: withPlans([PAID_BRAND_PLAN]),
+      search: '',
+      hostname,
+      currentScriptSrc: MAIN_SRC,
+    })
+    loaded.window.STARTERS_DEBUG = true
+    await settle()
+    assert.deepEqual(callRequestScripts(loaded), [], hostname)
+    assert.equal(loaded.calls.mounted.length, 1, hostname)
   }
 })
 
@@ -2218,5 +2387,5 @@ test('a stale mount never installs the call request row', async () => {
   // Only the reconnected mount installs, once; the scripts load once.
   assert.equal(installs.length, 1)
   assert.equal(installs[0].isCurrent(), true)
-  assert.equal(callRequestScripts(loaded).length, 2)
+  assert.equal(callRequestScripts(loaded).length, 3)
 })

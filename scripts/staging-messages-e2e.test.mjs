@@ -177,6 +177,28 @@ import {
   screenshotClip,
   screenshotFileName,
   withThemeName,
+  BRAND_LOCAL_FILES,
+  CARD_BOOK_EVENT,
+  CARD_BUTTONS_LEAD_MS,
+  CARD_DECLINE_EVENT,
+  CARD_EVENTS_KEY,
+  CHOOSER_MODALS,
+  DECLINE_CONFIRM_KEY,
+  STARTER_ONLY_FILES,
+  cardButtonsSettled,
+  decideCardButtons,
+  evaluateCardButtonsBookEvent,
+  evaluateCardButtonsChooser,
+  evaluateCardButtonsDecline,
+  evaluateCardButtonsInstalled,
+  evaluateCardButtonsNotOpen,
+  evaluateCardButtonsOpenCard,
+  cardsInDomTree,
+  noCardDrawnReason,
+  pageCardButtons,
+  pageCardButtonsListen,
+  pageCloseChooser,
+  pageDeclineConfirm,
 } from './staging-messages-e2e.mjs';
 import { createRequire } from 'node:module';
 
@@ -2601,13 +2623,14 @@ test('the watchdog gives the row check and the suggested send their extra time',
   assert.equal(runTimeoutMs({ mode: 'full', localCode: true }), 6 * 60 * 1000);
 });
 
-test('--local-code serves exactly the four Messages files at the jsDelivr @main folder, query or not', () => {
+test('--local-code serves exactly the five Messages files at the jsDelivr @main folder, query or not', () => {
   assert.equal(LOCAL_CODE_BASE, 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/');
-  assert.deepEqual([...LOCAL_CODE_FILES], ['messages.js', 'messages-calls.js', 'messages-call-request.js', 'call-request-adapter.js']);
+  assert.deepEqual([...LOCAL_CODE_FILES], ['messages.js', 'messages-calls.js', 'messages-call-request.js', 'call-request-adapter.js', 'call-request-card-actions.js']);
   assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages.js?v=1.59.732`), 'messages.js');
   assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages-calls.js`), 'messages-calls.js');
   assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages-call-request.js`), 'messages-call-request.js');
   assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}call-request-adapter.js`), 'call-request-adapter.js');
+  assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}call-request-card-actions.js?v=1`), 'call-request-card-actions.js');
   for (const url of [
     `${LOCAL_CODE_BASE}talkjs-auth-session.js`,
     `${LOCAL_CODE_BASE}messages.jsx`,
@@ -2633,15 +2656,18 @@ test('the local code check reads this checkout\'s four files and refuses anythin
   assert.equal(evaluateLocalCodeSources({ ...sources, 'messages.js': 'console.log(1)' }).reason, 'v3/messages.js does not look like that file');
 });
 
-test('the served check: the Starter gets all four local files, the Brand only the two Messages files', () => {
+test('the served check: the Starter gets all five local files, the Brand the Messages files, the adapter and the card buttons, never the row', () => {
   const all = Object.fromEntries(LOCAL_CODE_FILES.map((file) => [file, 1]));
   const starter = evaluateLocalCodeServed('starter', all);
   assert.equal(starter.ok, true);
   assert.equal(starter.detail, LOCAL_CODE_FILES.join(', '));
-  assert.equal(evaluateLocalCodeServed('starter', { 'messages.js': 1 }).reason, 'the page did not load messages-calls.js, messages-call-request.js, call-request-adapter.js from this checkout');
-  assert.equal(evaluateLocalCodeServed('brand', { 'messages.js': 1, 'messages-calls.js': 1 }).ok, true);
-  assert.equal(evaluateLocalCodeServed('brand', all).reason, 'the Brand\'s page loaded messages-call-request.js, call-request-adapter.js');
+  assert.equal(evaluateLocalCodeServed('starter', { 'messages.js': 1 }).reason, 'the page did not load messages-calls.js, messages-call-request.js, call-request-adapter.js, call-request-card-actions.js from this checkout');
+  const brandFiles = { 'messages.js': 1, 'messages-calls.js': 1, 'call-request-adapter.js': 1, 'call-request-card-actions.js': 1 };
+  assert.deepEqual(evaluateLocalCodeServed('brand', brandFiles), { ...pass(CHECKS.localCodeServed('brand')), detail: BRAND_LOCAL_FILES.join(', ') });
+  assert.equal(evaluateLocalCodeServed('brand', { 'messages.js': 1, 'messages-calls.js': 1 }).reason, 'the page did not load call-request-adapter.js, call-request-card-actions.js from this checkout');
+  assert.equal(evaluateLocalCodeServed('brand', all).reason, 'the Brand\'s page loaded messages-call-request.js');
   assert.equal(evaluateLocalCodeServed('brand', {}).ok, false);
+  assert.deepEqual([...STARTER_ONLY_FILES], ['messages-call-request.js']);
 });
 
 test('network records: the read-time conversation and the call request files', () => {
@@ -2989,7 +3015,7 @@ function rowConversation(steps) {
 }
 
 // pageRowConversation in a stand-in Starter page over `list`.
-function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, adapter = adapterModule, allowed = true, clientOwners = [MESSAGES_CLIENT_OWNER] } = {}) {
+function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, adapter = adapterModule, allowed = true, clientOwners = [MESSAGES_CLIENT_OWNER], memberId = STARTER_ID, from = undefined } = {}) {
   const opened = [];
   const sandbox = {
     setTimeout,
@@ -2997,7 +3023,7 @@ function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, a
     Date: { now: () => ROW_NOW },
     location: { origin },
     Talk: {},
-    $memberstackDom: { getCurrentMember: async () => ({ data: { id: STARTER_ID } }) },
+    $memberstackDom: { getCurrentMember: async () => ({ data: { id: memberId } }) },
     StartersTalkJsSessionOwner: {
       debugSnapshot: () => ({ clientOwners }),
       openSession: async (options) => {
@@ -3020,6 +3046,7 @@ function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, a
   vm.createContext(sandbox);
   const run = vm.runInContext(`(${pageRowConversation.toString()})`, sandbox);
   const input = { conversationId: CONVERSATION_ID, seedTexts: [SEED_MESSAGES.starter, SEED_MESSAGES.brand], timeoutMs: 1000 };
+  if (from !== undefined) input.from = from;
   return { opened, run: async () => plain(await run(STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, input)) };
 }
 
@@ -3194,7 +3221,7 @@ test('expected Request sent for: Change and Cancel offered, nothing of a suggest
 });
 
 test('main --call-request-row, --send-suggested-request and --local-code stop at setup without sessions', async (t) => {
-  for (const argv of [['--call-request-row'], ['--send-suggested-request'], ['--local-code', '--call-request-row'], ['--local-code']]) {
+  for (const argv of [['--call-request-row'], ['--send-suggested-request'], ['--local-code', '--call-request-row'], ['--local-code'], ['--card-buttons'], ['--local-code', '--card-buttons']]) {
     const sessionDir = await tempDir(t);
     const { code, lines } = await runMain(argv, { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
     assert.equal(code, EXIT_CODES.setup, argv.join(' '));
@@ -3232,7 +3259,7 @@ test('parseArgs: --screenshot goes with the full check and the row check only, o
   assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots' });
   assert.deepEqual(parseArgs(['--local-code', '--theme', 'the-starters-3-0-qa', '--screenshot=~/shots']), { mode: 'full', localCode: true, theme: 'the-starters-3-0-qa', screenshotDir: '~/shots' });
   assert.deepEqual(parseArgs(['--call-request-row', '--screenshot', '/tmp/shots']), { mode: 'call-request-row', screenshotDir: '/tmp/shots' });
-  for (const other of ['--send-test-card', '--seed-thursday-5pm', '--send-suggested-request', '--read-time', '--smoke', '--canary-only']) {
+  for (const other of ['--send-test-card', '--seed-thursday-5pm', '--send-suggested-request', '--read-time', '--smoke', '--canary-only', '--card-buttons']) {
     assert.throws(() => parseArgs([other, '--screenshot', '/tmp/shots']), /use --screenshot only with the full check or --call-request-row/, other);
   }
   assert.throws(() => parseArgs(['--screenshot']), /--screenshot needs a value/);
@@ -3408,4 +3435,400 @@ test('main --screenshot --screenshot-height checks the folder at setup and stops
   const bad = await runMain(['--screenshot', shots, '--screenshot-height', '5000'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
   assert.equal(bad.code, EXIT_CODES.setup);
   assert.equal(bad.lines[0], 'FAIL arguments: --screenshot-height takes a whole number of pixels from 600 to 2400');
+});
+
+// --- Card buttons (--card-buttons), US-006 -----------------------------------
+
+test('parseArgs: --card-buttons is its own mode, by exact flag only, with --local-code and --theme', () => {
+  assert.deepEqual(parseArgs(['--card-buttons']), { mode: 'card-buttons' });
+  assert.deepEqual(parseArgs(['--local-code', '--card-buttons']), { mode: 'card-buttons', localCode: true });
+  assert.deepEqual(parseArgs(['--card-buttons', '--local-code', '--theme', 'the-starters-3-0-qa']), { mode: 'card-buttons', localCode: true, theme: 'the-starters-3-0-qa' });
+  for (const other of ['--call-request-row', '--send-suggested-request', '--send-test-card', '--seed-thursday-5pm', '--read-time', '--smoke', '--canary-only', '--sign-in', '--forget-sessions']) {
+    assert.throws(() => parseArgs(['--card-buttons', other]), /use only one of .*--card-buttons/, other);
+  }
+  assert.throws(() => parseArgs(['--card-buttons=yes']), (error) => error.message === 'unknown argument');
+  assert.throws(() => parseArgs(['--card-button']), /unknown argument --card-button$/);
+  // It never selects a mode that sends.
+  for (const sending of ['send-test-card', 'seed-thursday-5pm', 'send-suggested-request']) {
+    assert.notEqual(parseArgs(['--card-buttons']).mode, sending);
+    assert.notEqual(parseArgs(['--local-code', '--card-buttons']).mode, sending);
+  }
+});
+
+test('the watchdog gives --card-buttons two extra minutes', () => {
+  assert.equal(runTimeoutMs({ mode: 'card-buttons' }), 8 * 60 * 1000);
+  assert.equal(runTimeoutMs({ mode: 'card-buttons', localCode: true }), 8 * 60 * 1000);
+});
+
+// A DevTools DOM tree (DOM.getDocument, depth -1, pierce true): message rows
+// with cards inside, behind a shadow root and in a nested frame document,
+// and nodes that only look alike.
+let nextNodeId = 1;
+const el = (name, className, children = [], extra = {}) => ({
+  nodeId: nextNodeId++, nodeType: 1, nodeName: name.toUpperCase(),
+  attributes: className === null ? [] : ['data-x', '1', 'class', className], children, ...extra,
+});
+const text = () => ({ nodeId: nextNodeId++, nodeType: 3, nodeName: '#text', nodeValue: 'Book this call' });
+const shadow = (children, type = 'closed') => ({ nodeId: nextNodeId++, nodeType: 11, nodeName: '#document-fragment', shadowRootType: type, children });
+const cardNode = (buttons) => el('div', 'call-card dead', [
+  el('span', 'call-lab', [text()]),
+  ...(buttons ? [el('div', 'call-actions', [el('button', 'call-book', [text()]), el('button', 'call-decline', [text()])])] : []),
+]);
+const row = (child) => el('div', 'message-row by-other', [el('div', 'bubble', [child])]);
+
+test('cardsInDomTree finds the cards and their two buttons in document order, with TalkJS\'s scoped classes, through shadow roots and frames', () => {
+  const first = cardNode(true);
+  const second = cardNode(false);
+  const third = cardNode(true);
+  const root = { nodeId: nextNodeId++, nodeType: 9, nodeName: '#document', children: [el('html', null, [el('body', null, [
+    el('t-chat', null, [], { shadowRoots: [shadow([row(first), row(el('p', 'text', [text()])), row(second)])] }),
+    el('iframe', null, [], { contentDocument: { nodeId: nextNodeId++, nodeType: 9, nodeName: '#document', children: [el('div', null, [row(third)])] } }),
+    // Look-alikes: a class that merely contains the word, a non-button with
+    // the button's class, and a button outside any card.
+    el('div', 'call-card-wrapper', [el('a', 'call-book', [text()])]),
+    el('button', 'call-book', [text()]),
+  ])])] };
+  const found = cardsInDomTree(root);
+  assert.equal(found.rows, 4);
+  assert.deepEqual(found.cards.map((card) => card.nodeId), [first.nodeId, second.nodeId, third.nodeId]);
+  assert.deepEqual(found.cards.map((card) => [Boolean(card.book), Boolean(card.decline)]), [[true, true], [false, false], [true, true]]);
+  // The button node ids are the card's own buttons.
+  const actions = first.children[1];
+  assert.deepEqual([found.cards[0].book, found.cards[0].decline], [actions.children[0].nodeId, actions.children[1].nodeId]);
+  // Open shadow roots too, and a button inside its own shadow root.
+  const inner = el('div', 'call-card', [el('x-btn', null, [], { shadowRoots: [shadow([el('button', 'x call-book', [])], 'open')] })]);
+  const openTree = el('div', null, [], { shadowRoots: [shadow([inner], 'open')] });
+  assert.deepEqual(cardsInDomTree(openTree).cards.map((card) => [card.nodeId, Boolean(card.book), Boolean(card.decline)]), [[inner.nodeId, true, false]]);
+  // As TalkJS draws them: classes scoped by component (UserMessage__call-card).
+  const scoped = el('div', 'UserMessage__call-card UserMessage__dead', [el('div', 'UserMessage__call-actions', [
+    el('button', 'UserMessage__call-book', [text()]), el('button', 'UserMessage__call-decline', [text()]),
+  ])]);
+  const scopedTree = el('div', 'UserMessage__message-row UserMessage__by-other', [scoped, el('div', 'UserMessage__call-card-x'), el('div', 'call-cardholder')]);
+  const fromTalkJs = cardsInDomTree(scopedTree);
+  assert.equal(fromTalkJs.rows, 1);
+  assert.deepEqual(fromTalkJs.cards.map((card) => [card.nodeId, card.book, card.decline]), [[scoped.nodeId, scoped.children[0].children[0].nodeId, scoped.children[0].children[1].nodeId]]);
+  // A theme without the card: rows only.
+  assert.deepEqual(cardsInDomTree(el('div', null, [row(el('p', 'text')), row(el('p', 'text'))])), { cards: [], rows: 2 });
+  for (const empty of [null, undefined, {}, { nodeType: 9, children: 'x' }]) assert.deepEqual(cardsInDomTree(empty), { cards: [], rows: 0 });
+  // Classes only: no text, no attribute values other than class, in the result.
+  assert.equal(JSON.stringify(found).includes('Book this call'), false);
+});
+
+const BUTTONS_NOW = Date.parse('2026-12-18T12:00:00.000Z');
+const later = (minutesFromNow) => new Date(BUTTONS_NOW + minutesFromNow * 60000).toISOString();
+const starterCard = (requestId, status, closesIn) => ({ status, startUtc: later(closesIn + 120), closesUtc: later(closesIn), callType: '', createdAt: 0, requestId });
+
+test('decideCardButtons pairs the drawn cards with the read cards from the newest end', () => {
+  // Read newest first; drawn oldest first.
+  const conversation = { ok: true, now: BUTTONS_NOW, cards: [starterCard('req_c', 'open', 60), starterCard('req_b', 'declined', 120), starterCard('req_a', 'open', -60)] };
+  const decision = decideCardButtons(conversation, [{ book: true, decline: true }, { book: false, decline: false }, { book: true, decline: true }]);
+  assert.equal(decision.problem, undefined);
+  assert.deepEqual([decision.notOpen.domIndex, decision.notOpen.card.requestId], [0, 'req_a']);
+  assert.deepEqual([decision.bookable.domIndex, decision.bookable.card.requestId], [2, 'req_c']);
+
+  // TalkJS draws only the newest messages: fewer drawn than read.
+  const fewer = decideCardButtons(conversation, [{ book: false, decline: false }, { book: true, decline: true }]);
+  assert.deepEqual([fewer.notOpen, fewer.bookable.domIndex], [null, 1]);
+
+  // An open card that closes within the lead is neither bookable nor not open.
+  const soon = decideCardButtons({ ok: true, now: BUTTONS_NOW, cards: [starterCard('req_s', 'open', 5)] }, [{ book: true, decline: true }]);
+  assert.deepEqual(soon, { notOpen: null, bookable: null });
+  assert.equal(CARD_BUTTONS_LEAD_MS, 10 * 60 * 1000);
+  const lead = decideCardButtons({ ok: true, now: BUTTONS_NOW, cards: [starterCard('req_s', 'open', 11)] }, [{ book: true, decline: true }]);
+  assert.equal(lead.bookable.card.requestId, 'req_s');
+  // Exactly at the close time counts as no longer open (the adapter's rule).
+  assert.equal(decideCardButtons({ ok: true, now: BUTTONS_NOW, cards: [starterCard('req_x', 'open', 0)] }, [{ book: true, decline: true }]).notOpen.card.requestId, 'req_x');
+
+  // Buttons that do not match the status mean the pairing is off.
+  assert.deepEqual(decideCardButtons(conversation, [{ book: true, decline: true }, { book: true, decline: true }, { book: true, decline: true }]), { problem: 'the drawn cards do not line up with the conversation\'s cards' });
+  assert.deepEqual(decideCardButtons({ ok: true, now: BUTTONS_NOW, cards: [] }, [{ book: true, decline: true }]), { notOpen: null, bookable: null });
+  assert.deepEqual(decideCardButtons(conversation, []), { problem: 'no call request card is drawn in the chat' });
+  assert.deepEqual(decideCardButtons(conversation, null), { problem: 'no call request card is drawn in the chat' });
+  assert.deepEqual(decideCardButtons(null, [{ book: true }]), { problem: 'the conversation could not be read' });
+  assert.deepEqual(decideCardButtons({ ok: false, reason: 'not_allowed' }, [{ book: true }]), { problem: 'the conversation could not be read (not_allowed)' });
+  assert.deepEqual(decideCardButtons({ ok: false, reason: 'req_secret 1' }, [{ book: true }]), { problem: 'the conversation could not be read (an unknown reason)' });
+});
+
+test('a readable chat with message rows but no card says the theme in use has no card', () => {
+  const stats = { conversationCards: 2, rows: 12, read: 5, documents: 5 };
+  assert.equal(noCardDrawnReason(stats), 'the theme draws message rows but no call request card (conversation 2 Starter cards; 12 message rows drawn; 5 of 5 documents read)');
+  assert.equal(noCardDrawnReason({ ...stats, rows: 0, read: 4 }), 'no call request card is drawn in the chat (conversation 2 Starter cards; 0 message rows drawn; 4 of 5 documents read)');
+  assert.equal(noCardDrawnReason(), 'no call request card is drawn in the chat (conversation 0 Starter cards; 0 message rows drawn; 0 of 0 documents read)');
+  for (const bad of [-1, 1.5, '3', null]) assert.equal(noCardDrawnReason({ rows: bad }).startsWith('no call request card is drawn'), true, String(bad));
+  // It fits the printed line after "not decided: ".
+  assert.ok(`not decided: ${noCardDrawnReason({ conversationCards: 999, rows: 99999, read: 99, documents: 99 })}`.length <= 200);
+});
+
+test('pageRowConversation with from: other reads the other member\'s cards, with their requestIds, on the Brand\'s page', async () => {
+  const list = rowConversation(['ask', 'reply', { card: AGREED }, { card: OTHER_TIME, from: 'brand' }]);
+  const other = await rowConversationPage(list, { memberId: BRAND_ID, from: 'other' }).run();
+  assert.equal(other.ok, true);
+  assert.deepEqual(other.cards.map((card) => [card.requestId, card.status, card.startUtc]), [['req_3', 'open', AGREED]]);
+  // Without it, the page's own member's cards, and never a requestId.
+  const own = await rowConversationPage(list, { memberId: BRAND_ID }).run();
+  assert.deepEqual(own.cards.map((card) => [card.requestId, card.startUtc]), [[undefined, OTHER_TIME]]);
+  assert.equal(JSON.stringify(own).includes('req_'), false);
+  // Off staging it reads nothing.
+  assert.deepEqual(await rowConversationPage(list, { memberId: BRAND_ID, from: 'other', origin: 'https://thestarters.com' }).run(), { ok: false, reason: 'off_staging' });
+
+  // The read and the drawn chat decide which card to press.
+  const chat = rowConversation([{ card: '2026-12-16T09:00:00.000Z', closesUtc: '2026-12-15T19:00:00.000Z' }, { card: AGREED, status: 'declined' }, { card: OTHER_TIME }]);
+  const read = await rowConversationPage(chat, { memberId: BRAND_ID, from: 'other' }).run();
+  const decision = decideCardButtons(read, [{ book: true, decline: true }, { book: false, decline: false }, { book: true, decline: true }]);
+  assert.deepEqual([decision.notOpen.domIndex, decision.notOpen.card.requestId], [0, 'req_1']);
+  assert.deepEqual([decision.bookable.domIndex, decision.bookable.card.requestId], [2, 'req_3']);
+});
+
+const NOT_OPEN_TEXT = adapterModule.REASONS.not_open;
+const NOT_CONNECTED_TEXT = adapterModule.REASONS.backend_not_connected;
+
+// What pageCardButtons returns on the Brand's page.
+function buttonsValue({ last = null, note = '', dialog = '', events = [], chooser = {}, counts = { book: 0, decline: 0 }, mode = 'client', role = 'brand', chooserAvailable = true } = {}) {
+  return {
+    onStaging: true,
+    apiPresent: true,
+    snapshot: { installed: true, role, mode, chooserAvailable, last, note, dialog, counts },
+    events,
+    chooser: Object.fromEntries(CHOOSER_MODALS.map((name) => [name, chooser[name] === true])),
+    notOpenText: NOT_OPEN_TEXT,
+    notConnectedText: NOT_CONNECTED_TEXT,
+  };
+}
+const bookEvent = (requestId, extra = {}) => ({ type: CARD_BOOK_EVENT, requestId, startUtc: true, callTypes: 2, defaultPrevented: false, ...extra });
+const declineEvent = (requestId) => ({ type: CARD_DECLINE_EVENT, requestId, startUtc: true, callTypes: 2, defaultPrevented: false });
+
+test('the card buttons are installed as a Brand on the Brand\'s page', () => {
+  assert.equal(cardButtonsSettled(null), false);
+  assert.equal(cardButtonsSettled({ snapshot: { installed: false } }), false);
+  assert.equal(cardButtonsSettled(buttonsValue()), true);
+  const name = CHECKS.cardButtonsInstalled;
+  assert.deepEqual(evaluateCardButtonsInstalled(buttonsValue()), { ...pass(name), detail: 'client mode, Schedule a call on the page' });
+  assert.deepEqual(evaluateCardButtonsInstalled(buttonsValue({ mode: 'server', chooserAvailable: false })), { ...pass(name), detail: 'server mode, Schedule a call missing' });
+  assert.deepEqual(evaluateCardButtonsInstalled(null), fail(name, 'the page left the staging site'));
+  assert.deepEqual(evaluateCardButtonsInstalled({ onStaging: false }), fail(name, 'the page left the staging site'));
+  assert.deepEqual(evaluateCardButtonsInstalled({ onStaging: true, apiPresent: false, snapshot: null }), fail(name, 'the page has no card buttons (call-request-card-actions.js did not load)'));
+  assert.deepEqual(evaluateCardButtonsInstalled({ ...buttonsValue(), snapshot: { installed: false } }), fail(name, 'the card buttons did not install'));
+  assert.deepEqual(evaluateCardButtonsInstalled(buttonsValue({ role: 'starter' })), fail(name, 'the card buttons run as a Starter'));
+  assert.deepEqual(evaluateCardButtonsInstalled(buttonsValue({ role: '' })), fail(name, 'the card buttons run as no role'));
+});
+
+test('e2e 3: Book this call on a card that is no longer open shows the note and nothing else', () => {
+  const name = CHECKS.cardButtonsNotOpen;
+  const before = buttonsValue();
+  const pressed = { last: { action: 'book', result: 'not_open', handled: false }, note: NOT_OPEN_TEXT, counts: { book: 1, decline: 0 } };
+  assert.deepEqual(evaluateCardButtonsNotOpen(before, buttonsValue(pressed)), pass(name));
+  assert.equal(NOT_OPEN_TEXT, 'This call request is no longer open.');
+  const cases = [
+    [null, 'the card buttons could not be read after the press'],
+    [buttonsValue(), 'the press did not reach the card buttons'],
+    [buttonsValue({ ...pressed, last: { action: 'decline', result: 'not_open', handled: false } }), 'the press did not reach the card buttons'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'ok', handled: false } }), 'the adapter answered ok, not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'This call', handled: false } }), 'the adapter answered an unknown reason, not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'invalid', handled: false, field: 'custom', custom: 'present' } }), 'the adapter answered invalid (custom, card data not readable), not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'invalid', handled: false, field: 'custom', custom: 'missing' } }), 'the adapter answered invalid (custom, card data missing from the event), not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'invalid', handled: false, field: 'conversationId' } }), 'the adapter answered invalid (conversationId), not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'invalid', handled: false, field: 'req_1' } }), 'the adapter answered invalid, not not_open'],
+    [buttonsValue({ ...pressed, note: '' }), 'the not-open note did not show'],
+    [buttonsValue({ ...pressed, note: NOT_CONNECTED_TEXT }), 'the not-open note did not show'],
+    [buttonsValue({ ...pressed, events: [bookEvent('req_a')] }), 'a book event was raised'],
+    [buttonsValue({ ...pressed, chooser: { 'popup-booking-main': true } }), 'the Schedule a call chooser opened'],
+    [buttonsValue({ ...pressed, chooser: { 'popup-booking': true } }), 'the Schedule a call chooser opened'],
+    [buttonsValue({ ...pressed, dialog: 'decline' }), 'a dialog opened'],
+  ];
+  for (const [after, reason] of cases) assert.deepEqual(evaluateCardButtonsNotOpen(before, after), fail(name, reason), reason);
+});
+
+test('e2e 1 and 2 need an open card: "not decided" names the card they need, with no ids', () => {
+  const found = evaluateCardButtonsOpenCard({ notOpen: null, bookable: { domIndex: 2, card: starterCard('req_c', 'open', 60) } });
+  assert.deepEqual(found, pass('brand: an open, bookable card from the Starter: found'));
+  const need = 'e2e 1 and 2 need one fresh open call request card from the test Starter in the shared chat (one --send-test-card run, owner\'s go, sends one)';
+  const none = evaluateCardButtonsOpenCard({ notOpen: { domIndex: 0, card: starterCard('req_a', 'open', -60) }, bookable: null });
+  assert.deepEqual(none, fail('brand: an open, bookable card from the Starter: not decided', `no open card from the test Starter whose booking stays open 10 minutes or more; ${need}`));
+  assert.deepEqual(evaluateCardButtonsOpenCard({ problem: 'no call request card is drawn in the chat' }), fail(CHECKS.cardButtonsOpenCard(false), `no call request card is drawn in the chat; ${need}`));
+  assert.deepEqual(evaluateCardButtonsOpenCard(null).ok, false);
+  for (const result of [found, none]) assert.equal(formatLine(result).includes('req_'), false);
+});
+
+test('e2e 1: Book this call raises one book event for the pressed card', () => {
+  const name = CHECKS.cardButtonsBookEvent;
+  const before = buttonsValue({ events: [bookEvent('req_a')] });
+  assert.deepEqual(evaluateCardButtonsBookEvent(before, buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c')] }), 'req_c'), { ...pass(name), detail: '2 call type(s)' });
+  // A decline event is not a book event.
+  assert.deepEqual(evaluateCardButtonsBookEvent(before, buttonsValue({ events: [bookEvent('req_a'), declineEvent('req_c')] }), 'req_c'), fail(name, 'no book event was raised'));
+  const cases = [
+    [buttonsValue({ events: [bookEvent('req_a')] }), 'req_c', 'no book event was raised'],
+    [null, 'req_c', 'no book event was raised'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c'), bookEvent('req_c')] }), 'req_c', '2 book events were raised for one press'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_b')] }), 'req_c', 'the event names another card'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c')] }), '', 'the event names another card'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c', { startUtc: false })] }), 'req_c', 'the event has no start time'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c', { callTypes: 0 })] }), 'req_c', 'the event has no call types'],
+  ];
+  for (const [after, requestId, reason] of cases) assert.deepEqual(evaluateCardButtonsBookEvent(before, after, requestId), fail(name, reason), reason);
+  // Never the requestId in what is printed.
+  for (const [after, requestId] of cases) assert.equal(formatLine(evaluateCardButtonsBookEvent(before, after, requestId)).includes('req_'), false);
+});
+
+test('e2e 1: the chooser opened, showed on the page and was closed again', () => {
+  const name = CHECKS.cardButtonsChooser;
+  const opened = { last: { action: 'book', result: 'ok', handled: false, chooser: 'opened' }, chooser: { 'popup-booking-main': true } };
+  const closed = { ok: true, stillOpen: false };
+  assert.deepEqual(evaluateCardButtonsChooser(buttonsValue(opened), closed), pass(name));
+  // One call type goes straight to the scheduler.
+  assert.deepEqual(evaluateCardButtonsChooser(buttonsValue({ ...opened, chooser: { 'popup-booking': true } }), closed), pass(name));
+  const cases = [
+    [null, closed, 'the press did not reach the card buttons'],
+    [buttonsValue({ ...opened, last: { action: 'book', result: 'ok', handled: true, chooser: 'not-needed' } }), closed, 'a booking flow took the event, so the chooser was not needed'],
+    [buttonsValue({ ...opened, last: { action: 'book', result: 'ok', handled: false, chooser: 'unavailable' }, note: 'Booking couldn’t open for this Starter right now.' }), closed, 'the chooser did not open: Booking couldn’t open for this Starter right now.'],
+    [buttonsValue({ ...opened, last: { action: 'book', result: 'not_open', handled: false } }), closed, 'the chooser did not open'],
+    [buttonsValue({ ...opened, chooser: {} }), closed, 'the module says it opened, but no booking modal is open on the page'],
+    [buttonsValue(opened), null, 'the chooser could not be closed again'],
+    [buttonsValue(opened), { ok: false, reason: 'no_modals' }, 'the chooser could not be closed again'],
+    [buttonsValue(opened), { ok: true, stillOpen: true }, 'the chooser is still open after closing it'],
+  ];
+  for (const [after, close, reason] of cases) assert.deepEqual(evaluateCardButtonsChooser(after, close), fail(name, reason), reason);
+});
+
+test('e2e 2: Decline asks first, then calls adapter.decline once; client mode shows the goes-live note', () => {
+  const name = CHECKS.cardButtonsDecline;
+  const before = buttonsValue();
+  const asked = buttonsValue({ dialog: 'decline' });
+  const done = { last: { action: 'decline', result: 'backend_not_connected', handled: false }, note: NOT_CONNECTED_TEXT, events: [declineEvent('req_c')] };
+  assert.deepEqual(evaluateCardButtonsDecline(asked, buttonsValue(done), before, 'req_c'), { ...pass(name), detail: 'client mode, nothing written' });
+  assert.equal(NOT_CONNECTED_TEXT, 'This goes live when the booking backend is connected.');
+  assert.deepEqual(evaluateCardButtonsDecline(asked, buttonsValue({ ...done, last: { action: 'decline', result: 'ok', handled: true }, note: '' }), before, 'req_c'), { ...pass(name), detail: 'a listener took the decline over' });
+  const cases = [
+    [buttonsValue(), buttonsValue(done), 'Decline did not ask first'],
+    [null, buttonsValue(done), 'Decline did not ask first'],
+    [buttonsValue({ dialog: 'decline', events: [declineEvent('req_c')] }), buttonsValue(done), 'a decline event was raised before the confirm'],
+    [asked, null, 'the confirm did not reach adapter.decline'],
+    [asked, buttonsValue({ ...done, last: { action: 'book', result: 'not_open', handled: false } }), 'the confirm did not reach adapter.decline'],
+    [asked, buttonsValue({ ...done, events: [] }), 'adapter.decline did not raise one decline event for the card'],
+    [asked, buttonsValue({ ...done, events: [declineEvent('req_c'), declineEvent('req_c')] }), 'adapter.decline did not raise one decline event for the card'],
+    [asked, buttonsValue({ ...done, events: [declineEvent('req_b')] }), 'adapter.decline did not raise one decline event for the card'],
+    [asked, buttonsValue({ ...done, last: { action: 'decline', result: 'ok', handled: false } }), 'the adapter answered ok, not backend_not_connected'],
+    [asked, buttonsValue({ ...done, note: '' }), 'the goes-live note did not show'],
+    [asked, buttonsValue({ ...done, dialog: 'decline' }), 'the dialog stayed open'],
+  ];
+  for (const [ask, after, reason] of cases) assert.deepEqual(evaluateCardButtonsDecline(ask, after, before, 'req_c'), fail(name, reason), reason);
+});
+
+// A stand-in Brand page for the four --card-buttons page functions.
+function brandButtonsPage({ origin = STAGING_ORIGIN, inFrame = false, api = undefined, modals = {}, closes = true, confirm = 'present' } = {}) {
+  const listeners = {};
+  const closed = [];
+  const resets = [];
+  const clicks = [];
+  const popup = { popup: true };
+  const list = {};
+  for (const [modal, open] of Object.entries(modals)) {
+    list[modal] = { el: { open }, close() { closed.push(modal); if (closes) this.el.open = false; } };
+  }
+  const target = confirm === 'missing' ? null : { disabled: confirm === 'disabled', click: () => clicks.push('confirm') };
+  const sandbox = {
+    location: { origin },
+    addEventListener(type, listener) { (listeners[type] ||= []).push(listener); },
+    lumos: { modal: { list } },
+    StartersBookingSurfaceLifecycle: { reset: (element) => resets.push(element === popup) },
+    StartersCallRequestAdapter: adapterModule,
+    document: {
+      querySelector(selector) {
+        if (selector === '[popup-booking]') return popup;
+        if (selector === '[data-starters-call-request-actions] [data-starters-call-request-decline-confirm]') return target;
+        return null;
+      },
+    },
+  };
+  if (api !== undefined) sandbox.StartersCallRequestCardActions = api;
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  const call = (fn, ...args) => plain(vm.runInContext(`(${fn.toString()})`, sandbox)(...args));
+  const fire = (type, detail) => {
+    const event = { type, detail, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    for (const listener of listeners[type] || []) listener(event);
+    return event;
+  };
+  return { sandbox, listeners, closed, resets, clicks, call, fire };
+}
+
+test('pageCardButtonsListen records the two events once per page, id-light, and never takes them over', () => {
+  const page = brandButtonsPage();
+  const types = [CARD_BOOK_EVENT, CARD_DECLINE_EVENT];
+  assert.deepEqual(page.call(pageCardButtonsListen, STAGING_ORIGIN, CARD_EVENTS_KEY, types), { ok: true });
+  assert.deepEqual(page.call(pageCardButtonsListen, STAGING_ORIGIN, CARD_EVENTS_KEY, types), { ok: true });
+  assert.deepEqual(Object.keys(page.listeners).sort(), [...types].sort());
+  for (const type of types) assert.equal(page.listeners[type].length, 1, type);
+  const event = page.fire(CARD_BOOK_EVENT, { requestId: 'req_c', startUtc: '2026-12-19T15:00:00.000Z', callTypes: ['free', 'paid'], conversationId: CONVERSATION_ID, messageId: 'msg_9', mode: 'client' });
+  assert.equal(event.defaultPrevented, false);
+  page.fire(CARD_DECLINE_EVENT, { requestId: 'req_c' });
+  const record = plain(page.sandbox[CARD_EVENTS_KEY]);
+  assert.deepEqual(record, [
+    { type: CARD_BOOK_EVENT, requestId: 'req_c', startUtc: true, callTypes: 2, defaultPrevented: false },
+    { type: CARD_DECLINE_EVENT, requestId: 'req_c', startUtc: false, callTypes: 0, defaultPrevented: false },
+  ]);
+  assert.equal(JSON.stringify(record).includes(CONVERSATION_ID), false);
+  assert.equal(Object.keys(page.sandbox).includes(CARD_EVENTS_KEY), false, 'not enumerable');
+  for (const options of [{ origin: 'https://thestarters.com' }, { inFrame: true }]) {
+    const off = brandButtonsPage(options);
+    assert.deepEqual(off.call(pageCardButtonsListen, STAGING_ORIGIN, CARD_EVENTS_KEY, types), { ok: false, reason: 'off_staging' });
+    assert.deepEqual(off.listeners, {});
+  }
+});
+
+test('pageCardButtons reads the module\'s snapshot, the recorded events, the open booking modals and the adapter\'s two texts', () => {
+  const snapshot = { installed: true, role: 'brand', mode: 'client', chooserAvailable: true, last: null, note: '', dialog: '', counts: { book: 0, decline: 0 } };
+  const page = brandButtonsPage({ api: { snapshot: () => snapshot }, modals: { 'popup-booking-main': true, 'popup-booking': false } });
+  page.call(pageCardButtonsListen, STAGING_ORIGIN, CARD_EVENTS_KEY, [CARD_BOOK_EVENT]);
+  page.fire(CARD_BOOK_EVENT, { requestId: 'req_c', startUtc: 'x', callTypes: ['free'] });
+  assert.deepEqual(page.call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS), {
+    onStaging: true,
+    apiPresent: true,
+    snapshot,
+    events: [{ type: CARD_BOOK_EVENT, requestId: 'req_c', startUtc: true, callTypes: 1, defaultPrevented: false }],
+    chooser: { 'popup-booking-main': true, 'popup-booking': false, 'popup-stripe-card': false },
+    notOpenText: NOT_OPEN_TEXT,
+    notConnectedText: NOT_CONNECTED_TEXT,
+  });
+  const missing = brandButtonsPage().call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS);
+  assert.deepEqual([missing.apiPresent, missing.snapshot, missing.events], [false, null, []]);
+  const throwing = brandButtonsPage({ api: { snapshot() { throw new Error('boom'); } } }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS);
+  assert.deepEqual([throwing.apiPresent, throwing.snapshot], [true, null]);
+  assert.deepEqual(brandButtonsPage({ origin: 'https://thestarters.com' }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS), { onStaging: false });
+  assert.deepEqual(brandButtonsPage({ inFrame: true }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS), { onStaging: false });
+});
+
+test('pageCloseChooser closes only the open booking modals, the way messages-calls.js does, and says if one stayed open', () => {
+  const page = brandButtonsPage({ modals: { 'popup-booking-main': true, 'popup-booking': true, 'popup-stripe-card': false } });
+  assert.deepEqual(page.call(pageCloseChooser, STAGING_ORIGIN, CHOOSER_MODALS), { ok: true, stillOpen: false });
+  assert.deepEqual(page.closed, ['popup-booking-main', 'popup-booking']);
+  assert.deepEqual(page.resets, [true]);
+  const stuck = brandButtonsPage({ modals: { 'popup-booking-main': true }, closes: false });
+  assert.deepEqual(stuck.call(pageCloseChooser, STAGING_ORIGIN, CHOOSER_MODALS), { ok: true, stillOpen: true });
+  const none = brandButtonsPage();
+  none.sandbox.lumos = undefined;
+  assert.deepEqual(none.call(pageCloseChooser, STAGING_ORIGIN, CHOOSER_MODALS), { ok: false, reason: 'no_modals' });
+  const off = brandButtonsPage({ origin: 'https://thestarters.com', modals: { 'popup-booking-main': true } });
+  assert.deepEqual(off.call(pageCloseChooser, STAGING_ORIGIN, CHOOSER_MODALS), { ok: false, reason: 'off_staging' });
+  assert.deepEqual(off.closed, []);
+  // The checker reads the same three modals messages-calls.js opens.
+  assert.deepEqual([...CHOOSER_MODALS], ['popup-booking-main', 'popup-booking', 'popup-stripe-card']);
+  const callsSource = readFileSync(new URL('../v3/messages-calls.js', import.meta.url), 'utf8');
+  for (const modal of CHOOSER_MODALS.slice(0, 2)) assert.ok(callsSource.includes(modal), modal);
+});
+
+test('pageDeclineConfirm presses the card buttons\' own confirm once per page', () => {
+  const page = brandButtonsPage();
+  assert.deepEqual(page.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: true });
+  assert.deepEqual(page.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'already_confirmed' });
+  assert.deepEqual(page.clicks, ['confirm']);
+  const disabled = brandButtonsPage({ confirm: 'disabled' });
+  assert.deepEqual(disabled.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'disabled' });
+  assert.deepEqual(disabled.clicks, []);
+  assert.deepEqual(brandButtonsPage({ confirm: 'missing' }).call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'missing' });
+  for (const options of [{ origin: 'https://thestarters.com' }, { inFrame: true }]) {
+    const off = brandButtonsPage(options);
+    assert.deepEqual(off.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'off_staging' });
+    assert.deepEqual(off.clicks, []);
+  }
 });

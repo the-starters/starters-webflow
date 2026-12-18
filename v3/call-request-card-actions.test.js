@@ -1,0 +1,550 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+const actions = require('./call-request-card-actions')
+const adapterApi = require('./call-request-adapter')
+
+const { createController, install, hostAllowed, ACTIONS, TEXT, X_ICON, NOTE_ATTRIBUTE, DIALOG_ATTRIBUTE, CONFIRM_ATTRIBUTE, LAYER_ATTRIBUTE, NOTE_MS } = actions
+
+const STAGING = 'the-starters-3-0.webflow.io'
+const NOW = Date.parse('2026-12-15T21:45:00.000Z')
+const START = '2026-12-17T16:00:00.000Z'
+const CONVERSATION = 'dm_v1_shared_pair'
+
+/* ------------------------------ a tiny DOM ------------------------------ */
+
+class Node {
+  constructor(doc, tagName, text) {
+    this.ownerDocument = doc
+    this.tagName = tagName ? String(tagName).toUpperCase() : '#text'
+    this.attributes = new Map()
+    this.children = []
+    this.parentNode = null
+    this.listeners = new Map()
+    this.ownText = text === undefined ? '' : String(text)
+    this.clientWidth = 0
+    this.style = { position: '' }
+    const node = this
+    this.classList = {
+      toggle(name, force) {
+        const list = node.classNames().filter((item) => item !== name)
+        if (force) list.push(name)
+        node.setAttribute('class', list.join(' '))
+        return Boolean(force)
+      },
+      contains: (name) => node.classNames().includes(name),
+    }
+  }
+
+  classNames() {
+    return (this.getAttribute('class') || '').split(/\s+/).filter(Boolean)
+  }
+
+  get disabled() {
+    return this.hasAttribute('disabled')
+  }
+
+  set disabled(value) {
+    if (value) this.setAttribute('disabled', '')
+    else this.attributes.delete('disabled')
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value))
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null
+  }
+
+  hasAttribute(name) {
+    return this.attributes.has(name)
+  }
+
+  appendChild(child) {
+    if (child.parentNode) child.remove()
+    child.parentNode = this
+    this.children.push(child)
+    return child
+  }
+
+  remove() {
+    if (!this.parentNode) return
+    const siblings = this.parentNode.children
+    siblings.splice(siblings.indexOf(this), 1)
+    this.parentNode = null
+  }
+
+  contains(other) {
+    for (let node = other; node; node = node.parentNode) if (node === this) return true
+    return false
+  }
+
+  get textContent() {
+    if (this.tagName === '#text') return this.ownText
+    return this.ownText + this.children.map((child) => child.textContent).join('')
+  }
+
+  set textContent(value) {
+    this.children = []
+    this.ownText = String(value)
+  }
+
+  matches(selector) {
+    const attr = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(selector)
+    if (attr) return this.hasAttribute(attr[1]) && (attr[2] === undefined || this.getAttribute(attr[1]) === attr[2])
+    if (selector.startsWith('.')) return this.classNames().includes(selector.slice(1))
+    return this.tagName === selector.toUpperCase()
+  }
+
+  closest(selector) {
+    for (let node = this; node && node.tagName !== '#text'; node = node.parentNode) if (node.matches(selector)) return node
+    return null
+  }
+
+  querySelectorAll(selector) {
+    const found = []
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (child.tagName !== '#text' && child.matches(selector)) found.push(child)
+        walk(child)
+      }
+    }
+    walk(this)
+    return found
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null
+  }
+
+  addEventListener(type, handler) {
+    if (!this.listeners.has(type)) this.listeners.set(type, [])
+    this.listeners.get(type).push(handler)
+  }
+
+  removeEventListener(type, handler) {
+    const list = this.listeners.get(type) || []
+    if (list.includes(handler)) list.splice(list.indexOf(handler), 1)
+  }
+
+  click() {
+    if (this.disabled) return
+    const event = { type: 'click', target: this }
+    for (let node = this; node; node = node.parentNode) {
+      for (const handler of (node.listeners.get('click') || []).slice()) handler(event)
+    }
+  }
+}
+
+function fakeDocument() {
+  const doc = {
+    listeners: new Map(),
+    createElement: (tag) => new Node(doc, tag),
+    createTextNode: (value) => new Node(doc, null, value),
+    addEventListener(type, handler) {
+      doc.listeners.set(type, (doc.listeners.get(type) || []).concat(handler))
+    },
+    removeEventListener(type, handler) {
+      doc.listeners.set(type, (doc.listeners.get(type) || []).filter((item) => item !== handler))
+    },
+    key(key) {
+      for (const handler of doc.listeners.get('keydown') || []) handler({ key })
+    },
+  }
+  doc.head = new Node(doc, 'head')
+  doc.body = new Node(doc, 'body')
+  return doc
+}
+
+class FakeCustomEvent {
+  constructor(type, init) {
+    this.type = type
+    this.detail = init && init.detail
+    this.cancelable = Boolean(init && init.cancelable)
+    this.defaultPrevented = false
+  }
+
+  preventDefault() {
+    if (this.cancelable) this.defaultPrevented = true
+  }
+}
+
+/* ------------------------------ the page ------------------------------ */
+
+function card(extra) {
+  return Object.assign({
+    type: 'call_request',
+    requestId: 'req_c1',
+    status: 'open',
+    startUtc: START,
+    closesUtc: new Date(Date.parse(START) - 2 * 3600 * 1000).toISOString(),
+    starterTz: 'Europe/Berlin',
+    brandTz: 'America/New_York',
+    callTypes: 'free,paid',
+  }, extra)
+}
+
+// The event TalkJS passes to onCustomMessageAction for a card button.
+// Shaped as TalkJS's UI raises it on staging: the conversation sits on the
+// message (message.conversation.id); there is no top-level conversation.
+function actionEvent(action, custom) {
+  return { action, params: {}, message: { id: 'msg_card_1', conversation: { id: CONVERSATION }, custom } }
+}
+
+/**
+ * One page: the inbox, the window (with window events), the chooser
+ * controller from messages-calls.js, and the adapter in the given mode.
+ */
+function page(options = {}) {
+  const doc = fakeDocument()
+  const container = new Node(doc, 'div')
+  container.clientWidth = options.width || 1000
+  const calls = { actions: new Map(), events: [], chooserOpens: 0, sessions: 0, fetches: [], warnings: [], timers: [] }
+  const windowListeners = new Map()
+  const win = {
+    location: { hostname: options.hostname || STAGING },
+    document: doc,
+    console: { warn: (line) => calls.warnings.push(line) },
+    addEventListener(type, handler) {
+      windowListeners.set(type, (windowListeners.get(type) || []).concat(handler))
+    },
+    removeEventListener(type, handler) {
+      windowListeners.set(type, (windowListeners.get(type) || []).filter((item) => item !== handler))
+    },
+    dispatchEvent(event) {
+      calls.events.push({ type: event.type, detail: event.detail })
+      for (const handler of windowListeners.get(event.type) || []) handler(event)
+      return !event.defaultPrevented
+    },
+    getComputedStyle: () => ({ position: 'static' }),
+  }
+  const inbox = {
+    onCustomMessageAction(action, handler) {
+      calls.actions.set(action, handler)
+      return { unsubscribe() { calls.actions.delete(action) } }
+    },
+  }
+  const chooser = options.chooser === null ? null : {
+    async open() {
+      calls.chooserOpens += 1
+      if (options.chooserGate) await options.chooserGate
+      return options.chooser === false ? false : true
+    },
+  }
+  const adapter = {
+    ...adapterApi,
+    create: (createOptions) => adapterApi.create(Object.assign({}, createOptions, options.adapterOptions || {}, {
+      getSession: async () => {
+        calls.sessions += 1
+        return null
+      },
+      getBearer: async () => 'bearer-1',
+    }), {
+      window: win,
+      CustomEvent: FakeCustomEvent,
+      now: () => NOW,
+      hostname: options.hostname || STAGING,
+      fetch: async (url, init) => {
+        calls.fetches.push({ url, body: JSON.parse(init.body) })
+        return options.serverFetch ? options.serverFetch(url, init) : { status: 500, ok: false, json: async () => ({}) }
+      },
+    }),
+  }
+  const isCurrent = { value: true }
+  const controller = (options.install ? install : createController)({
+    inbox, role: options.role || 'brand', container, calls: chooser, isCurrent: () => isCurrent.value,
+  }, {
+    window: win,
+    document: doc,
+    adapter: options.adapter || adapter,
+    now: () => NOW,
+    setTimeout(fn, ms) {
+      calls.timers.push({ fn, ms })
+      return calls.timers.length
+    },
+    clearTimeout() {},
+  })
+  return {
+    controller, calls, container, doc, win, isCurrent,
+    on(type, handler) {
+      win.addEventListener(type, handler)
+    },
+    async press(action, custom) {
+      const handler = calls.actions.get(action === 'book' ? ACTIONS.book : ACTIONS.decline)
+      assert.ok(handler, 'no handler for ' + action)
+      await handler(actionEvent(action === 'book' ? ACTIONS.book : ACTIONS.decline, custom))
+      await settle()
+    },
+    note() {
+      const node = container.querySelector('[' + NOTE_ATTRIBUTE + ']')
+      return node ? node.querySelector('.cra-note-text').textContent : ''
+    },
+    dialog() {
+      return container.querySelector('[' + DIALOG_ATTRIBUTE + ']')
+    },
+  }
+}
+
+async function settle() {
+  for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+/* ------------------------------ Book this call ------------------------------ */
+
+test('e2e 1: Book this call raises the book event with the requestId, start and call types, then opens the Schedule a call chooser', async () => {
+  const p = page()
+  await p.press('book', card())
+  assert.equal(p.calls.events.length, 1)
+  const { type, detail } = p.calls.events[0]
+  assert.equal(type, 'starters:call-request-book')
+  assert.equal(detail.requestId, 'req_c1')
+  assert.equal(detail.startUtc, START)
+  assert.deepEqual([...detail.callTypes], ['free', 'paid'])
+  assert.equal(detail.conversationId, CONVERSATION)
+  assert.equal(detail.messageId, 'msg_card_1')
+  assert.equal(detail.mode, 'client')
+  assert.equal(p.calls.chooserOpens, 1)
+  assert.equal(p.note(), '')
+  assert.deepEqual(p.controller.snapshot().last, { action: 'book', result: 'ok', handled: false, chooser: 'opened' })
+  // Nothing written: no TalkJS session, no endpoint.
+  assert.equal(p.calls.sessions, 0)
+  assert.equal(p.calls.fetches.length, 0)
+})
+
+test('a booking flow that takes the event (preventDefault) keeps the chooser shut', async () => {
+  const p = page()
+  p.on('starters:call-request-book', (event) => event.preventDefault())
+  await p.press('book', card())
+  assert.equal(p.calls.events.length, 1)
+  assert.equal(p.calls.chooserOpens, 0)
+  assert.deepEqual(p.controller.snapshot().last, { action: 'book', result: 'ok', handled: true, chooser: 'not-needed' })
+  assert.equal(p.note(), '')
+})
+
+test('when the chooser cannot open (no bookable calls, or no Schedule a call on the page) a plain note says so', async () => {
+  for (const chooser of [false, null]) {
+    const p = page({ chooser })
+    await p.press('book', card())
+    assert.equal(p.calls.events.length, 1)
+    assert.equal(p.note(), TEXT.chooserUnavailable)
+    assert.equal(p.controller.snapshot().last.chooser, 'unavailable')
+  }
+})
+
+test('e2e 3: Book this call on an expired card, or an open one past its close time, shows the not-open note and nothing else', async () => {
+  for (const custom of [card({ status: 'expired' }), card({ status: 'declined' }), card({ closesUtc: new Date(NOW - 60000).toISOString() })]) {
+    const p = page()
+    await p.press('book', custom)
+    assert.equal(p.note(), adapterApi.REASONS.not_open, custom.status)
+    assert.equal(p.calls.events.length, 0)
+    assert.equal(p.calls.chooserOpens, 0)
+    assert.equal(p.dialog(), null)
+    assert.equal(p.controller.snapshot().last.result, 'not_open')
+  }
+})
+
+test('a second Book press while the chooser is still opening does nothing', async () => {
+  let release
+  const p = page({ chooserGate: new Promise((resolve) => { release = resolve }) })
+  const handler = p.calls.actions.get(ACTIONS.book)
+  const first = handler(actionEvent(ACTIONS.book, card()))
+  await settle()
+  await handler(actionEvent(ACTIONS.book, card()))
+  release()
+  await first
+  await settle()
+  assert.equal(p.calls.chooserOpens, 1)
+  assert.equal(p.calls.events.length, 1)
+})
+
+/* ------------------------------ Decline ------------------------------ */
+
+test('e2e 2: Decline asks first; confirming calls adapter.decline, which raises the decline event; client mode shows the goes-live note and writes nothing', async () => {
+  const p = page()
+  await p.press('decline', card())
+  // Asked first: nothing raised yet.
+  assert.equal(p.calls.events.length, 0)
+  const dialog = p.dialog()
+  assert.ok(dialog)
+  assert.equal(p.controller.snapshot().dialog, 'decline')
+  assert.ok(dialog.textContent.includes(TEXT.declineTitle))
+  assert.ok(dialog.textContent.includes(TEXT.declineBody))
+  dialog.querySelector('[' + CONFIRM_ATTRIBUTE + ']').click()
+  await settle()
+  assert.equal(p.calls.events.length, 1)
+  assert.equal(p.calls.events[0].type, 'starters:call-request-decline')
+  assert.equal(p.calls.events[0].detail.requestId, 'req_c1')
+  assert.equal(p.dialog(), null)
+  assert.equal(p.note(), adapterApi.REASONS.backend_not_connected)
+  assert.deepEqual(p.controller.snapshot().last, { action: 'decline', result: 'backend_not_connected', handled: false })
+  assert.equal(p.calls.sessions, 0)
+  assert.equal(p.calls.fetches.length, 0)
+})
+
+test('Keep it, the x, the scrim and Escape close the decline dialog without declining', async () => {
+  for (const close of ['keep', 'x', 'scrim', 'escape']) {
+    const p = page()
+    await p.press('decline', card())
+    const dialog = p.dialog()
+    if (close === 'escape') p.doc.key('Escape')
+    else {
+      const targets = dialog.querySelectorAll('[data-a="close"]')
+      const pick = { scrim: targets[0], x: targets[1], keep: targets[2] }[close]
+      pick.click()
+    }
+    assert.equal(p.dialog(), null, close)
+    assert.equal(p.calls.events.length, 0, close)
+    assert.equal(p.controller.snapshot().last, null, close)
+  }
+})
+
+test('a listener that takes the decline over gets the event, and nothing else shows', async () => {
+  const p = page()
+  p.on('starters:call-request-decline', (event) => event.preventDefault())
+  await p.press('decline', card())
+  p.dialog().querySelector('[' + CONFIRM_ATTRIBUTE + ']').click()
+  await settle()
+  assert.equal(p.calls.events.length, 1)
+  assert.equal(p.note(), '')
+  assert.deepEqual(p.controller.snapshot().last, { action: 'decline', result: 'ok', handled: true })
+})
+
+test('in server mode a confirmed decline goes to JP\'s endpoint once, and a double press sends one', async () => {
+  const p = page({
+    adapterOptions: { mode: 'server' },
+    serverFetch: async () => ({ status: 200, ok: true, json: async () => ({ request: { request_id: 'req_c1', status: 'declined', start_utc: START, closes_utc: card().closesUtc, starter_tz: 'Europe/Berlin', brand_tz: 'America/New_York', call_types: ['free', 'paid'] } }) }),
+  })
+  await p.press('decline', card())
+  const confirm = p.dialog().querySelector('[' + CONFIRM_ATTRIBUTE + ']')
+  // Raw listeners, so the disabled state cannot hide a missing guard.
+  for (const handler of confirm.listeners.get('click')) handler({})
+  for (const handler of confirm.listeners.get('click')) handler({})
+  await settle()
+  assert.equal(p.calls.fetches.length, 1)
+  assert.ok(p.calls.fetches[0].url.endsWith('/talkjs/call-request/decline/v3'))
+  assert.deepEqual(p.calls.fetches[0].body, { request_id: 'req_c1', conversation_id: CONVERSATION })
+  assert.equal(p.note(), '')
+  assert.equal(p.controller.snapshot().last.result, 'ok')
+})
+
+test('Decline on a card that is no longer open shows the not-open note, with no dialog and no event', async () => {
+  for (const custom of [card({ status: 'expired' }), card({ closesUtc: new Date(NOW - 1).toISOString() })]) {
+    const p = page()
+    await p.press('decline', custom)
+    assert.equal(p.dialog(), null)
+    assert.equal(p.note(), adapterApi.REASONS.not_open)
+    assert.equal(p.calls.events.length, 0)
+  }
+})
+
+/* ------------------------------ role ------------------------------ */
+
+test('a Starter pressing a button on a card a Brand forged gets not_allowed: no event, no chooser, no dialog, no note', async () => {
+  const p = page({ role: 'starter' })
+  await p.press('book', card())
+  await p.press('decline', card())
+  assert.equal(p.calls.events.length, 0)
+  assert.equal(p.calls.chooserOpens, 0)
+  assert.equal(p.dialog(), null)
+  assert.equal(p.note(), '')
+  assert.equal(p.container.querySelector('[' + LAYER_ATTRIBUTE + ']'), null)
+  assert.deepEqual(p.controller.snapshot().last, { action: 'decline', result: 'not_allowed', handled: false })
+  assert.equal(p.controller.snapshot().counts.book, 1)
+})
+
+test('a malformed card (the theme would draw it as a bubble) shows nothing', async () => {
+  const p = page()
+  await p.press('book', { type: 'call_request', status: 'open' })
+  // The snapshot names the refused field and whether card data came at all,
+  // never the data.
+  assert.deepEqual(p.controller.snapshot().last, { action: 'book', result: 'invalid', handled: false, field: 'custom', custom: 'present' })
+  await p.press('decline', { type: 'call_request', status: 'open' })
+  assert.deepEqual(p.controller.snapshot().last, { action: 'decline', result: 'invalid', handled: false, field: 'custom', custom: 'present' })
+  await p.press('book', null)
+  assert.deepEqual(p.controller.snapshot().last, { action: 'book', result: 'invalid', handled: false, field: 'custom', custom: 'missing' })
+  // Any other refused field is named without card data.
+  await p.calls.actions.get(ACTIONS.book)({ action: ACTIONS.book, params: {}, message: { id: 'msg_x', custom: card() } })
+  await settle()
+  assert.deepEqual(p.controller.snapshot().last, { action: 'book', result: 'invalid', handled: false, field: 'conversationId' })
+  assert.equal(p.note(), '')
+  assert.equal(p.dialog(), null)
+  assert.equal(p.calls.events.length, 0)
+})
+
+/* ------------------------------ text and look ------------------------------ */
+
+test('notes are text, never markup, and go after a while', async () => {
+  const markup = '<img src=x onerror=alert(1)>'
+  const stub = {
+    ...adapterApi,
+    create: () => ({ mode: 'client', book: async () => ({ ok: false, reason: 'not_open', message: markup }), decline: async () => ({ ok: false, reason: 'not_allowed' }) }),
+  }
+  const p = page({ adapter: stub })
+  await p.press('book', card())
+  assert.equal(p.note(), markup)
+  assert.equal(p.container.querySelectorAll('img').length, 0)
+  const timer = p.calls.timers.find((entry) => entry.ms === NOTE_MS)
+  assert.ok(timer)
+  timer.fn()
+  assert.equal(p.note(), '')
+})
+
+test('the look uses the Figma tokens: 30 px OK, 46 px Decline (42 on a phone), the Figma x, a bottom sheet in one column', async () => {
+  const p = page({ width: 400 })
+  await p.press('decline', card())
+  const layer = p.container.querySelector('[' + LAYER_ATTRIBUTE + ']')
+  assert.equal(layer.classList.contains('cra-narrow'), true)
+  const css = p.doc.head.children[0].textContent
+  const L = '[' + LAYER_ATTRIBUTE + ']'
+  assert.ok(css.includes(L + ' .cra-small{flex:none;display:inline-flex;align-items:center;justify-content:center;height:30px;padding:0 10.75px;border:1.25px solid #1E211E;'))
+  assert.ok(css.includes(L + ' .cra-button{flex:1 1 0;display:flex;align-items:center;justify-content:center;height:46px;padding:0 18.75px;border:1.25px solid #1E211E;border-radius:4px;background:#1E211E;color:#fff;'))
+  assert.ok(css.includes(L + '.cra-narrow .cra-button{height:42px;padding:0 14.75px}'))
+  assert.ok(css.includes(L + '.cra-narrow .cra-box{top:auto;left:0;right:0;bottom:0;transform:none;width:auto;max-width:none;border:0;border-radius:20px 20px 0 0;padding:10px 16px 24px;box-shadow:none}'))
+  assert.ok(css.includes('url("data:image/svg+xml,' + encodeURIComponent(X_ICON) + '")'))
+  assert.equal(X_ICON, fs.readFileSync(path.join(__dirname, '..', 'assets', 'call-request-row', 'x20.svg'), 'utf8'))
+  assert.equal(css.includes('<'), false)
+})
+
+/* ------------------------------ lifecycle and hosts ------------------------------ */
+
+test('install refuses every host but the staging site and localhost, and registers nothing', () => {
+  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'other.webflow.io', 'the-starters-3-0.webflow.io.evil.example']) {
+    const p = page({ install: true, hostname })
+    assert.equal(p.controller, null, hostname)
+    assert.equal(p.calls.actions.size, 0, hostname)
+  }
+  assert.equal(hostAllowed('The-Starters-3-0.Webflow.io'), true)
+  assert.equal(hostAllowed('localhost'), true)
+})
+
+test('install needs a known role, and a re-mount replaces the old handlers', () => {
+  assert.equal(page({ install: true, role: 'admin' }).controller, null)
+  const first = page({ install: true })
+  assert.equal(first.calls.actions.size, 2)
+  const second = page({ install: true })
+  assert.equal(first.controller.snapshot().installed, false)
+  assert.equal(first.calls.actions.size, 0)
+  assert.equal(second.controller.snapshot().installed, true)
+  assert.equal(actions.snapshot().installed, true)
+})
+
+test('a stale mount does nothing on a press, and tears its handlers down', async () => {
+  const p = page()
+  const handler = p.calls.actions.get(ACTIONS.book)
+  p.isCurrent.value = false
+  await handler(actionEvent(ACTIONS.book, card()))
+  assert.equal(p.calls.events.length, 0)
+  assert.equal(p.calls.chooserOpens, 0)
+  assert.equal(p.controller.snapshot().installed, false)
+  assert.equal(p.calls.actions.size, 0)
+})
+
+test('the snapshot carries no ids, times or card text', async () => {
+  const p = page()
+  await p.press('book', card())
+  await p.press('decline', card())
+  const text = JSON.stringify(p.controller.snapshot())
+  for (const value of ['req_c1', CONVERSATION, 'msg_card_1', START, 'Europe/Berlin']) assert.ok(!text.includes(value), value)
+})
