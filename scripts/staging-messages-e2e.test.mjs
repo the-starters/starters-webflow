@@ -3135,6 +3135,14 @@ test('expected Request sent for: exactly the agreed time, on the surface and in 
   ];
   for (const [visible, value, reason] of cases) assert.deepEqual(evaluateRowSent(visible, value, label), { ...fail(CHECKS.rowSentShows, reason), ...slot }, reason);
   assert.equal(evaluateRowSent(shown, sentRow, '').reason, 'not run: no send time for the Starter\'s seed message');
+
+  // The Figma row (US-004 restyle): "Request sent" over the time.
+  const figma = { mode: 'sent', text: `Request sent${label}ChangeCancel`, controls: ['change', 'cancel'] };
+  assert.equal(rowShowsSent(figma, label), true);
+  assert.equal(rowShowsSent({ ...figma, text: 'Request sentFri, 18 Dec · 10:00 AMChangeCancel' }, label), false);
+  assert.deepEqual(evaluateRowSent(figma, sentRow, label), { ...pass(CHECKS.rowSentShows), ...slot });
+  assert.deepEqual(evaluateSuggestedShows(figma, label), pass(CHECKS.suggestedShows));
+  assert.equal(evaluateRowSent({ ...figma, text: 'Request sentFri, 18 Dec · 10:00 AMChangeCancel' }, sentRow, label).reason, 'the row shows Request sent for another time');
 });
 
 test('expected Request sent for: Change and Cancel offered, nothing of a suggestion, never a suggestion this load', () => {

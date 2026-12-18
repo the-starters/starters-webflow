@@ -5425,8 +5425,10 @@ it through the [call request adapter](#call-request-adapter) from a picker.
   failure leaves the inbox as it was.
 - **Row.** A TalkJS HTML panel (a self-contained `data:` page, which TalkJS
   accepts); if it has not said ready within 8 seconds, the same row is drawn
-  over the chat. Plain button, suggestion (with dismiss), or Request sent for
-  with Change and Cancel. The first-time tip shows once per member.
+  over the chat. Jerico's Figma states: "Agreed on a time?" with Send call
+  request, the spotted time (with dismiss), Request sent with Change and
+  Cancel, or a booked call. The picker and the once-per-member first-time
+  tip follow the same Figma file; the icons are in `assets/call-request-row/`.
 - **Reading the time.** read-time runs only when a new chat message mentions
   a day or time, or for the 3 messages after a found time. A failed read, or
   a "did not read" code such as `cap_reached`, falls back to the staging

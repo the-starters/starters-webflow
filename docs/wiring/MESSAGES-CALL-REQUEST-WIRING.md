@@ -615,13 +615,26 @@ The Starter's "Send call request" row above the message box (US-004), in
 suggests the time the two people agreed on and sends it in two clicks:
 Send call request, then Send to the Brand.
 
+- **Design source:** Jerico's Figma file `QPZC8rJROId5dr19xKosjq` (page
+  `11185:37610`): Starter states `11182:1774` (A · Default `11182:1781`,
+  B · Time spotted `11182:1813`, C · No calendar connected `11182:1855`,
+  D · Calendar clash `11182:1888`, E · Request sent `11182:1926`,
+  F · Booking closed `11182:1971`, G · Call booked `11191:2163`), Desktop
+  `11180:1592` (picker `11180:1825`), Mobile `11181:1651` (bottom sheet
+  `11181:1864`) and First-time tip `11184:1818`. It replaced the HTML mockup
+  on branch `feature/messages-call-request-row-figma`; the icons are the Figma
+  exports in [`assets/call-request-row/`](../../assets/call-request-row),
+  drawn as CSS data URLs. What Figma draws that the row leaves out, and why,
+  is in [Figma pieces left out](#figma-pieces-left-out).
 - **Status:** built and unit tested. Passed live on staging with the branch's
   code (`--local-code --call-request-row`, 29 of 29), and the owner-approved
   live send (e2e 3) passed 32 of 32; see
   [Suggested send check](#suggested-send-check-owner-go-needed). Merged to
   `main` (PR #1220) and purged: staging serves it, and the checker sees the
   deployed row. The staging refresh marker keeps browsers off cached copies
-  (see [How staging loads Messages](#how-staging-loads-messages)).
+  (see [How staging loads Messages](#how-staging-loads-messages)). The Figma
+  restyle is on `feature/messages-call-request-row-figma`, not merged, so
+  staging still shows the mockup look until that branch lands.
 - **Staging only.** Nothing here runs on thestarters.com, and nothing there
   even downloads it (below).
 
@@ -660,7 +673,7 @@ Send call request, then Send to the Brand.
 ### The row: TalkJS panel, or drawn over the chat
 
 - **Panel.** The row is one TalkJS HTML panel (`inbox.createHtmlPanel`,
-  56 px high, for every conversation), shown while a two-person conversation
+  64 px high, the Figma row with a time in it, for every conversation), shown while a two-person conversation
   is selected and hidden otherwise. Its URL is a self-contained `data:` page
   (the staging test's row). The panel page and this page talk through
   `postMessage` with a random per-page nonce: the panel says `ready`, reports
@@ -678,26 +691,75 @@ Send call request, then Send to the Brand.
   the chat, inside `#talkjs-container` (set to `position: relative` if it was
   static): a floating bar in the chat column, right above the message box,
   or full width when the inbox is one column (under 645 px).
-- **States** (mockup "Button states"): the plain **Send call request** pill;
-  the **suggestion** (the time, Send call request, and x to dismiss;
-  "Not agreed yet" when read-time says `proposed`); **Request sent for**
-  the open request's time, with **Change** and **Cancel**.
-- **Picker** (drawn over the chat; a bottom sheet in one-column inboxes):
-  date and time in the Starter's timezone, "Brand sees ..." when the Brand's
-  timezone differs, and **Send to `<Brand's name>`**. Send calls
-  `adapter.send` (Change calls `adapter.change`, Cancel asks first, then
-  calls `adapter.cancel`) and shows the adapter's reason inline, for example
+- **States** (Figma, white row with a 2 px silver line above it; 12 px
+  sides and 60 px tall in the Figma phone frames, drawn 64 px because a
+  TalkJS panel has one height):
+  - **A** "Agreed on a time?" and a small outline **Send call request** with
+    the calendar icon.
+  - **B** the suggestion: sunny-melon row, olive icon box with the white
+    calendar, "From the chat" ("From the chat · not agreed yet" when
+    read-time says `proposed`) over the time, a small black **Send call
+    request** ("Send" on a phone, as Figma draws it) and the x to dismiss.
+  - **E** the open request: silver icon box with the clock, "Request sent"
+    over the time, **Change**, and **Cancel** (kept on the row, see
+    [Figma pieces left out](#figma-pieces-left-out)).
+  - **G** a booked call: lime icon box with the calendar tick, "Call booked ·
+    Free Call" (or Paid Call, from the card's `callType`) over the time, no
+    buttons. It shows while the newest `booked` card from this Starter has
+    not ended (start plus 30 min for a Free Call, 60 min for a Paid Call or
+    an unknown type), then the row goes back to A. An open request comes
+    first, and a newer message with a different time still brings B, the
+    same rule as for E. Client mode never books a card, so on staging G
+    shows only for a card JP's backend (or a test) set to `booked`.
+- **Picker** (Figma `11180:1825`: 384 px, white, 1 px silver border, 4 px
+  radius, 20 px padding, 16 px into the chat column right above the row; on a
+  one-column inbox the bottom sheet `11181:1864` with its grabber over a dark
+  scrim): the title and x, the **Date** and **Time · `<city>`** tiles
+  (silver, white with a black border while in use; the browser's own date and
+  time pickers, with the Figma chevron on Chrome's picker button), "`<Brand>`
+  sees **9:00 AM** in New York" with the globe when the Brand's timezone
+  differs (with the date too when it is another day there), the help line
+  "`<Brand>` picks Free Call or Paid Call when booking." (or "books a Free
+  Call." for one type; "Booking closes 2 hours before the call." is added
+  only in client mode, where this page sets that rule), and **SEND TO
+  `<BRAND>`** (black, uppercase; grey while off). Send calls `adapter.send`
+  (Change calls `adapter.change`, Cancel asks first, then calls
+  `adapter.cancel`) and shows the adapter's reason inline, for example
   `calendar_clash` or `too_soon`. Esc, the scrim or x closes it. In client
   mode, Change and Cancel show "This goes live when the booking backend is
   connected." The picker checks no calendar itself: that is JP's send
   endpoint.
-- **First-time tip** (mockup Q6): "New: send a call request", shown once per
-  member above the row (`localStorage`
+- **No calendar** (Figma C): instead of the `calendar_not_connected` text,
+  a silver strip "Connect a calendar to send call requests." with a small
+  black **Connect calendar** link to `/starter-dashboard` (its Calendar
+  section, `v3/scheduling-availability-section.js`, connects Google) in a new
+  tab. The picker keeps its date and time; when the Starter comes back to
+  this tab after pressing the link, it reads the call settings again once.
+- **First-time tip** (Figma `11184:1818`): olive box with a white **New**
+  badge, "Send a call request", "Agreed on a time in the chat? Send it here
+  and the brand can book it from the chat." and a full-width sunny-melon
+  **Got it**, 12 px in from the chat column above the row (full width on a
+  phone). Shown once per member (`localStorage`
   `starters:call-request:tip-seen:<member id>`), until Got it or the first
-  sent request.
+  sent request; not over E or G.
 - **Dismissed times** (mockup Q7): the x keeps that time hidden, across
   reloads, until a newer message brings a different time (`localStorage`
   `starters:call-request:dismissed:<conversation id>`, the last 20 times).
+
+### Figma pieces left out
+
+| Figma | Why it is left out | What would add it |
+| --- | --- | --- |
+| E: Cancel moves to the card ("Cancel request") and the row keeps only Change | The adapter's client-mode `cancel` answers `backend_not_connected` and writes nothing, so a card button would be a second Cancel that does nothing; it also needs a theme push and a message action for the Starter's card | JP's cancel endpoint (server mode), then a `starters-call-request-cancel` card action handled by this row |
+| C: the second sentence "We check it for clashes before the brand books." | Nothing checks a calendar before the Brand books today | JP's booking check |
+| D: "Clashes with Team sync, 4:30 to 5:30 PM", the free-time chips and "Checking your calendar" | No source of the Starter's busy times. The only read is `scheduler/get_availability/v3` (the dashboard's bookable-slots preview), which answers bookable slots after the 24-hour notice and inside the Starter's hours, so any requested time outside those would read as a clash | A busy-times read for the Starter's calendar (Nylas free/busy) from JP |
+| Desktop picker "Free on your calendar" (sky strip) | The same calendar check | The same |
+| G: **Join** (on 10 minutes before) | The card carries no join link, and a disabled Join with no function is not wanted | JP adding the link to the booked card |
+| F: "Send a new time" on the closed card | A card button; no card action for it | A card action that opens this picker |
+| Phone row 60 px, idle row 58 px | A TalkJS panel has one height, so every state is 64 px | Nothing needed |
+| Hover colours | Not in Figma | The card's: black buttons darken to `#404040`, outline buttons fill black |
+| The date tile showing "Thu, 26 Nov" | The field is the browser's own date input, which writes the date in the browser's format | A custom date control |
+| Error and status lines in the picker | Not in Figma | A silver box with red text (`#DD5555`) for a refusal; "Checking your call settings…" in olive |
 
 ### When read-time runs
 
@@ -737,7 +799,7 @@ members' own messages: system messages and `call_request` cards do not count.
   dismissed, or the open request's own time.
 - **Open request.** The newest card this Starter sent that is `open` and
   still bookable (`closesUtc` ahead), or the request just sent from this page.
-  The row shows Request sent for it, unless the chat moved on: when the
+  The row shows Request sent for it (E), unless the chat moved on: when the
   message that settled the suggestion (the AI's quote matched to a message,
   or else the newest message at the read) is newer than the card and names a
   different time, the row suggests that time again. Sending it is a new
@@ -752,8 +814,8 @@ members' own messages: system messages and `call_request` cards do not count.
   and `GET api:tCpV3oqd/starter/paid-call-settings/get/v3` (Xano #5673 and
   #2924, read only, Origin-locked to the staging site for test members). A
   type is offered when its `readiness.bookable` is true. With neither, the
-  picker shows the adapter's `no_call_types` text, or `calendar_not_connected`
-  when no calendar is connected, and Send stays off; a failed read shows
+  picker shows the adapter's `no_call_types` text, or the Connect calendar
+  strip when no calendar is connected, and Send stays off; a failed read shows
   `unavailable` and is tried again next time the picker opens. JP's `send`
   takes the types from the settings itself, so in server mode this list is
   only a hint.

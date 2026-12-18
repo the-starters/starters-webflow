@@ -1507,10 +1507,17 @@ export function evaluateRowExpected(decision) {
 }
 
 // `visible` (what the surface shows: { mode, text, controls }) is exactly
-// Request sent for `expectedLabel`.
+// Request sent for `expectedLabel`. The Figma row (US-004 restyle) puts
+// "Request sent" over the time, so its text runs them together; the older
+// one-line row read "Request sent for <time>".
 export function rowShowsSent(visible, expectedLabel) {
   return Boolean(visible && visible.mode === 'sent' && typeof visible.text === 'string' && expectedLabel &&
-    visible.text.includes(`Request sent for ${expectedLabel}`));
+    (visible.text.includes(`Request sent${expectedLabel}`) || visible.text.includes(`Request sent for ${expectedLabel}`)));
+}
+
+// The sent row's own words, in either layout.
+function showsRequestSent(text) {
+  return String(text || '').includes('Request sent');
 }
 
 // Expected state 'sent': the surface and the row's own state both show
@@ -1521,7 +1528,7 @@ export function evaluateRowSent(visible, value, expectedLabel) {
   if (!expectedLabel) return result(fail(name, 'not run: no send time for the Starter\'s seed message'));
   if (!visible || typeof visible !== 'object') return result(fail(name, 'the row could not be read'));
   if (visible.mode === 'suggest') return result(fail(name, 'the row shows a suggestion, not Request sent for'));
-  if (visible.mode !== 'sent' || !String(visible.text || '').includes('Request sent for')) return result(fail(name, 'the row does not show Request sent for'));
+  if (visible.mode !== 'sent' || !showsRequestSent(visible.text)) return result(fail(name, 'the row does not show Request sent for'));
   if (!rowShowsSent(visible, expectedLabel)) return result(fail(name, 'the row shows Request sent for another time'));
   const view = value && value.row && value.row.view;
   if (!view || view.mode !== 'sent' || view.label !== expectedLabel) return result(fail(name, 'the row\'s own state is not Request sent for that time'));
@@ -1612,7 +1619,7 @@ export function evaluateSuggestedSent(click, value, expectedLabel) {
 export function evaluateSuggestedShows(visible, expectedLabel) {
   const name = CHECKS.suggestedShows;
   if (!visible || typeof visible !== 'object') return fail(name, 'the row could not be read');
-  if (visible.mode !== 'sent' || !String(visible.text || '').includes('Request sent for')) return fail(name, 'the row does not show Request sent for');
+  if (visible.mode !== 'sent' || !showsRequestSent(visible.text)) return fail(name, 'the row does not show Request sent for');
   if (!String(visible.text).includes(expectedLabel)) return fail(name, 'the row shows Request sent for another time');
   return pass(name);
 }

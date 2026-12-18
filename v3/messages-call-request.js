@@ -29,10 +29,13 @@
  *   a newer message brings a different time (mockup Q7).
  * - The picker (drawn over the chat) sends through
  *   window.StartersCallRequestAdapter and shows the adapter's reason inline.
- *   An open request from this Starter shows "Request sent for", with Change
- *   (adapter.change) and Cancel (adapter.cancel). A newer chat message that
- *   brings a different time turns the row back into a suggestion.
- * - The first-time tip from the mockup (Q6) shows once per member.
+ *   An open request from this Starter shows "Request sent", with Change
+ *   (adapter.change) and Cancel (adapter.cancel). A booked card shows the
+ *   booked call until it is over. A newer chat message that brings a
+ *   different time turns the row back into a suggestion.
+ * - The first-time tip (Q6) shows once per member.
+ * - The look is Jerico's Figma file (see "the row's look" below), with the
+ *   Figma icons from assets/call-request-row.
  *
  * It never sends a TalkJS message itself: the only write is the adapter's,
  * after the Starter presses Send. It sends no analytics (US-007 adds them).
@@ -53,7 +56,8 @@
     free: XANO + '/api:tCpV3oqd/starter/free-call-settings/get/v3',
     paid: XANO + '/api:tCpV3oqd/starter/paid-call-settings/get/v3',
   })
-  const PANEL_HEIGHT = 56
+  // The Figma row (Starter states 11182:1774) is 64 px with a time in it.
+  const PANEL_HEIGHT = 64
   const PANEL_FALLBACK_MS = 8000
   const READ_TIMEOUT_MS = 20000
   const SETTINGS_TIMEOUT_MS = 15000
@@ -63,6 +67,14 @@
   // read-time answers status none with one of these when the AI did not read
   // the chat. They mean "fall back to the text match", not "no time".
   const FALLBACK_CODES = Object.freeze(['cap_reached', 'ai_unavailable', 'switched_off', 'ai_error', 'ai_refused', 'ai_bad_answer'])
+  // Call lengths are fixed per call type (v3/free-call-settings.js,
+  // v3/paid-call-settings.js). A booked card without a known type counts as
+  // the longer one, so the booked row never leaves before the call ends.
+  const CALL_MINUTES = Object.freeze({ free: 30, paid: 60 })
+  const CALL_TYPE_NAMES = Object.freeze({ free: 'Free Call', paid: 'Paid Call' })
+  // Where a Starter connects a calendar: the Calendar section of the Starter
+  // dashboard (v3/scheduling-availability-section.js). Same origin.
+  const CALENDAR_PAGE = '/starter-dashboard'
   const TIP_KEY_PREFIX = 'starters:call-request:tip-seen:'
   const DISMISSED_KEY_PREFIX = 'starters:call-request:dismissed:'
   const MEMBER_ID_PATTERN = /^mem_(?:sb_)?[A-Za-z0-9]+$/
@@ -421,19 +433,35 @@
     return open
   }
 
+  // The Starter's booked call that has not ended yet: the newest card from
+  // them with status booked whose start plus the call length is still ahead
+  // (Figma G: the row keeps the call in view until it is over).
+  function bookedCall(cards, now) {
+    for (const card of cards || []) {
+      if (card.status !== 'booked') continue
+      const start = Date.parse(card.startUtc)
+      const minutes = CALL_MINUTES[card.callType] || CALL_MINUTES.paid
+      if (Number.isFinite(start) && start + minutes * 60000 > now) return card
+    }
+    return null
+  }
+
   /**
    * What the row shows. `suggestion` is { at: Date, sourceAt, status } (the
    * AI's or the text match's time and when the message that settled it was
    * sent). A suggestion shows unless it is past, dismissed, or the open
-   * request's own time; with an open request it shows only when the message
-   * behind it is newer than the request.
+   * request's (or booked call's) own time; with an open request or a booked
+   * call it shows only when the message behind it is newer than that card.
+   * Then the open request, then the booked call, then the plain button.
    */
-  function rowView({ now, suggestion, dismissed, open, starterTz }) {
+  function rowView({ now, suggestion, dismissed, open, booked, starterTz }) {
+    const anchor = open || booked || null
     const usable = suggestion && suggestion.at instanceof Date &&
       suggestion.at.getTime() > now &&
       !(dismissed && dismissed.has(suggestion.at.toISOString())) &&
-      !(open && Date.parse(open.startUtc) === suggestion.at.getTime())
-    if (usable && (!open || suggestion.sourceAt > open.createdAt)) {
+      !(open && Date.parse(open.startUtc) === suggestion.at.getTime()) &&
+      !(booked && Date.parse(booked.startUtc) === suggestion.at.getTime())
+    if (usable && (!anchor || suggestion.sourceAt > anchor.createdAt)) {
       return {
         mode: 'suggest',
         label: format(suggestion.at, starterTz),
@@ -442,50 +470,106 @@
       }
     }
     if (open) return { mode: 'sent', label: format(new Date(open.startUtc), starterTz), startUtc: new Date(open.startUtc).toISOString() }
+    if (booked) {
+      return {
+        mode: 'booked',
+        label: format(new Date(booked.startUtc), starterTz),
+        startUtc: new Date(booked.startUtc).toISOString(),
+        callType: CALL_TYPE_NAMES[booked.callType] ? booked.callType : '',
+      }
+    }
     return { mode: 'default' }
   }
 
   /* ------------------------------ the row's look ------------------------------ */
-  // One stylesheet for the panel page and the overlay, from the staging test.
+  // Jerico's Figma file QPZC8rJROId5dr19xKosjq: Starter states 11182:1774
+  // (rows A, B, E, G), Desktop 11180:1592 (picker), Mobile 11181:1651 (row and
+  // bottom sheet), First-time tip 11184:1818. The site's colours: black-olive
+  // #1E211E, olive #434B43, silver #EEE, sunny-melon #EFFBA8, lime #81D187,
+  // disabled #E4E4E4 / #CCCDCC.
 
-  const ROW_CSS =
-    '.crt-row{height:56px;display:flex;align-items:center;gap:10px;padding:0 14px;border-top:1px solid #ECEBE9;background:#fff;' +
-    'font-family:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;font-size:14px;color:#17171A;box-sizing:border-box}' +
-    '.crt-row *{box-sizing:border-box}' +
-    '.crt-row.sug{background:#F4F1FF;border-top-color:#DED6FF}' +
-    '.crt-row button{font:inherit;cursor:pointer;border:0;background:none;color:inherit;margin:0}' +
-    '.crt-row .pill{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 13px;border:1px solid #E1DFDC;background:#fff;border-radius:999px;font-size:13px;font-weight:600;white-space:nowrap}' +
-    '.crt-row .ic{width:15px;height:15px;flex:none;color:#6E56F7}' +
-    '.crt-row .text{display:flex;align-items:center;gap:8px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#3B3B40}' +
-    '.crt-row .text b{font-weight:600;color:#17171A}' +
-    '.crt-row .text .soft{color:#6B6B72;font-size:12.5px}' +
-    '.crt-row .sent .ic{color:#A86A12}' +
-    '.crt-row .go{margin-left:auto;height:32px;padding:0 13px;border-radius:9px;background:#6E56F7;color:#fff;font-size:13px;font-weight:600;white-space:nowrap}' +
-    '.crt-row .x{width:28px;height:28px;border-radius:8px;color:#A3A3A9;font-size:18px;line-height:1;flex:none}' +
-    '.crt-row .ghost{height:30px;padding:0 8px;color:#5A42E6;font-weight:600;font-size:13px;white-space:nowrap}' +
-    '.crt-row .ghost.first{margin-left:auto}' +
-    '@media (max-width:420px){.crt-row .text .long,.crt-row .text .soft{display:none}}'
+  // The exact Figma icons, as exported (assets/call-request-row/*.svg). The
+  // panel page and the overlay draw them as CSS backgrounds at their own size,
+  // so no SVG markup is ever built in the DOM.
+  const ICONS = Object.freeze({
+    cal12: "<svg preserveAspectRatio=\"none\" overflow=\"visible\" style=\"display: block;\" width=\"12\" height=\"12\" viewBox=\"0 0 12 12\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n<g id=\"Icon/Cal\" clip-path=\"url(#clip0_0_23)\">\n<path id=\"Union\" d=\"M3.42857 1.71429H8.57143V0H10.2857V1.71429H12V12H0V1.71429H1.71429V0H3.42857V1.71429ZM1.99721 10.0028H10.0028V5.42578H1.99721V10.0028Z\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" fill=\"#1E211E\"/>\n</g>\n<defs>\n<clipPath id=\"clip0_0_23\">\n<rect width=\"12\" height=\"12\" fill=\"white\"/>\n</clipPath>\n</defs>\n</svg>\n",
+    cal20: "<svg preserveAspectRatio=\"none\" overflow=\"visible\" style=\"display: block;\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n<g id=\"Icon/cal\">\n<path id=\"Vector\" d=\"M4.58333 4.16667H15.4167C16.3371 4.16667 17.0833 4.91286 17.0833 5.83333V15.4167C17.0833 16.3371 16.3371 17.0833 15.4167 17.0833H4.58333C3.66286 17.0833 2.91667 16.3371 2.91667 15.4167V5.83333C2.91667 4.91286 3.66286 4.16667 4.58333 4.16667Z\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"white\"/>\n<path id=\"Vector_2\" d=\"M2.91667 8.33333H17.0833M6.66667 2.5V5.83333M13.3333 2.5V5.83333\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"white\"/>\n</g>\n</svg>\n",
+    x20: "<svg preserveAspectRatio=\"none\" overflow=\"visible\" style=\"display: block;\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n<g id=\"Icon/x\">\n<path id=\"Vector\" d=\"M5.41667 5.41667L14.5833 14.5833M14.5833 5.41667L5.41667 14.5833\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"#434B43\"/>\n</g>\n</svg>\n",
+    clock20: "<svg preserveAspectRatio=\"none\" overflow=\"visible\" style=\"display: block;\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n<g id=\"Icon/clock\">\n<path id=\"Vector\" d=\"M17.0833 10C17.0833 13.912 13.912 17.0833 10 17.0833C6.08798 17.0833 2.91667 13.912 2.91667 10C2.91667 6.08798 6.08798 2.91667 10 2.91667C13.912 2.91667 17.0833 6.08798 17.0833 10Z\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"#1E211E\"/>\n<path id=\"Vector_2\" d=\"M10 6.25V10L12.5 11.6667\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"#1E211E\"/>\n</g>\n</svg>\n",
+    calok20: "<svg preserveAspectRatio=\"none\" overflow=\"visible\" style=\"display: block;\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n<g id=\"Icon/calok\">\n<path id=\"Vector\" d=\"M4.58333 4.16667H15.4167C16.3371 4.16667 17.0833 4.91286 17.0833 5.83333V15.4167C17.0833 16.3371 16.3371 17.0833 15.4167 17.0833H4.58333C3.66286 17.0833 2.91667 16.3371 2.91667 15.4167V5.83333C2.91667 4.91286 3.66286 4.16667 4.58333 4.16667Z\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"#1E211E\"/>\n<path id=\"Vector_2\" d=\"M2.91667 8.33333H17.0833M6.66667 2.5V5.83333M13.3333 2.5V5.83333M7.5 12.5L9.16667 14.1667L12.5 10.8333\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"#1E211E\"/>\n</g>\n</svg>\n",
+    globe14: "<svg preserveAspectRatio=\"none\" overflow=\"visible\" style=\"display: block;\" width=\"14\" height=\"14\" viewBox=\"0 0 14 14\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n<g id=\"Icon/globe\">\n<path id=\"Vector\" d=\"M11.9583 7C11.9583 9.73841 9.73841 11.9583 7 11.9583C4.26159 11.9583 2.04167 9.73841 2.04167 7C2.04167 4.26159 4.26159 2.04167 7 2.04167C9.73841 2.04167 11.9583 4.26159 11.9583 7Z\" stroke-width=\"0.875\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"#434B43\"/>\n<path id=\"Vector_2\" d=\"M2.04167 7H11.9583M7 2.04167C8.34167 3.44167 8.98333 5.075 8.98333 7C8.98333 8.925 8.34167 10.5583 7 11.9583C5.65833 10.5583 5.01667 8.925 5.01667 7C5.01667 5.075 5.65833 3.44167 7 2.04167Z\" stroke-width=\"0.875\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"#434B43\"/>\n</g>\n</svg>\n",
+    down16: "<svg preserveAspectRatio=\"none\" overflow=\"visible\" style=\"display: block;\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n<g id=\"Icon/down\">\n<path id=\"Vector\" d=\"M4.33333 6.33333L8 10L11.6667 6.33333\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke=\"#434B43\"/>\n</g>\n</svg>\n",
+  })
+  // Each icon's file and its own size in px.
+  const ICON_FILES = Object.freeze({
+    cal12: ['cal12.svg', 12], cal20: ['cal20-white.svg', 20], x20: ['x20.svg', 20], clock20: ['clock20.svg', 20],
+    calok20: ['calok20.svg', 20], globe14: ['globe14.svg', 14], down16: ['down16.svg', 16],
+  })
 
-  const ICON_PATHS = {
-    cal: '<rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M8 3v4M16 3v4M3.5 10h17"/>',
-    clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  function iconUrl(name) {
+    return 'url("data:image/svg+xml,' + encodeURIComponent(ICONS[name]) + '")'
   }
+
+  const FONT = 'font-family:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif'
+  // Elevated surfaces (the picker, the drawn-over row): the Figma picker's shadow.
+  const SHADOW = 'box-shadow:0 2px 3px rgba(30,33,30,.06),0 16px 20px rgba(30,33,30,.14)'
+
+  const ICON_CSS = '.ico{display:inline-block;flex:none;background-repeat:no-repeat;background-position:center}' +
+    Object.keys(ICON_FILES).map((name) => {
+      const size = ICON_FILES[name][1]
+      return '.i-' + name + '{width:' + size + 'px;height:' + size + 'px;background-image:' + iconUrl(name) + '}'
+    }).join('')
+
+  // One stylesheet for the panel page and the drawn-over row.
+  const ROW_CSS =
+    '.crt-row{height:' + PANEL_HEIGHT + 'px;display:flex;align-items:center;gap:12px;padding:10px 16px;border-top:2px solid #EEE;background:#fff;' +
+    FONT + ';font-size:14px;line-height:1.7;letter-spacing:0;color:#1E211E;box-sizing:border-box}' +
+    '.crt-row *{box-sizing:border-box}' +
+    // B: a time spotted in the chat turns the row sunny-melon.
+    '.crt-row.sug{background:#EFFBA8}' +
+    '.crt-row button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer}' +
+    // A: "Agreed on a time?" and the small outline button. Figma's leading is
+    // 1; 1.3 keeps the "g" from being cut by the ellipsis' overflow clip.
+    '.crt-row .ask{flex:1 1 auto;min-width:0;font-size:16px;font-weight:500;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+    '.crt-row .btn{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 12px;border:1.25px solid #1E211E;border-radius:4px;font-size:13px;font-weight:500;line-height:.9;white-space:nowrap}' +
+    '.crt-row .btn.primary{background:#1E211E;color:#fff}' +
+    '.crt-row .btn.primary:hover{background:#404040;border-color:#404040}' +
+    '.crt-row .btn.outline{background:transparent;color:#1E211E}' +
+    '.crt-row .btn.outline:hover{background:#1E211E;color:#fff}' +
+    '.crt-row .btn.outline:hover .i-cal12{filter:invert(1)}' +
+    // B, E, G: the 36 px icon box and the two-line text.
+    '.crt-row .wrap{flex:none;width:36px;height:36px;border-radius:4px;display:flex;align-items:center;justify-content:center;background:#EEE}' +
+    '.crt-row.sug .wrap{background:#434B43}' +
+    '.crt-row .wrap.ok{background:#81D187}' +
+    '.crt-row .info{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;line-height:1.7;white-space:nowrap}' +
+    '.crt-row .info .k,.crt-row .info b{display:block;overflow:hidden;text-overflow:ellipsis}' +
+    '.crt-row .info .k{font-size:12px;font-weight:400;color:#434B43}' +
+    '.crt-row .info b{font-size:14px;font-weight:600;color:#1E211E}' +
+    '.crt-row .x{flex:none;width:32px;height:32px;border-radius:4px;display:flex;align-items:center;justify-content:center}' +
+    '.crt-row .short{display:none}' +
+    // Mobile (11181:1651): 12 px sides, the 32 px clock box, and "Send" to fit.
+    '@media (max-width:420px){.crt-row{padding:8px 12px}.crt-row .wrap.clock{width:32px;height:32px}.crt-row .full{display:none}.crt-row .short{display:inline}}'
 
   /**
    * The panel page's script. Serialized into the data: URL, so it must not
    * use anything outside its own body. It posts the Starter's clicks to the
    * top window and draws whatever view the top window sends back. The nonce
-   * ties both directions to this one panel.
+   * ties both directions to this one panel. Every value from the view goes
+   * through esc(); the rest is fixed markup.
    */
-  function panelMain(nonce, fromType, toType, icons) {
+  function panelMain(nonce, fromType, toType) {
     var row = document.getElementById('row')
+    var KINDS = { free: 'Free Call', paid: 'Paid Call' }
     function esc(value) {
       return String(value == null ? '' : value).replace(/[&<>"']/g, function (c) {
         return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
       })
     }
     function icon(name) {
-      return '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + icons[name] + '</g></svg>'
+      return '<span class="ico i-' + name + '" aria-hidden="true"></span>'
+    }
+    function info(key, label) {
+      return '<span class="info"><span class="k">' + esc(key) + '</span><b>' + esc(label) + '</b></span>'
     }
     function post(message) {
       message.type = fromType
@@ -498,18 +582,23 @@
       view = view || { mode: 'default' }
       row.className = 'crt-row' + (view.mode === 'suggest' ? ' sug' : '')
       if (view.mode === 'suggest') {
-        row.innerHTML = '<span class="text">' + icon('cal') + '<b>' + esc(view.label) + '</b>' +
-          (view.proposed ? '<span class="soft">Not agreed yet</span>' : '') + '</span>' +
-          '<button type="button" class="go" data-a="open-picker">Send call request</button>' +
-          '<button type="button" class="x" data-a="dismiss" aria-label="Dismiss">×</button>'
+        row.innerHTML = '<span class="wrap">' + icon('cal20') + '</span>' +
+          info(view.proposed ? 'From the chat · not agreed yet' : 'From the chat', view.label) +
+          '<button type="button" class="btn primary" data-a="open-picker"><span class="full">Send call request</span><span class="short">Send</span></button>' +
+          '<button type="button" class="x" data-a="dismiss" aria-label="Dismiss">' + icon('x20') + '</button>'
       } else if (view.mode === 'sent') {
-        row.innerHTML = '<span class="text sent">' + icon('clock') + '<span class="long">Request sent for</span> <b>' + esc(view.label) + '</b></span>' +
-          '<button type="button" class="ghost first" data-a="change">Change</button>' +
-          '<button type="button" class="ghost" data-a="cancel">Cancel</button>'
+        row.innerHTML = '<span class="wrap clock">' + icon('clock20') + '</span>' + info('Request sent', view.label) +
+          '<button type="button" class="btn outline" data-a="change">Change</button>' +
+          '<button type="button" class="btn outline" data-a="cancel">Cancel</button>'
+      } else if (view.mode === 'booked') {
+        row.innerHTML = '<span class="wrap ok">' + icon('calok20') + '</span>' +
+          info(KINDS[view.callType] ? 'Call booked · ' + KINDS[view.callType] : 'Call booked', view.label)
       } else {
-        row.innerHTML = '<button type="button" class="pill" data-a="open-picker">' + icon('cal') + 'Send call request</button>'
+        row.innerHTML = '<span class="ask">Agreed on a time?</span>' +
+          '<button type="button" class="btn outline" data-a="open-picker">Send call request' + icon('cal12') + '</button>'
       }
-      post({ action: 'rendered', mode: view.mode === 'suggest' || view.mode === 'sent' ? view.mode : 'default', text: row.textContent })
+      var mode = view.mode === 'suggest' || view.mode === 'sent' || view.mode === 'booked' ? view.mode : 'default'
+      post({ action: 'rendered', mode: mode, text: row.textContent })
     }
     row.addEventListener('click', function (event) {
       var button = event.target && event.target.closest ? event.target.closest('[data-a]') : null
@@ -543,51 +632,72 @@
 
   function panelUrl(nonce) {
     const script = '(' + panelMain.toString() + ')(' +
-      [nonce, FROM_PANEL, TO_PANEL].map((value) => JSON.stringify(value)).join(',') + ',' + JSON.stringify(ICON_PATHS) + ')'
+      [nonce, FROM_PANEL, TO_PANEL].map((value) => JSON.stringify(value)).join(',') + ')'
     const html = '<!doctype html><html><head><meta charset="utf-8">' +
       '<meta name="' + PANEL_MARKER + '" content="1">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-      '<style>html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#fff}' + ROW_CSS + '</style></head>' +
+      '<style>html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#fff}' + ROW_CSS + ICON_CSS + '</style></head>' +
       '<body><div class="crt-row" id="row"></div><script>' + script.replace(/<\/script/gi, '<\\/script') + '<\/script></body></html>'
     return 'data:text/html;charset=utf-8,' + encodeURIComponent(html)
   }
 
-  // The overlay, picker and tip, drawn by this page over the chat.
+  // The drawn-over row, the picker and the tip, drawn by this page over the chat.
+  const L = '[' + LAYER_ATTRIBUTE + ']'
   const LAYER_CSS =
-    '[' + LAYER_ATTRIBUTE + ']{position:absolute;inset:0;pointer-events:none;z-index:5;font-family:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;font-size:14px;line-height:1.45;color:#17171A}' +
-    '[' + LAYER_ATTRIBUTE + '] *{box-sizing:border-box}' +
-    '[' + LAYER_ATTRIBUTE + '] button,[' + LAYER_ATTRIBUTE + '] input{font:inherit;color:inherit}' +
-    ROW_CSS.replace(/\.crt-row/g, '[' + LAYER_ATTRIBUTE + '] .crt-row') +
+    L + '{position:absolute;inset:0;pointer-events:none;z-index:5;' + FONT + ';font-size:14px;line-height:1.7;letter-spacing:0;color:#1E211E}' +
+    L + ' *{box-sizing:border-box}' +
+    L + ' button,' + L + ' input,' + L + ' a{font:inherit;color:inherit}' +
+    ROW_CSS.replace(/\.crt-row/g, L + ' .crt-row') +
+    ICON_CSS.replace(/(^|\})\./g, '$1' + L + ' .') +
     // Anchored to the right, where the chat column always is: the 3.0 inbox
     // shows the conversation list on the left from a 645 px wide frame up.
-    // The chat column is about 62% of a two-column inbox; the row stays in it.
-    '[' + LAYER_ATTRIBUTE + '] .crt-row.scr-overlay-row{position:absolute;right:16px;bottom:96px;width:min(420px,calc(62% - 32px));border:1px solid #ECEBE9;border-radius:14px;box-shadow:0 1px 2px rgba(20,20,30,.04),0 8px 24px rgba(20,20,30,.06);pointer-events:auto}' +
-    '[' + LAYER_ATTRIBUTE + '] .crt-row.scr-overlay-row.sug{border-color:#DED6FF}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-shade{position:absolute;inset:0;pointer-events:auto}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-scrim{position:absolute;inset:0;background:rgba(23,23,26,.18)}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-box{position:absolute;right:16px;bottom:160px;width:360px;max-width:calc(100% - 32px);background:#fff;border-radius:18px;padding:18px;box-shadow:0 2px 6px rgba(20,20,30,.07),0 20px 50px rgba(20,20,30,.16);display:flex;flex-direction:column;gap:11px}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-title{display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:16px}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-close{width:28px;height:28px;border-radius:8px;border:0;background:transparent;color:#A3A3A9;font-size:18px;line-height:1;cursor:pointer}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-field{border:1px solid #E1DFDC;border-radius:10px;padding:7px 11px;display:flex;flex-direction:column}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-field span{font-size:10.5px;letter-spacing:.07em;text-transform:uppercase;color:#A3A3A9;font-weight:600}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-field input{border:0;outline:0;font-size:15px;font-weight:600;padding:2px 0;background:transparent;width:100%}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-field:focus-within{border-color:#6E56F7;box-shadow:0 0 0 3px rgba(110,86,247,.15)}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-tz{font-size:12.5px;color:#6B6B72}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-note{border-radius:10px;padding:9px 12px;font-size:13px;font-weight:500;background:#FDEFEB;color:#C0412E}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-note.info{background:#F4F1FF;color:#3B3B40;font-weight:400}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-note[hidden]{display:none}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-send{display:inline-flex;align-items:center;justify-content:center;height:44px;width:100%;padding:0 15px;border-radius:10px;font-weight:600;font-size:14px;border:0;background:#17171A;color:#fff;cursor:pointer}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-send:disabled{background:#E7E6E3;color:#A6A5A1;cursor:default}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-actions{display:flex;gap:10px}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-actions .scr-send.light{background:#fff;color:#17171A;border:1px solid #E1DFDC}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-tip{position:absolute;right:16px;bottom:160px;width:280px;max-width:calc(100% - 24px);background:#17171A;color:#fff;border-radius:12px;padding:13px 15px;display:flex;flex-direction:column;gap:4px;box-shadow:0 2px 6px rgba(20,20,30,.07),0 20px 50px rgba(20,20,30,.16);pointer-events:auto}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-tip b{font-size:14px}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-tip span{font-size:13px;color:#D4D4D8;line-height:1.4}' +
-    '[' + LAYER_ATTRIBUTE + '] .scr-tip button{align-self:flex-end;margin-top:6px;font-size:13px;font-weight:600;color:#fff;background:rgba(255,255,255,.14);padding:5px 12px;border-radius:7px;border:0;cursor:pointer}' +
-    '[' + LAYER_ATTRIBUTE + '].scr-narrow .crt-row.scr-overlay-row{left:0;right:0;bottom:88px;width:auto;max-width:none;border-width:1px 0 0;border-radius:0;box-shadow:none}' +
-    '[' + LAYER_ATTRIBUTE + '].scr-narrow .scr-box{left:0;right:0;bottom:0;width:auto;max-width:none;border-radius:22px 22px 0 0;padding:14px 16px 26px}' +
-    '[' + LAYER_ATTRIBUTE + '].scr-narrow .scr-tip{left:10px;right:10px;width:auto;max-width:none}'
+    // The chat column is about 62% of a two-column inbox; the row spans it,
+    // 16 px in from each side, like the Figma row across the chat.
+    L + ' .crt-row.scr-overlay-row{position:absolute;right:16px;bottom:96px;width:calc(62% - 32px);border:1px solid #EEE;border-radius:4px;' + SHADOW + ';pointer-events:auto}' +
+    L + ' .scr-shade{position:absolute;inset:0;pointer-events:auto}' +
+    // Desktop (11180:1592) has no dimming; the clear scrim still closes the picker.
+    L + ' .scr-scrim{position:absolute;inset:0;background:transparent}' +
+    // Desktop picker 11180:1825: 384 px, 16 px into the chat column, on top of the row.
+    L + ' .scr-box{position:absolute;right:max(16px,calc(62% - 400px));bottom:160px;width:384px;max-width:calc(100% - 32px);background:#fff;border:1px solid #EEE;border-radius:4px;padding:20px;' + SHADOW + ';display:flex;flex-direction:column;gap:14px}' +
+    L + ' .scr-grab{display:none;align-self:center;flex:none;width:40px;height:5px;border-radius:3px;background:#EEE}' +
+    L + ' .scr-title{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:18px;font-weight:600;line-height:1}' +
+    L + ' .scr-close{flex:none;width:32px;height:32px;padding:0;border:0;border-radius:4px;background:transparent;display:flex;align-items:center;justify-content:center;cursor:pointer}' +
+    L + ' .scr-fields{display:flex;gap:8px}' +
+    L + ' .scr-field{flex:1 1 0;min-width:0;display:flex;flex-direction:column;padding:8px 14px;background:#EEE;border:1.25px solid #EEE;border-radius:4px;cursor:pointer}' +
+    L + ' .scr-field:focus-within{background:#fff;border-color:#1E211E}' +
+    L + ' .scr-field span{font-size:12px;font-weight:400;line-height:1.7;color:#434B43;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+    L + ' .scr-field input{width:100%;min-width:0;margin:0;padding:0;border:0;outline:0;background:transparent;font-size:16px;font-weight:500;line-height:1;color:#1E211E}' +
+    // The field's own picker button wears the Figma chevron (Chrome, Edge).
+    L + ' .scr-field input::-webkit-calendar-picker-indicator{width:16px;height:16px;margin:0 0 0 4px;padding:0;opacity:1;cursor:pointer;background:' + iconUrl('down16') + ' center no-repeat}' +
+    L + ' .scr-tz{display:flex;align-items:center;gap:8px;font-size:13px;line-height:1.7;color:#434B43}' +
+    L + ' .scr-tz b{font-size:12px;font-weight:700;color:#1E211E}' +
+    L + ' .scr-strip{display:flex;flex-direction:column;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:4px;background:#EEE;font-size:14px;line-height:1.7;color:#1E211E}' +
+    L + ' .scr-link{display:inline-flex;align-items:center;justify-content:center;padding:9px 12px;border:1.25px solid #1E211E;border-radius:4px;background:#1E211E;color:#fff;font-size:13px;font-weight:500;line-height:.9;text-decoration:none;white-space:nowrap;cursor:pointer}' +
+    L + ' .scr-note{padding:10px 12px;border-radius:4px;background:#EEE;font-size:13px;font-weight:500;line-height:1.7;color:#DD5555}' +
+    L + ' .scr-note.info{padding:0;background:transparent;font-weight:400;color:#434B43}' +
+    L + ' .scr-help,' + L + ' .scr-text{font-size:12px;line-height:1.7;color:#434B43}' +
+    L + ' .scr-text{font-size:14px}' +
+    L + ' .scr-tz[hidden],' + L + ' .scr-strip[hidden],' + L + ' .scr-note[hidden],' + L + ' .scr-help[hidden]{display:none}' +
+    L + ' .scr-send{display:flex;align-items:center;justify-content:center;width:100%;padding:16px 20px;border:1.25px solid #1E211E;border-radius:4px;background:#1E211E;color:#fff;font-size:14px;font-weight:700;line-height:1;letter-spacing:.28px;text-transform:uppercase;cursor:pointer}' +
+    L + ' .scr-send:hover{background:#404040;border-color:#404040}' +
+    L + ' .scr-send:disabled{background:#E4E4E4;border-color:#E4E4E4;color:#CCCDCC;cursor:default}' +
+    L + ' .scr-actions{display:flex;gap:8px}' +
+    L + ' .scr-actions .scr-send.light{background:transparent;color:#1E211E;border-color:#1E211E}' +
+    L + ' .scr-actions .scr-send.light:hover{background:#1E211E;color:#fff}' +
+    // First-time tip 11184:1818: olive, 12 px in from the chat column, above the row.
+    L + ' .scr-tip{position:absolute;right:max(12px,calc(62% - 428px));bottom:172px;width:416px;max-width:calc(100% - 24px);background:#434B43;color:#fff;border-radius:4px;padding:14px 16px;display:flex;flex-direction:column;gap:6px;pointer-events:auto}' +
+    L + ' .scr-tip-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;line-height:1.7}' +
+    L + ' .scr-tip-new{padding:4px 6px;border-radius:3px;background:#fff;color:#1E211E;font-size:12px;font-weight:700;line-height:1.7}' +
+    L + ' .scr-tip-body{font-size:12px;line-height:1.7;color:#fff}' +
+    L + ' .scr-tip-ok{width:100%;margin-top:6px;padding:9px 12px;border:1.25px solid #EFFBA8;border-radius:4px;background:#EFFBA8;color:#1E211E;font-size:13px;font-weight:500;line-height:.9;cursor:pointer}' +
+    // One column (mobile 11181:1651): full-width row, the picker as a bottom
+    // sheet over a dark scrim, the tip at full width.
+    L + '.scr-narrow .crt-row.scr-overlay-row{left:0;right:0;bottom:88px;width:auto;max-width:none;border-width:2px 0 0;border-radius:0;box-shadow:none}' +
+    L + '.scr-narrow .scr-scrim{background:rgba(0,0,0,.45)}' +
+    L + '.scr-narrow .scr-box{left:0;right:0;bottom:0;width:auto;max-width:none;border:0;border-radius:20px 20px 0 0;padding:10px 16px 24px;box-shadow:none}' +
+    L + '.scr-narrow .scr-grab{display:block}' +
+    L + '.scr-narrow .scr-send{padding:14px 16px}' +
+    L + '.scr-narrow .scr-tip{left:12px;right:12px;width:auto;max-width:none}'
 
   /* ------------------------------ the controller ------------------------------ */
 
@@ -686,7 +796,7 @@
     let callTypesRead = null
     let callTypesState = null
     const shown = { mode: '', text: '', at: 0 }
-    const firstShownAt = { default: 0, suggest: 0, sent: 0 }
+    const firstShownAt = { default: 0, suggest: 0, sent: 0, booked: 0 }
     const stats = { readTimeCalls: 0, readTimeFailures: 0, lastOutcome: '' }
 
     function warn(code) {
@@ -767,8 +877,9 @@
 
     function viewFor(state) {
       const open = openRequest(state.cards, now(), state.sent, state.closed)
+      const booked = bookedCall(state.cards, now())
       const suggestion = suggestionFor(state)
-      return rowView({ now: now(), suggestion, dismissed: state.dismissed, open, starterTz })
+      return rowView({ now: now(), suggestion, dismissed: state.dismissed, open, booked, starterTz })
     }
 
     function currentView() {
@@ -1033,7 +1144,7 @@
     }
 
     function recordShown(mode, shownText) {
-      const kind = mode === 'suggest' || mode === 'sent' ? mode : 'default'
+      const kind = mode === 'suggest' || mode === 'sent' || mode === 'booked' ? mode : 'default'
       shown.mode = kind
       shown.text = shownText
       shown.at = clock()
@@ -1057,15 +1168,9 @@
       return node
     }
 
-    function icon(name) {
-      const svgNs = 'http://www.w3.org/2000/svg'
-      if (typeof doc.createElementNS !== 'function') return null
-      const svg = doc.createElementNS(svgNs, 'svg')
-      svg.setAttribute('class', 'ic')
-      svg.setAttribute('viewBox', '0 0 24 24')
-      svg.setAttribute('aria-hidden', 'true')
-      svg.innerHTML = '<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + ICON_PATHS[name] + '</g>'
-      return svg
+    // A Figma icon: an empty span the stylesheet paints.
+    function ico(name) {
+      return h('span', { class: 'ico i-' + name, 'aria-hidden': 'true' })
     }
 
     function ensureLayer() {
@@ -1108,21 +1213,39 @@
         render()
       } else if (action === 'close') {
         closeDialog()
+      } else if (action === 'connect-calendar' && dialog) {
+        // The link opens the dashboard in a new tab; the picker keeps its
+        // time and reads the call settings again when this tab is back.
+        dialog.awaitingCalendar = true
       }
     }
 
+    function info(key, label) {
+      return h('span', { class: 'info' }, [h('span', { class: 'k', text: key }), h('b', { text: label })])
+    }
+
+    // The same rows as the panel page (panelMain), as DOM.
     function buildRow(view) {
       const row = h('div', { class: 'crt-row scr-overlay-row' + (view.mode === 'suggest' ? ' sug' : ''), 'data-starters-call-request-row': view.mode })
       if (view.mode === 'suggest') {
-        row.appendChild(h('span', { class: 'text' }, [icon('cal'), h('b', { text: view.label }), view.proposed ? h('span', { class: 'soft', text: 'Not agreed yet' }) : null]))
-        row.appendChild(h('button', { type: 'button', class: 'go', 'data-a': 'open-picker', text: 'Send call request' }))
-        row.appendChild(h('button', { type: 'button', class: 'x', 'data-a': 'dismiss', 'aria-label': 'Dismiss', text: '×' }))
+        row.appendChild(h('span', { class: 'wrap' }, [ico('cal20')]))
+        row.appendChild(info(view.proposed ? 'From the chat · not agreed yet' : 'From the chat', view.label))
+        row.appendChild(h('button', { type: 'button', class: 'btn primary', 'data-a': 'open-picker' }, [
+          h('span', { class: 'full', text: 'Send call request' }),
+          h('span', { class: 'short', text: 'Send' }),
+        ]))
+        row.appendChild(h('button', { type: 'button', class: 'x', 'data-a': 'dismiss', 'aria-label': 'Dismiss' }, [ico('x20')]))
       } else if (view.mode === 'sent') {
-        row.appendChild(h('span', { class: 'text sent' }, [icon('clock'), h('span', { class: 'long', text: 'Request sent for' }), ' ', h('b', { text: view.label })]))
-        row.appendChild(h('button', { type: 'button', class: 'ghost first', 'data-a': 'change', text: 'Change' }))
-        row.appendChild(h('button', { type: 'button', class: 'ghost', 'data-a': 'cancel', text: 'Cancel' }))
+        row.appendChild(h('span', { class: 'wrap clock' }, [ico('clock20')]))
+        row.appendChild(info('Request sent', view.label))
+        row.appendChild(h('button', { type: 'button', class: 'btn outline', 'data-a': 'change', text: 'Change' }))
+        row.appendChild(h('button', { type: 'button', class: 'btn outline', 'data-a': 'cancel', text: 'Cancel' }))
+      } else if (view.mode === 'booked') {
+        row.appendChild(h('span', { class: 'wrap ok' }, [ico('calok20')]))
+        row.appendChild(info(CALL_TYPE_NAMES[view.callType] ? 'Call booked · ' + CALL_TYPE_NAMES[view.callType] : 'Call booked', view.label))
       } else {
-        row.appendChild(h('button', { type: 'button', class: 'pill', 'data-a': 'open-picker' }, [icon('cal'), 'Send call request']))
+        row.appendChild(h('span', { class: 'ask', text: 'Agreed on a time?' }))
+        row.appendChild(h('button', { type: 'button', class: 'btn outline', 'data-a': 'open-picker' }, ['Send call request', ico('cal12')]))
       }
       return row
     }
@@ -1147,7 +1270,7 @@
 
     function tipVisible(view) {
       return Boolean(current) && (surface === 'panel' || surface === 'overlay') && view.mode !== 'sent' &&
-        !dialog && storageGet(storage, tipKey) !== '1'
+        view.mode !== 'booked' && !dialog && storageGet(storage, tipKey) !== '1'
     }
 
     function renderTip(view) {
@@ -1163,9 +1286,9 @@
       ensureLayer()
       if (!layer) return
       tipEl = h('div', { class: 'scr-tip', role: 'note', 'data-starters-call-request-tip': true }, [
-        h('b', { text: 'New: send a call request' }),
-        h('span', { text: 'Agreed on a time in chat? Send it here and the brand can book it in one click.' }),
-        h('button', { type: 'button', 'data-a': 'tip-got-it', text: 'Got it' }),
+        h('div', { class: 'scr-tip-title' }, [h('span', { class: 'scr-tip-new', text: 'New' }), h('span', { text: 'Send a call request' })]),
+        h('div', { class: 'scr-tip-body', text: 'Agreed on a time in the chat? Send it here and the brand can book it from the chat.' }),
+        h('button', { type: 'button', class: 'scr-tip-ok', 'data-a': 'tip-got-it', text: 'Got it' }),
       ])
       layer.appendChild(tipEl)
     }
@@ -1264,18 +1387,30 @@
       const timeInput = h('input', { type: 'time', step: '900', value: values.time, 'data-starters-call-request-time': true, 'aria-label': 'Time' })
       dateInput.value = values.date
       timeInput.value = values.time
-      const tzLine = h('div', { class: 'scr-tz' })
+      // "Maya sees 6:00 PM in Berlin" (11180:1844), only when the zones differ.
+      const tzLine = h('div', { class: 'scr-tz', 'data-starters-call-request-tz': true, hidden: true })
+      // C (11182:1874): no calendar, so a link to where the Starter connects one.
+      const strip = h('div', { class: 'scr-strip', 'data-starters-call-request-calendar': true, hidden: true }, [
+        h('span', { text: 'Connect a calendar to send call requests.' }),
+        h('a', { class: 'scr-link', href: CALENDAR_PAGE, target: '_blank', rel: 'noopener noreferrer', 'data-a': 'connect-calendar', text: 'Connect calendar' }),
+      ])
       const note = h('div', { class: 'scr-note', role: 'status', 'data-starters-call-request-note': true, hidden: true })
+      const help = h('div', { class: 'scr-help', 'data-starters-call-request-help': true, hidden: true })
       const name = current.otherName || 'the brand'
+      const shownName = current.otherName || 'The brand'
       const send = h('button', { type: 'button', class: 'scr-send', 'data-starters-call-request-send': kind, disabled: true, text: kind === 'change' ? 'Send new time' : 'Send to ' + name })
-      const box = h('div', { class: 'scr-box', role: 'dialog', 'aria-label': kind === 'change' ? 'Change the call time' : 'Send a call request' }, [
-        h('div', { class: 'scr-title' }, [kind === 'change' ? 'Change the call time' : 'Send a call request', h('button', { type: 'button', class: 'scr-close', 'data-a': 'close', 'aria-label': 'Close', text: '×' })]),
+      const title = kind === 'change' ? 'Change the call time' : 'Send a call request'
+      const box = h('div', { class: 'scr-box', role: 'dialog', 'aria-label': title }, [
+        h('div', { class: 'scr-grab', 'aria-hidden': 'true' }),
+        h('div', { class: 'scr-title' }, [title, h('button', { type: 'button', class: 'scr-close', 'data-a': 'close', 'aria-label': 'Close' }, [ico('x20')])]),
         h('div', { class: 'scr-fields' }, [
           h('label', { class: 'scr-field' }, [h('span', { text: 'Date' }), dateInput]),
           h('label', { class: 'scr-field' }, [h('span', { text: 'Time · ' + city(starterTz) }), timeInput]),
         ]),
         tzLine,
+        strip,
         note,
+        help,
         send,
       ])
       if (!openDialog(box, kind === 'change' ? 'change' : 'picker')) return
@@ -1283,11 +1418,28 @@
       picker.sending = false
       picker.callTypes = null
 
-      function setNote(message, info) {
+      function show(node, on) {
+        if (on) node.removeAttribute('hidden')
+        else node.setAttribute('hidden', '')
+      }
+
+      function setNote(message, isInfo) {
         note.textContent = message || ''
-        note.className = 'scr-note' + (info ? ' info' : '')
-        if (message) note.removeAttribute('hidden')
-        else note.setAttribute('hidden', '')
+        note.className = 'scr-note' + (isInfo ? ' info' : '')
+        show(note, Boolean(message))
+      }
+
+      // Who books what (11180:1854): from the Starter's call types, and the
+      // closing rule only where this page sets it (client mode closes booking
+      // 2 hours before the call; JP's backend owns the rule otherwise).
+      function setHelp(callTypes) {
+        const types = (callTypes || []).filter((type) => CALL_TYPE_NAMES[type])
+        let line = ''
+        if (types.length > 1) line = shownName + ' picks Free Call or Paid Call when booking.'
+        else if (types.length === 1) line = shownName + ' books a ' + CALL_TYPE_NAMES[types[0]] + '.'
+        if (line && adapter && adapter.mode === 'client') line += ' Booking closes 2 hours before the call.'
+        help.textContent = line
+        show(help, Boolean(line))
       }
 
       function start() {
@@ -1296,9 +1448,47 @@
 
       function check() {
         const at = start()
-        tzLine.textContent = at && brandTz !== starterTz ? (current.otherName || 'Brand') + ' sees ' + format(at, brandTz) + ' (' + city(brandTz) + ')' : ''
+        tzLine.textContent = ''
+        if (at && brandTz !== starterTz) {
+          const mine = parts(at, starterTz)
+          const theirs = parts(at, brandTz)
+          const sameDay = mine.y === theirs.y && mine.mo === theirs.mo && mine.d === theirs.d
+          const full = format(at, brandTz)
+          tzLine.appendChild(ico('globe14'))
+          tzLine.appendChild(h('span', {}, [
+            (current.otherName || 'The brand') + ' sees ',
+            h('b', { text: sameDay ? full.split(' · ')[1] : full }),
+            ' in ' + city(brandTz),
+          ]))
+        }
+        show(tzLine, Boolean(at && brandTz !== starterTz))
         send.disabled = picker.sending || !at || !picker.callTypes || !picker.callTypes.length
         picker.start = at
+      }
+
+      function applyCallTypes(result) {
+        if (dialog !== picker) return
+        picker.callTypes = result.callTypes
+        const missing = !(result.callTypes && result.callTypes.length)
+        const noCalendar = missing && result.reason === 'calendar_not_connected'
+        show(strip, noCalendar)
+        setNote(missing && !noCalendar ? reasonText(result.reason) : '')
+        setHelp(missing ? [] : result.callTypes)
+        check()
+      }
+
+      function readCallTypes() {
+        setNote('Checking your call settings…', true)
+        loadCallTypes().then(applyCallTypes)
+      }
+
+      // Back from connecting a calendar in the other tab: read the settings
+      // again, keeping the date and time.
+      picker.recheck = () => {
+        picker.awaitingCalendar = false
+        callTypesState = null
+        show(strip, false)
+        readCallTypes()
       }
 
       dateInput.addEventListener('input', () => {
@@ -1310,13 +1500,7 @@
         check()
       })
       check()
-      setNote('Checking your call settings…', true)
-      loadCallTypes().then((result) => {
-        if (dialog !== picker) return
-        picker.callTypes = result.callTypes
-        setNote(result.callTypes && result.callTypes.length ? '' : reasonText(result.reason))
-        check()
-      })
+      readCallTypes()
 
       send.addEventListener('click', async () => {
         const at = start()
@@ -1358,9 +1542,11 @@
     function openCancel(open) {
       const note = h('div', { class: 'scr-note', role: 'status', 'data-starters-call-request-note': true, hidden: true })
       const confirm = h('button', { type: 'button', class: 'scr-send', 'data-starters-call-request-cancel': true, text: 'Cancel request' })
+      // Not drawn in Figma (it moves Cancel to the card); the picker's look.
       const box = h('div', { class: 'scr-box', role: 'dialog', 'aria-label': 'Cancel this call request' }, [
-        h('div', { class: 'scr-title' }, ['Cancel this call request?', h('button', { type: 'button', class: 'scr-close', 'data-a': 'close', 'aria-label': 'Close', text: '×' })]),
-        h('div', { class: 'scr-tz', text: 'The card greys out for both people.' }),
+        h('div', { class: 'scr-grab', 'aria-hidden': 'true' }),
+        h('div', { class: 'scr-title' }, ['Cancel this call request?', h('button', { type: 'button', class: 'scr-close', 'data-a': 'close', 'aria-label': 'Close' }, [ico('x20')])]),
+        h('div', { class: 'scr-text', text: 'The card greys out for both people.' }),
         note,
         h('div', { class: 'scr-actions' }, [h('button', { type: 'button', class: 'scr-send light', 'data-a': 'close', text: 'Keep it' }), confirm]),
       ])
@@ -1401,6 +1587,11 @@
       if (!destroyed) measure()
     }
 
+    function onFocus() {
+      if (destroyed || !dialog || !dialog.awaitingCalendar || typeof dialog.recheck !== 'function') return
+      dialog.recheck()
+    }
+
     /* ---------- lifecycle ---------- */
 
     function destroy() {
@@ -1430,8 +1621,10 @@
       if (win && typeof win.addEventListener === 'function') {
         win.addEventListener('message', onWindowMessage)
         win.addEventListener('resize', onResize)
+        win.addEventListener('focus', onFocus)
         cleanups.push(() => win.removeEventListener('message', onWindowMessage))
         cleanups.push(() => win.removeEventListener('resize', onResize))
+        cleanups.push(() => win.removeEventListener('focus', onFocus))
       }
       if (doc && typeof doc.addEventListener === 'function') {
         doc.addEventListener('keydown', onKeydown)
@@ -1457,6 +1650,8 @@
       }
       const sendButton = field('[data-starters-call-request-send]')
       const noteNode = field('[data-starters-call-request-note]')
+      const stripNode = field('[data-starters-call-request-calendar]')
+      const helpNode = field('[data-starters-call-request-help]')
       return {
         installed: !destroyed,
         surface,
@@ -1472,6 +1667,8 @@
           time: (field('[data-starters-call-request-time]') || {}).value || '',
           sendEnabled: Boolean(sendButton && !sendButton.disabled),
           note: noteNode && !noteNode.hasAttribute('hidden') ? String(noteNode.textContent || '') : '',
+          calendarLink: Boolean(stripNode && !stripNode.hasAttribute('hidden')),
+          help: helpNode && !helpNode.hasAttribute('hidden') ? String(helpNode.textContent || '') : '',
           lastResult: picker.lastResult || '',
         } : null,
         callTypes: callTypesState && callTypesState.callTypes ? callTypesState.callTypes.slice() : null,
@@ -1530,8 +1727,13 @@
     textMatch,
     callTypesFrom,
     openRequest,
+    bookedCall,
     rowView,
     panelUrl,
+    ICONS,
+    ICON_FILES,
+    CALENDAR_PAGE,
+    CALL_MINUTES,
     selectionOf,
     READ_TIME_URL,
     SETTINGS_URLS,
