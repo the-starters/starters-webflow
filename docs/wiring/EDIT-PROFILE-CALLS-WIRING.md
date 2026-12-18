@@ -12,6 +12,9 @@ release marker (see "Release marker (go-live)").
 Connect, Switch and Disconnect keep the Paid call; the rules and the same-tag release requirement are in
 [Paid call across a calendar change](ONBOARDING-CALENDAR-WIRING.md#paid-call-across-a-calendar-change).
 
+Connect and Switch keep open calls when the server setting is on; see
+[Switch with the calls kept](ONBOARDING-CALENDAR-WIRING.md#switch-with-the-calls-kept).
+
 ## Status
 
 - Code only. Nothing is pinned in Webflow, and the Designer markup below is not complete yet.
@@ -86,7 +89,7 @@ Already authored:
 5. `[data-calls-step-action="connect-google"]` — "Connect Google Calendar" button inside
    `[data-calls-step-element="calendar"]`, outside `calendar-connected`.
 6. `[data-calls-step-action="switch-calendar"]` — inside `[data-calls-step-element="calendar-connected"]`.
-   Runs the same Google flow; the shared module replaces the old grant.
+   Runs the same Google flow (see the Google row in "Data flow").
 7. `[data-calls-step-action="disconnect-calendar"]` — inside `calendar-connected`. Runs the shared
    Disconnect in `onboarding-calendar.js` (`wireDisconnect`, same as Build Profile): hours check, confirm,
    `starter/get_by_memberstack/v3`, `grants/delete/v3` (#1660) for the Google grant, then #12047 with the
@@ -136,7 +139,7 @@ Paid row's Stripe reason links there through `/starter-dashboard#stripe` (item 8
 | Paid off | `paid-call-settings/disable/v3`, then a readback. |
 | Save button | Cancels the queued autosaves. Hours: when they changed since the last good save or the last save failed, the same #12047 save (an hours autosave already sending the latest hours is awaited, not sent again); invalid hours are not sent and the reason shows. Then the same Free and Paid saves (each reads back; an unchanged service is not written). "All changes saved." only when the hours and both rows end `saved`; a blocked, invalid or failed row gives "Some changes were not saved." One Save at a time; disabled until the load succeeds. |
 | Leave page | While an autosave is queued or a save runs, `beforeunload` asks the browser to confirm. |
-| Google | `grants/oauth/v3` (#1456) with `redirect_uri` = this page; the pop-up returns here and `calendar-google-connect.js` finishes it: `grants/add/v3` (#1457) first; only its "replace" refusal removes the current grant (`grants/delete/v3`) and adds again; then #12047, then the Paid call is put back ([rules](ONBOARDING-CALENDAR-WIRING.md#paid-call-across-a-calendar-change)). A Google account used by another Starter (403) changes nothing and shows that reason. |
+| Google | `grants/oauth/v3` (#1456) with `redirect_uri` = this page; the pop-up returns here and `calendar-google-connect.js` finishes it: `grants/add/v3` (#1457) first; its "replace" refusal starts the [switch with the calls kept](ONBOARDING-CALENDAR-WIRING.md#switch-with-the-calls-kept), and the older delete-and-add way runs only when those rules allow it. Except after a finished switch, #12047 then runs and the Paid call is put back when needed ([rules](ONBOARDING-CALENDAR-WIRING.md#paid-call-across-a-calendar-change)). A Google account used by another Starter (403) changes nothing and shows that reason. |
 | Stripe | `api:KZf7nFnk` `stripe_connect/status/v3` and `start/v3` through `onboarding-v2-stripe.js`; it fires `starters:stripe-connect-state` on `document`, which this module reads. |
 
 One writer per action: hours, Free and Paid each run one request at a time. A change made during a save runs

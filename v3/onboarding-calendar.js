@@ -84,6 +84,8 @@
   const GOOGLE_TAKEN = 'This Google account is already connected to another Starter. Use a different Google account.'
   const GOOGLE_ACTIVE_CALLS =
     'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again.'
+  const GOOGLE_SWITCH_OPEN =
+    'Your calendar switch didn’t finish. Your calls are safe. Connect the Google account you chose for the switch again. If it still fails, contact support.'
   const DISCONNECT_CONFIRM = 'Disconnect your Google Calendar? Brands will book from the hours above instead.'
   const PAID_NOT_RESTORED = 'Your calendar changed, but we couldn’t turn your paid call back on. Turn it on again in Edit Profile, under Calls. If it stays off, contact support.'
   const DISCONNECT_ERROR = 'We couldn’t disconnect your Google Calendar. Please try again.'
@@ -518,14 +520,12 @@
         if (problem) return showError(root, problem)
         state.busy = true
         try {
-          await save(editor, root)
-          editor.setStatus({ hoursSaved: true })
-          clearHoursDraft(root)
+          await saveHours(editor, root)
           passThrough = true
           try { nextEl.click() } finally { passThrough = false }
         } catch (error) {
           warn('save failed', error && error.message)
-          showError(root, SAVE_ERROR)
+          showError(root, await switchIsOpen(error) ? GOOGLE_SWITCH_OPEN : SAVE_ERROR)
         } finally {
           state.busy = false
         }
@@ -537,12 +537,54 @@
     }
 
     function rootState(root) {
-      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, disconnectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '' })
+      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, disconnectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '', hoursPending: false, pendingSave: null })
       return stepState.get(root)
     }
 
+    async function saveHours(editor, root) {
+      await save(editor, root)
+      rootState(root).hoursPending = false
+      editor.setStatus({ hoursSaved: true })
+      clearHoursDraft(root)
+    }
+
+    // While a calendar switch is open the server refuses changed hours, and
+    // #12047 does not say why. So after a refused save, ask for the switch itself.
+    async function switchIsOpen(error) {
+      if (!error || !error.status || !googleConnect || typeof googleConnect.switchIsOpen !== 'function') return false
+      return googleConnect.switchIsOpen()
+    }
+
+    // Hours that waited for an open switch. Returns the message to show, or ''.
+    // The connected signal and the closed pop-up can both ask: they share one save.
+    function savePendingHours(editor, root) {
+      const state = rootState(root)
+      if (!state.pendingSave) {
+        state.pendingSave = runPendingSave(editor, root).finally(function () { state.pendingSave = null })
+      }
+      return state.pendingSave
+    }
+
+    async function runPendingSave(editor, root) {
+      if (!rootState(root).hoursPending) return ''
+      const problem = editor.validate()
+      let message = problem ? HOURS_FIRST + ' ' + problem : ''
+      if (!problem) {
+        try {
+          await saveHours(editor, root)
+          showError(root, '') // an earlier refused save (Next, Edit Profile autosave) left its message
+        } catch (error) {
+          warn('hours save after the calendar switch failed', error && error.message)
+          message = await switchIsOpen(error) ? GOOGLE_SWITCH_OPEN : SAVE_ERROR
+        }
+      }
+      if (message) showCalendarError(root, message)
+      return message
+    }
+
     // Connect Google (also "switch calendar" on Edit Profile): save the hours,
-    // then send a pop-up reserved in the click to Google. One handler per root.
+    // then send a pop-up reserved in the click to Google. While a switch is open
+    // the hours wait, because only Google can finish it. One handler per root.
     function wireConnect(root, editor) {
       const state = rootState(root)
       if (state.connectWired) return
@@ -565,12 +607,15 @@
           try { tab.opener = null } catch (_error) { /* ignore */ }
           state.busy = true
           editor.setStatus({ calendar: 'connecting' })
-          let hoursSaved = false
+          let hoursDone = false
           try {
-            await save(editor, root)
-            hoursSaved = true
-            editor.setStatus({ hoursSaved: true })
-            clearHoursDraft(root)
+            try {
+              await saveHours(editor, root)
+            } catch (error) {
+              if (!(await switchIsOpen(error))) throw error
+              state.hoursPending = true
+            }
+            hoursDone = true
             const id = await memberId()
             const url = await googleConnect.start({ offerIntroCall: offerIntroCall(editor) })
             tab.location.replace(url)
@@ -579,7 +624,7 @@
             tab.close()
             editor.setStatus({ calendar: 'disconnected' })
             warn('connect google failed', error && error.message)
-            showCalendarError(root, hoursSaved ? GOOGLE_START_ERROR : SAVE_ERROR)
+            showCalendarError(root, hoursDone ? GOOGLE_START_ERROR : SAVE_ERROR)
           } finally {
             state.busy = false
           }
@@ -734,15 +779,16 @@
         if (google) stop()
         return google
       }
+      const hoursThenReturn = async function () { return afterReturn(root, await savePendingHours(editor, root)) }
       // The pop-up still restores the Paid call after the grant is saved, so a
       // focus before its signal must not stop the watcher. The signal or the
       // closed pop-up does.
-      const onFocus = function () { if (channel) refreshStatus(editor); else finish() }
+      const onFocus = function () { if (channel || rootState(root).hoursPending) refreshStatus(editor); else finish() }
       win.addEventListener('focus', onFocus)
       timer = win.setInterval(function () {
         if (tab.closed) {
           stop()
-          refreshStatus(editor).then(function () { return afterReturn(root, '') })
+          refreshStatus(editor).then(hoursThenReturn)
         }
       }, 1000)
       if (typeof win.BroadcastChannel === 'function') {
@@ -751,9 +797,10 @@
           channel.onmessage = function (event) {
             const data = event && event.data
             if (!data || data.memberId !== id) return
-            if (data.type === 'calendar-connected') finish().then(function () { return afterReturn(root, '') })
+            if (data.type === 'calendar-connected') finish().then(hoursThenReturn)
             if (data.type === 'calendar-connect-failed') {
-              const message = data.reason === 'taken' ? GOOGLE_TAKEN : data.reason === 'active-calls' ? GOOGLE_ACTIVE_CALLS : GOOGLE_ERROR
+              const message = data.reason === 'taken' ? GOOGLE_TAKEN : data.reason === 'active-calls' ? GOOGLE_ACTIVE_CALLS
+                : data.reason === 'switch-open' ? GOOGLE_SWITCH_OPEN : GOOGLE_ERROR
               stop()
               showCalendarError(root, message)
               refreshStatus(editor).then(function () { return afterReturn(root, message) })

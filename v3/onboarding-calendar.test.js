@@ -1183,3 +1183,165 @@ test('a disconnectSelector of null leaves disconnect buttons to the page (Edit P
   assert.equal(event.defaultPrevented, false)
   assert.equal(page.confirms.length, 0)
 })
+
+// Hours edited while a calendar switch is open. The live hours endpoint refuses
+// them, and #12047 answers only "step_failed: update_availability".
+const GRANT_DELETE = XANO + '/api:tCpV3oqd/grants/delete/v3'
+function makeOpenSwitchPage({ dryRun = [400, 'Complete the calendar switch before disconnecting'], ...options } = {}) {
+  const page = makeHoursPage({ starter: { ...savedStarter(), nylas_grant_id: 'v-1' }, ...options })
+  const server = { open: true, hoursStatus: null, dryRun }
+  const fetch = page.win.fetch
+  page.win.fetch = (url, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : null
+    if (url === GRANT_DELETE) {
+      page.calls.push({ url, body })
+      if (server.dryRun === 'lost') return Promise.reject(new Error('network'))
+      return Promise.resolve(server.open ? response(server.dryRun[0], { message: server.dryRun[1] }) : response(200, {}))
+    }
+    if (url === ENSURE && (server.open || server.hoursStatus)) {
+      page.calls.push({ url, body })
+      return Promise.resolve(response(server.hoursStatus || 500, { message: 'step_failed: update_availability' }))
+    }
+    return fetch(url, init)
+  }
+  const signal = (data) => page.channels.filter((c) => c.name === 'starters-calendar-connect-return' && c.onmessage).at(-1).onmessage({ data: { memberId: 'mem_onb03', ...data } })
+  const message = () => { const line = page.body.querySelector('[data-calls-step-output="calendar-error"]'); return (line && line.textContent) || page.error.textContent }
+  const saves = () => page.calls.filter((c) => c.url === ENSURE)
+  const realDeletes = () => page.calls.filter((c) => c.url === GRANT_DELETE && c.body.in_dry_run !== true)
+  return { ...page, server, signal, message, saves, realDeletes }
+}
+async function editAndConnect(page) {
+  createController(page.win).mount()
+  await settle()
+  page.edit(EDITED)
+  await settle()
+  page.connect.click()
+  await settle()
+}
+const SWITCH_OPEN_TEXT = /Your calls are safe\. Connect the Google account you chose for the switch again/
+
+test('open switch: edited hours do not stop Connect Google, and they are saved after the switch finishes', async () => {
+  const page = makeOpenSwitchPage()
+  await editAndConnect(page)
+  assert.equal(page.tab.url, GOOGLE_URL)
+  assert.equal(page.tab.closed, false)
+  assert.equal(page.message(), '')
+  assert.ok(page.storage.has(DRAFT_KEY), 'the edit is not saved yet, so its draft stays')
+  page.error.textContent = 'We couldn’t save your availability. Please try again.'
+  page.server.open = false
+  page.signal({ type: 'calendar-connected' })
+  await settle()
+  assert.equal(page.error.textContent, '', 'the message of the refused save is gone')
+  assert.equal(page.saves().length, 2)
+  assert.deepEqual(page.saves()[1].body.availability.items.general, { days: [5], start: '13:00', end: '15:00', defaultDays: [5] })
+  assert.equal(page.storage.has(DRAFT_KEY), false)
+  assert.equal(page.message(), '')
+  assert.deepEqual(page.realDeletes(), [])
+})
+
+test('open switch: hours that still fail after the switch finishes say so and keep the draft', async () => {
+  const page = makeOpenSwitchPage()
+  await editAndConnect(page)
+  page.server.open = false
+  page.server.hoursStatus = 500
+  page.signal({ type: 'calendar-connected' })
+  await settle()
+  assert.equal(page.message(), 'We couldn’t save your availability. Please try again.')
+  assert.ok(page.storage.has(DRAFT_KEY))
+})
+
+test('open switch: the pop-up ends with the switch still open, the hours stay a draft and the next try finishes', async () => {
+  const page = makeOpenSwitchPage()
+  await editAndConnect(page)
+  page.signal({ type: 'calendar-connect-failed', reason: 'switch-open' })
+  await settle()
+  assert.match(page.message(), SWITCH_OPEN_TEXT)
+  assert.ok(page.storage.has(DRAFT_KEY))
+  page.tab.url = null
+  page.connect.click()
+  await settle()
+  assert.equal(page.tab.url, GOOGLE_URL)
+  page.server.open = false
+  page.signal({ type: 'calendar-connected' })
+  await settle()
+  assert.equal(page.storage.has(DRAFT_KEY), false)
+})
+
+test('open switch: the pop-up closes without an answer, so the page says the switch is open', async () => {
+  const page = makeOpenSwitchPage()
+  const ticks = []
+  page.win.setInterval = (fn) => ticks.push(fn)
+  await editAndConnect(page)
+  page.tab.closed = true
+  ticks.at(-1)()
+  await settle()
+  assert.match(page.message(), SWITCH_OPEN_TEXT)
+  assert.ok(page.storage.has(DRAFT_KEY))
+})
+
+for (const outcome of ['saved', 'refused']) {
+  test(`open switch: the connected signal and the closed pop-up share one hours save (${outcome})`, async () => {
+    const page = makeOpenSwitchPage()
+    const ticks = []
+    page.win.setInterval = (fn) => ticks.push(fn)
+    await editAndConnect(page)
+    page.server.open = false
+    if (outcome === 'refused') page.server.hoursStatus = 500
+    const before = page.saves().length
+    // Hold the first save open; the server refuses any save that overlaps it.
+    let release = null
+    const fetch = page.win.fetch
+    page.win.fetch = (url, init) => {
+      if (url !== ENSURE) return fetch(url, init)
+      const answer = fetch(url, init)
+      if (release) return Promise.resolve(response(500, { message: 'step_failed: update_availability' }))
+      return new Promise((resolve) => { release = () => resolve(answer) })
+    }
+    page.signal({ type: 'calendar-connected' })
+    page.tab.closed = true
+    ticks.at(-1)()
+    await settle()
+    assert.equal(page.saves().length - before, 1)
+    assert.equal(page.message(), '')
+    assert.ok(page.storage.has(DRAFT_KEY), 'the draft stays until the save is answered')
+    release()
+    await settle()
+    assert.equal(page.saves().length - before, 1)
+    assert.equal(page.message(), outcome === 'saved' ? '' : 'We couldn’t save your availability. Please try again.')
+    assert.equal(page.storage.has(DRAFT_KEY), outcome === 'refused')
+  })
+}
+
+for (const [name, dryRun] of [['clear', [400, 'Resolve pending and upcoming calls first']], ['unclear', [500, 'Internal error']], ['lost', 'lost']]) {
+  test(`hours fail and the open-switch check is ${name}: Google does not open, as before`, async () => {
+    const page = makeOpenSwitchPage({ dryRun })
+    await editAndConnect(page)
+    assert.equal(page.tab.url, null)
+    assert.equal(page.tab.closed, true)
+    assert.equal(page.message(), 'We couldn’t save your availability. Please try again.')
+    assert.deepEqual(page.realDeletes(), [])
+  })
+}
+
+test('open switch: Next with edited hours names the switch and does not advance', async () => {
+  const page = makeOpenSwitchPage()
+  createController(page.win).mount()
+  await settle()
+  page.edit(EDITED)
+  await settle()
+  page.nextBtn.click()
+  await settle()
+  assert.match(page.error.textContent, SWITCH_OPEN_TEXT)
+  assert.equal(page.formClicks.includes('next'), false)
+  assert.ok(page.storage.has(DRAFT_KEY))
+})
+
+test('no open switch: Connect Google saves the hours once and asks nothing more', async () => {
+  const page = makeOpenSwitchPage()
+  page.server.open = false
+  await editAndConnect(page)
+  page.signal({ type: 'calendar-connected' })
+  await settle()
+  assert.equal(page.saves().length, 1)
+  assert.equal(page.calls.some((c) => c.url === GRANT_DELETE), false)
+})
