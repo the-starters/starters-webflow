@@ -78,6 +78,7 @@
     taken: 'This Google account is already connected to another Starter. Close this tab and use a different Google account.',
     'active-calls': 'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again. You can close this tab.',
   }
+  COPY['switch-refused'] = 'Your calendar was not switched. Nothing was changed and your calls are safe. Close this tab and try again. If it still fails, contact support.'
   COPY['switch-open'] = 'Your calendar switch didn’t finish. Your calls are safe. Close this tab and connect the Google account you chose for the switch again. If it still fails, contact support.'
   // Checked before anything else on the server, so that request started nothing.
   const SWITCH_OFF = /preservation is not enabled/i
@@ -86,6 +87,10 @@
   // is still running, or it stopped part-way and needs the same request again.
   const SWITCH_OTHER = /resolve the previous calendar switch/i
   const SWITCH_RUNNING = /switch is already in progress/i
+  // fn 4946 refused before any change and closed that switch. Every refusal text
+  // has "Nothing was changed" (and also "complete the calendar switch", so check
+  // this first). Do not ask again and do not say the switch is half done.
+  const SWITCH_REFUSED = /nothing was changed/i
   const SWITCH_OPEN = /needs reconciliation|requires reconciliation|reconcile before retrying|resolve the previous calendar switch|complete the calendar switch/i
   // grants/delete/v3 (#1660) checks this before anything else, also in a dry run.
   const DELETE_SWITCH_OPEN = /complete the calendar switch before disconnecting/i
@@ -362,6 +367,13 @@
       try { win.localStorage.removeItem(SWITCH_KEY + id) } catch (_error) { /* storage unavailable */ }
     }
 
+    // The server closed this one switch: keep the IDs of any other open switch.
+    function forgetSwitch(id, done) {
+      const rest = readSwitches(id).filter(function (entry) { return entry.transitionId !== done.transitionId })
+      if (!rest.length) return forgetSwitches(id)
+      try { win.localStorage.setItem(SWITCH_KEY + id, JSON.stringify({ v: 2, switches: rest })) } catch (_error) { /* storage unavailable */ }
+    }
+
     // 'open', 'clear' or 'unclear'. The dry run changes nothing.
     async function checkOpenSwitch(currentGrant) {
       try {
@@ -411,6 +423,11 @@
         } catch (error) {
           if (error.switchOpen) throw error
           const message = messageOf(error)
+          if (SWITCH_REFUSED.test(message)) {
+            warn('calendar switch refused, nothing changed', message)
+            forgetSwitch(id, current)
+            throw Object.assign(error, { switchRefused: true })
+          }
           // A switch to another account is open: its ID is still kept.
           if (SWITCH_OTHER.test(message)) throw error
           // No answer (timeout, network) or still running: ask again, same ID.
@@ -571,9 +588,9 @@
             warn('platform restore failed', restoreError && restoreError.message)
           }
         }
-        const reason = isSwitchOpen(error) ? 'switch-open' : isTaken(error) ? 'taken' : hasActiveCalls(error) ? 'active-calls' : undefined
+        const reason = error && error.switchRefused ? 'switch-refused' : isSwitchOpen(error) ? 'switch-open' : isTaken(error) ? 'taken' : hasActiveCalls(error) ? 'active-calls' : undefined
         if (id) signal('calendar-connect-failed', id, reason)
-        showOverlay(reason || 'failed')
+        showOverlay(reason || 'failed', reason === 'switch-refused' ? messageOf(error) : '')
         return false
       }
     }
@@ -601,7 +618,8 @@
       }, 1200)
     }
 
-    function showOverlay(state) {
+    // detail: the server's own refusal text, shown in place of the general copy.
+    function showOverlay(state, detail) {
       const doc = win.document
       if (!doc || !doc.body) return
       doc.documentElement.setAttribute('data-google-connect-return', state)
@@ -613,7 +631,7 @@
         overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;padding:24px;background:#fff;color:#111;font:500 18px/1.4 system-ui,sans-serif;text-align:center'
         doc.body.appendChild(overlay)
       }
-      overlay.textContent = COPY[state]
+      overlay.textContent = detail || COPY[state]
     }
 
     function warn() {
