@@ -68,6 +68,15 @@ tighter predicate that `STARTERS_DEBUG` cannot unlock, and says so where it live
 
 ## Current Scripts
 
+- `tech-partners/signup.js` — Signup steps, company validation and FAQs.
+- `tech-partners/profile.js` — Brand disclosure, profile navigation and reviews.
+- `tech-partners/booking.js` — Staging paid call details and confirmation.
+- `tech-partners/opportunities.js` — Opportunity draft pickers and company identity.
+- `tech-partners/dashboard.js` — Dashboard action items and profile photo.
+- `tech-partners/edit-profile.js` — Starter call preferences and brand preview.
+
+See [Tech Partner installation](tech-partners/README.md) before replacing inline scripts.
+
 - `code-components/` — Webflow React Code Components package (not deployed
   through jsDelivr): the staff **Staff Console** (the only component in the
   library manifest) and the parked Talent Applications Admin; see
