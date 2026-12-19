@@ -214,7 +214,7 @@
   if (
     !nativeForm || nativeForm.inert || !notice || !intro || !title || !terms ||
     !company || fields.length !== 4 || !err || !finish ||
-    !one('[data-tp-reset]') || !one('[data-tp-signup-link]') ||
+    !one('[data-tp-reset]') ||
     nativeForm.getAttribute('data-ms-redirect') !== '/sign-up-tp?step=company'
   ) {
     if (notice) notice.textContent = 'Signup is unavailable. Please refresh the page and try again.';
@@ -240,14 +240,16 @@
     },
     true,
   );
-  const signup = one('[data-tp-signup-link]');
-  signup.setAttribute('href', '#signup-form');
-  signup.addEventListener('click', (e) => {
-    e.preventDefault();
-    one('.section_auth').scrollIntoView({ block: 'start' });
-    if (account.dataset.tpSafe)
-      one('input[type=email]', account)?.focus({ preventScroll: true });
-  });
+  // The native Steps component links to the form without a custom attribute.
+  for (const signup of all('[data-tp-signup-link], a[href="#signup-form"]')) {
+    signup.setAttribute('href', '#signup-form');
+    signup.addEventListener('click', (e) => {
+      e.preventDefault();
+      one('.section_auth').scrollIntoView({ block: 'start' });
+      if (account.dataset.tpSafe)
+        one('input[type=email]', account)?.focus({ preventScroll: true });
+    });
+  }
   const unavailable = () => {
     notice.textContent = 'Signup is unavailable. Please refresh the page and try again.';
   };

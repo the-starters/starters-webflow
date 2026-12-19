@@ -21,7 +21,7 @@ Use the same reviewed commit SHA for every URL. Replace COMMIT with the full SHA
 
 All Starters and applicant changes use existing controllers and Webflow styles. No separate script is needed.
 
-The staging signup snapshot lacks the company step and account notice. Restore the four company inputs, title, error, finish and reset controls, signup link and account notice in Webflow before switching scripts. Correcting the redirect alone will leave the form hidden.
+Keep the company step and title in the published HTML with the native hidden attribute. Include the four company inputs, error, finish and reset controls and account notice. The Steps link can use `#signup-form`. Keep the staging redirect check in the page head before Memberstack initializes.
 
 ## Verification and rollback
 
