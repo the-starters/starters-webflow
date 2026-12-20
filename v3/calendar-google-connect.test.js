@@ -973,6 +973,7 @@ test('switch refused (nothing changed): one try, no retry, no delete, refusal te
     assert.equal(realDeletes(backend), 0)
     assert.equal(page.messages[0].type, 'calendar-connect-failed')
     assert.equal(page.messages[0].reason, 'switch-refused')
+    assert.equal(page.messages[0].detail, text)
     assert.equal(page.body.children[0].textContent, text)
     assert.doesNotMatch(page.body.children[0].textContent, /didn.t finish/)
     assert.equal(page.storage.has(SWITCH_STORE), false)
