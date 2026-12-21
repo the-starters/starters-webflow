@@ -259,6 +259,7 @@ not allowed (never a value), and never forwards them. See
 | `--read-time` | The full check, then, in the Starter's page with its own Xano bearer, calls the US-003 read-time endpoint for the shared conversation twice and for a made-up conversation id once. Sends no message. The first call may make one OpenAI call on Xano and add one `call_time_read` row. See [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time). | All of the full check, plus `starter: read-time answers 200 with a valid status for the shared conversation`, `starter: read-time answers again from the cache` (same status and start time), `starter: read-time refuses a made-up conversation with 403`. |
 | `--read-time --expect-thursday-5pm` | `--read-time`, plus: before the calls, reads when the Starter's Thursday seed message was sent; the two shared-conversation calls send the page's timezone as both `starter_tz` and `brand_tz`; and the first answer must be `agreed` for the coming Thursday 17:00. Sends no message. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of `--read-time`, plus `starter: the Thursday seed messages are in the conversation` and `starter: read-time answers agreed for the coming Thursday 5pm`. |
 | `--seed-thursday-5pm` | Owner-approved, once. The full check, then sends two chat messages: the test Starter's question, then the test Brand's reply, each read back. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of the full check, plus `starter: Thursday seed message sent`, `starter: Thursday seed message shows in the conversation`, `brand: the Starter's Thursday seed message shows for the Brand`, `brand: Thursday seed message sent`, `brand: Thursday seed message shows in the conversation`. |
+| `--seed-thursday-5pm --reseed` | Owner's go only, once per go. Sends the same two messages again, but first, in the Starter's page, reads the seed pair and the conversation's cards and sends nothing unless the conversation already has the pair, the newest pair's Thursday 17:00 (in the page's timezone) has passed, and with a fresh pair the row check would expect the next Thursday's suggestion. Each page's send guard then lets the earlier pair through and still refuses any newer seed message. See [Re-seed](#re-seed-owner-approved-once-per-go). | All of `--seed-thursday-5pm`, plus first `starter: re-seed allowed: the newest seed's Thursday 5pm has passed and the row would suggest the next one`. |
 | `--local-code` | Goes with the full check, `--call-request-row`, `--send-suggested-request` or `--card-buttons`. In the checker's own Chrome only, DevTools Fetch interception serves this checkout's `v3/messages.js`, `messages-calls.js`, `messages-call-request.js`, `call-request-adapter.js` and `call-request-card-actions.js` in place of `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/<file>` (any query). Only those five URLs are paused; nothing else is intercepted or changed. | `setup: local code files`, and per role `<role>: this checkout's Messages code served` (the Starter's page loads all five; the Brand's page the two Messages files, the adapter and the card buttons, never the row). |
 | `--call-request-row` | US-004 e2e 1, 2 and 4. The full check, then on the Starter's page: the row, whether both row files carried the page tag's query, the one state the conversation's cards call for (the suggestion with its timing and the picker, opened through the row's own button and then closed; or Request sent for the agreed time with Change and Cancel), and the read-time count from DevTools Network events; on the Brand's page, after 10 s: no row and no read-time call. Sends nothing; the first read-time call may make one OpenAI call on Xano. See [Staging check of the row](#staging-check-of-the-row). | All of the full check, plus `starter: the Thursday seed messages are in the conversation`, `starter: call request row shows`, `starter: the row files carry the page tag's query`, `starter: expected row state: <state>`, then for the suggestion `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send`, or for an open request `starter: call request row shows Request sent for the agreed Thursday 5pm`, `starter: the row offers Change and Cancel, and no suggestion showed`, `starter: Request sent for shows within 5 s of the inbox mount`; then `starter: read-time called once on open, then not again without a new message`, `brand: no call request row`, `brand: no read-time call`. |
 | `--send-suggested-request` | Owner's go only. US-004 e2e 3. `--call-request-row`, then sends the suggested time once through the picker's own Send button. See [Suggested send check](#suggested-send-check-owner-go-needed). | All of `--call-request-row`, plus `starter: suggested request sent through the row`, `starter: the row shows Request sent for the suggested time`, `starter: the sent card is the newest open card at the suggested time`. |
@@ -645,6 +646,34 @@ member.** The messages stay in the conversation; this mode cannot delete them.
 If a send fails with a timeout, the message may still have been sent: look at
 the conversation before running again.
 
+#### Re-seed (owner-approved, once per go)
+
+An agreed Thursday that has passed cannot be checked: the row check stops at
+`not decided: the agreed Thursday 5pm has passed`. On 2026-12-21 the owner
+approved sending the same two messages once more. `--seed-thursday-5pm
+--reseed` does that, and only when all of these hold (`decideReseed`), read in
+the Starter's page before any send:
+
+1. The conversation has the pair: the Starter's question and the Brand's
+   reply after it.
+2. The coming Thursday 17:00 of the newest Starter question, in the page's
+   timezone, has passed. While it is ahead the run prints `not sent: the
+   newest seed's Thursday 5pm is still ahead` and sends nothing.
+3. With a fresh pair sent now, `expectedRowState` would expect the
+   suggestion for the next Thursday 17:00. An open request already at that
+   time (Request sent), a booked call at it, or a chat message newer than an
+   open request refuses with the reason.
+
+Then each page's send guard lets the earlier pair through (seed messages sent
+at or before the newest one when the re-seed was allowed) and still refuses
+any newer seed message, so a second `--reseed` run sends nothing until the new
+Thursday has passed. Everything else is as above: one send per page, never
+retried, the Brand only answers once it sees the new question. The checker
+reads the newest pair (`--expect-thursday-5pm` and the row check take the
+newest Starter question's time), and `expectedRowState` compares cards with
+the newest pair only, as the row pins its suggestion to the newest message
+holding the AI's quote.
+
 **`--read-time --expect-thursday-5pm`** runs `--read-time` with three more
 rules:
 
@@ -953,7 +982,7 @@ open, because the row (Figma G) keeps it in view:
 
 | The conversation holds | Expected state | Checks |
 | --- | --- | --- |
-| No open, still-bookable card and no booked call that has not ended from this Starter; or the newest such card (an open one first) is at another time and older than both seed messages | The Thursday 5pm suggestion | `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send` |
+| No open, still-bookable card and no booked call that has not ended from this Starter; or the newest such card (an open one first) is at another time and older than both messages of the newest seed pair (a re-seed leaves the earlier pair behind) | The Thursday 5pm suggestion | `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send` |
 | This Starter's newest open, still-bookable card is at the agreed Thursday 5pm, and no chat message newer than it except the seed messages | Request sent for the agreed Thursday 5pm | `starter: call request row shows Request sent for the agreed Thursday 5pm` (on the panel or overlay, and in the row's own state, exactly that time), `starter: the row offers Change and Cancel, and no suggestion showed` (Change and Cancel there, no Send call request or dismiss, and no suggestion at any point in this page load), `starter: Request sent for shows within 5 s of the inbox mount` |
 | Anything else: a booked call at the agreed time (the row shows the booked call, which no check reads), a newer chat message that might settle another time, an open or booked card at another time newer than the agreed time, the agreed time already past, or a conversation that cannot be read | Not decided | `starter: expected row state: not decided` fails with the reason, and the three state checks print `not run` |
 
