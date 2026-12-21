@@ -65,6 +65,18 @@
 // then sends the suggested time once through the row's own buttons and checks
 // the row shows Request sent for it.
 //
+// US-007, PostHog. Staging's PostHog is the real project, so every signed-in
+// /messages page this checker opens wraps window.posthog.capture before any
+// page script runs: call_request_* captures are recorded in the page as
+// their name and property keys only and are never sent; other captures go
+// through unchanged. --call-request-row checks one
+// call_request_suggestion_shown for the suggestion (none with Request sent),
+// --send-suggested-request exactly one call_request_sent for its send, and
+// --card-buttons one call_request_book_clicked per Book press and one
+// call_request_decline_clicked on the Decline press, before its confirm.
+// Every one carries exactly its allowed keys. It prints names and keys, never
+// a value.
+//
 // US-005, the call request card. --theme <name> (with --local-code) serves
 // messages.js with its TALKJS_THEME line naming that theme, a clone such as
 // the-starters-3-0-qa, in this checker's Chrome only. --screenshot <dir>
@@ -244,6 +256,41 @@ export const PANEL_MARKER = 'starters-call-request-panel';
 // Set in the Starter's page before the one suggested send, so a second click refuses.
 export const SUGGESTED_SENT_KEY = '__startersSuggestedRequestSent';
 
+// US-007, PostHog. Staging's PostHog posts to the real project, so every
+// signed-in /messages page this checker opens wraps window.posthog.capture
+// before any page script runs (installCaptureRecorder): call_request_*
+// captures are recorded in the page, as their name and property keys only,
+// and never forwarded; every other capture goes through unchanged. Checker
+// only: nothing in v3/ knows about it.
+export const CAPTURE_RECORDER_KEY = '__startersCallRequestCaptures';
+// Marks the recorder's own capture function.
+export const CAPTURE_RECORDER_MARK = '__startersE2eCaptureRecorder';
+export const CALL_REQUEST_EVENT_PREFIX = 'call_request_';
+// The six events (v3/call-request-adapter.js ANALYTICS_EVENTS; a unit test
+// fails on drift).
+export const CALL_REQUEST_EVENTS = Object.freeze({
+  shown: 'call_request_suggestion_shown',
+  dismissed: 'call_request_suggestion_dismissed',
+  sent: 'call_request_sent',
+  cancelled: 'call_request_cancelled',
+  book: 'call_request_book_clicked',
+  decline: 'call_request_decline_clicked',
+});
+// What a call_request_* capture may carry: the adapter's ANALYTICS_KEYS,
+// and `platform`, which utils/posthog-track.js adds to every event.
+export const CALL_REQUEST_EVENT_KEYS = Object.freeze(['role', 'call_types', 'status', 'source', 'hours_until_call', 'platform']);
+// The keys each checked event carries, exactly, as the checker's runs make
+// them: the suggestion has no call types or status; the send came from the
+// suggestion, so it has a source; the Brand's presses have no source.
+export const CALL_REQUEST_EVENT_EXPECTED_KEYS = Object.freeze({
+  [CALL_REQUEST_EVENTS.shown]: Object.freeze(['hours_until_call', 'platform', 'role', 'source']),
+  [CALL_REQUEST_EVENTS.sent]: Object.freeze(['call_types', 'hours_until_call', 'platform', 'role', 'source', 'status']),
+  [CALL_REQUEST_EVENTS.book]: Object.freeze(['call_types', 'hours_until_call', 'platform', 'role', 'status']),
+  [CALL_REQUEST_EVENTS.decline]: Object.freeze(['call_types', 'hours_until_call', 'platform', 'role', 'status']),
+});
+// The recorder keeps at most this many captures per page.
+export const CAPTURE_RECORD_LIMIT = 200;
+
 export const CHECK_TIMEOUT_MS = 30000;
 const POLL_MS = 250;
 const EVAL_TIMEOUT_MS = 10000;
@@ -330,6 +377,12 @@ export const CHECKS = Object.freeze({
   cardButtonsBookEvent: 'brand: Book this call raises the book event with the card\'s requestId',
   cardButtonsChooser: 'brand: Book this call opens the Schedule a call chooser (closed again, nothing booked)',
   cardButtonsDecline: 'brand: Decline asks first, then calls adapter.decline (client mode writes nothing)',
+  // US-007: PostHog captures, recorded in the page and never sent.
+  rowShownEvent: 'starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys only',
+  rowNoShownEvent: 'starter: no call_request_suggestion_shown recorded while the row shows Request sent',
+  suggestedSentEvent: 'starter: exactly one call_request_sent recorded for the send, allowed keys only',
+  cardButtonsBookEvents: 'brand: one call_request_book_clicked recorded per Book this call press, allowed keys only',
+  cardButtonsDeclineEvent: 'brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys only',
   run: 'run',
 });
 
@@ -355,16 +408,22 @@ const USAGE = [
   '  --call-request-row                 the full check, then the Starter\'s call request row (panel or overlay, the',
   '                                     row files carry the tag\'s query, then the one state the conversation\'s cards',
   '                                     call for: the Thursday 5pm suggestion within 5 s and the picker, or Request',
-  '                                     sent for it with Change and Cancel; read-time count) and no row for the Brand;',
+  '                                     sent for it with Change and Cancel; read-time count; one PostHog',
+  '                                     call_request_suggestion_shown recorded) and no row for the Brand;',
   '                                     sends nothing (read-time may make one OpenAI call on Xano)',
   '  --send-suggested-request           --call-request-row, then SENDS ONE call request card through the row\'s own',
-  '                                     buttons and checks Request sent for (owner\'s go only; TalkJS may email the Brand)',
+  '                                     buttons and checks Request sent for and exactly one call_request_sent recorded',
+  '                                     (owner\'s go only; TalkJS may email the Brand)',
   '  --card-buttons                     the full check, then on the Brand\'s page the card\'s Book this call and Decline',
   '                                     (US-006): Book on a card that is no longer open shows the note; with an open',
   '                                     card, Book raises the event and opens the Schedule a call chooser (closed again,',
   '                                     nothing picked) and Decline asks first, then calls adapter.decline (client mode',
-  '                                     only, which writes nothing). Sends, books and pays nothing. Needs no --theme:',
-  '                                     staging\'s TalkJS app draws the card with the default the-starters-3-0 theme',
+  '                                     only, which writes nothing); one PostHog call_request_book_clicked or',
+  '                                     call_request_decline_clicked recorded per press. Sends, books and pays',
+  '                                     nothing. Needs no --theme: staging\'s TalkJS app draws the card with the',
+  '                                     default the-starters-3-0 theme',
+  '  (PostHog)                          every signed-in /messages page records its call_request_* captures in the',
+  '                                     page (names and keys only) and never sends them to PostHog',
   '  --theme <name>                     with --local-code: the served messages.js uses this TalkJS theme (a clone such',
   '                                     as the-starters-3-0-qa); checker only, the checkout is not changed',
   '  --screenshot <dir>                 with the full check, --call-request-row or --card-buttons: after each role\'s',
@@ -1944,6 +2003,135 @@ export function adapterInjectionSource(adapterSource, origin = STAGING_ORIGIN, k
   ].join('\n');
 }
 
+// --- PostHog captures (US-007): pure pieces -----------------------------------
+
+// A property key printed as itself only when it looks like one of ours.
+const PRINTABLE_KEY = /^[a-z][a-z0-9_]{0,39}$/;
+const KNOWN_EVENT_NAMES = Object.freeze(Object.values(CALL_REQUEST_EVENTS));
+
+// Why the recorded captures cannot be judged, or ''.
+export function capturesProblem(value) {
+  if (!value || typeof value !== 'object' || value.onStaging !== true) return 'the page\'s captures could not be read';
+  if (value.installed !== true) return 'the capture recorder is not in the page';
+  if (value.active !== true) return 'the capture recorder is not on window.posthog.capture (PostHog missing from the page?)';
+  if (value.dropped) return `the capture recorder dropped ${value.dropped} capture(s)`;
+  if (!Array.isArray(value.events)) return 'the page\'s captures could not be read';
+  return '';
+}
+
+const eventsNamed = (value, name) => value.events.filter((event) => event && event.name === name);
+
+// The names recorded besides `allowed`, printable: known names as
+// themselves, anything else as [other].
+function strayNames(value, allowed) {
+  const stray = new Set();
+  for (const event of value.events) {
+    const name = event && event.name;
+    if (!allowed.includes(name)) stray.add(KNOWN_EVENT_NAMES.includes(name) ? name : '[other]');
+  }
+  return [...stray].sort();
+}
+
+// What is wrong with the keys of these events, or ''. Every key must be in
+// CALL_REQUEST_EVENT_KEYS, and the event must carry exactly its expected keys.
+function keysProblem(events, eventName) {
+  const outside = new Set();
+  const expected = CALL_REQUEST_EVENT_EXPECTED_KEYS[eventName] || [];
+  for (const event of events) {
+    const keys = Array.isArray(event.keys) ? event.keys : [];
+    for (const key of keys) {
+      if (!CALL_REQUEST_EVENT_KEYS.includes(key)) outside.add(PRINTABLE_KEY.test(key) ? key : '[other]');
+    }
+    if (outside.size) continue;
+    const missing = expected.filter((key) => !keys.includes(key));
+    const extra = keys.filter((key) => !expected.includes(key));
+    if (missing.length || extra.length) {
+      return [missing.length ? `missing ${missing.join(', ')}` : '', extra.length ? `unexpected ${extra.join(', ')}` : ''].filter(Boolean).join('; ');
+    }
+  }
+  return outside.size ? `keys outside the allowlist: ${[...outside].sort().join(', ')}` : '';
+}
+
+const keysDetail = (eventName) => `keys ${CALL_REQUEST_EVENT_EXPECTED_KEYS[eventName].join(', ')}`;
+
+// --call-request-row: once the row has shown its one state. With the
+// suggestion, exactly one call_request_suggestion_shown and nothing else on
+// the Starter's page; with Request sent (`state` 'sent'), none at all.
+export function evaluateRowShownEvent(value, state = 'suggest') {
+  const sentState = state === 'sent';
+  const name = sentState ? CHECKS.rowNoShownEvent : CHECKS.rowShownEvent;
+  const problem = capturesProblem(value);
+  if (problem) return fail(name, problem);
+  const shown = eventsNamed(value, CALL_REQUEST_EVENTS.shown);
+  if (sentState) return shown.length ? fail(name, `recorded ${shown.length} time(s)`) : pass(name);
+  if (shown.length !== 1) return fail(name, `recorded ${shown.length} time(s)`);
+  const stray = strayNames(value, [CALL_REQUEST_EVENTS.shown]);
+  if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
+  const keys = keysProblem(shown, CALL_REQUEST_EVENTS.shown);
+  if (keys) return fail(name, keys);
+  return { ...pass(name), detail: keysDetail(CALL_REQUEST_EVENTS.shown) };
+}
+
+// --send-suggested-request, after the one send: exactly one call_request_sent.
+export function evaluateSentEvent(value) {
+  const name = CHECKS.suggestedSentEvent;
+  const problem = capturesProblem(value);
+  if (problem) return fail(name, problem);
+  const sent = eventsNamed(value, CALL_REQUEST_EVENTS.sent);
+  if (sent.length !== 1) return fail(name, `recorded ${sent.length} time(s)`);
+  const stray = strayNames(value, [CALL_REQUEST_EVENTS.shown, CALL_REQUEST_EVENTS.sent]);
+  if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
+  const keys = keysProblem(sent, CALL_REQUEST_EVENTS.sent);
+  if (keys) return fail(name, keys);
+  return { ...pass(name), detail: keysDetail(CALL_REQUEST_EVENTS.sent) };
+}
+
+// How many presses the card buttons counted (their own snapshot), or 0.
+function pressesOf(buttons, action) {
+  const counts = buttons && buttons.snapshot && buttons.snapshot.counts;
+  const count = counts ? Number(counts[action]) : 0;
+  return Number.isInteger(count) && count > 0 ? count : 0;
+}
+
+// --card-buttons, after every press: one call_request_book_clicked per Book
+// this call press the buttons counted, and nothing but the two press events
+// on the Brand's page.
+export function evaluateBookClickedEvents(value, buttons) {
+  const name = CHECKS.cardButtonsBookEvents;
+  const presses = pressesOf(buttons, 'book');
+  if (!presses) return fail(name, 'not run: Book this call was not pressed');
+  const problem = capturesProblem(value);
+  if (problem) return fail(name, problem);
+  const booked = eventsNamed(value, CALL_REQUEST_EVENTS.book);
+  if (booked.length !== presses) return fail(name, `recorded ${booked.length} time(s) for ${presses} press(es)`);
+  const stray = strayNames(value, [CALL_REQUEST_EVENTS.book, CALL_REQUEST_EVENTS.decline]);
+  if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
+  const keys = keysProblem(booked, CALL_REQUEST_EVENTS.book);
+  if (keys) return fail(name, keys);
+  return { ...pass(name), detail: `${presses} press(es); ${keysDetail(CALL_REQUEST_EVENTS.book)}` };
+}
+
+// --card-buttons: `asked` is the captures read while the Decline dialog was
+// up, before the confirm; `value` after the confirm. One
+// call_request_decline_clicked by then, and none added by the confirm.
+export function evaluateDeclineClickedEvent(asked, value, buttons) {
+  const name = CHECKS.cardButtonsDeclineEvent;
+  const presses = pressesOf(buttons, 'decline');
+  if (!presses) return fail(name, 'not run: Decline was not pressed');
+  if (!asked) return fail(name, 'not run: the captures were not read while the Decline dialog asked');
+  const askedProblem = capturesProblem(asked);
+  if (askedProblem) return fail(name, `before the confirm: ${askedProblem}`);
+  const before = eventsNamed(asked, CALL_REQUEST_EVENTS.decline).length;
+  if (before !== presses) return fail(name, `recorded ${before} time(s) for ${presses} press(es) before the confirm`);
+  const problem = capturesProblem(value);
+  if (problem) return fail(name, problem);
+  const declined = eventsNamed(value, CALL_REQUEST_EVENTS.decline);
+  if (declined.length !== presses) return fail(name, `recorded ${declined.length} time(s) after the confirm`);
+  const keys = keysProblem(declined, CALL_REQUEST_EVENTS.decline);
+  if (keys) return fail(name, keys);
+  return { ...pass(name), detail: keysDetail(CALL_REQUEST_EVENTS.decline) };
+}
+
 // --- Functions that run inside the page --------------------------------------
 // Serialized with Function.prototype.toString, so each one must be
 // self-contained: no references to anything in this module.
@@ -2157,6 +2345,90 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
 }
 
 export const PROBE_SOURCE = `(${installMessagesProbe.toString()})(window, ${JSON.stringify(STAGING_ORIGIN)}, ${JSON.stringify(PROBE_KEY)}, ${JSON.stringify(MESSAGES_CLIENT_OWNER)});`;
+
+// US-007, installed with Page.addScriptToEvaluateOnNewDocument before
+// /messages loads, in the staging top frame only. Every window.posthog the
+// page sets or reads (the head snippet's stub, then the SDK instance) gets
+// its capture wrapped: a call_request_* capture is recorded as its name and
+// sorted property keys, never a value, on a non-enumerable window property,
+// and is not forwarded, so it never reaches PostHog; any other capture goes
+// to the original unchanged. A recording failure never breaks the page.
+export function installCaptureRecorder(win, origin, key, prefix, limit, mark) {
+  if (!win || win.top !== win || !win.location || win.location.origin !== origin) return;
+  if (Object.prototype.hasOwnProperty.call(win, key)) return;
+  const state = { events: [], dropped: 0, wraps: 0 };
+  Object.defineProperty(win, key, { value: state, enumerable: false, configurable: false, writable: false });
+
+  function wrap(posthog) {
+    try {
+      if (!posthog || (typeof posthog !== 'object' && typeof posthog !== 'function')) return posthog;
+      const original = posthog.capture;
+      if (typeof original !== 'function' || original[mark] === true) return posthog;
+      const recorder = function (name) {
+        if (typeof name === 'string' && name.indexOf(prefix) === 0) {
+          try {
+            const props = arguments[1];
+            const keys = props && typeof props === 'object' ? Object.keys(props).sort() : [];
+            if (state.events.length < limit) state.events.push({ name, keys });
+            else state.dropped += 1;
+          } catch (error) {
+            state.dropped += 1;
+          }
+          return undefined;
+        }
+        return original.apply(this, arguments);
+      };
+      Object.defineProperty(recorder, mark, { value: true });
+      posthog.capture = recorder;
+      state.wraps += 1;
+    } catch (error) {
+      // pageCallRequestCaptures reports a recorder that is not in place.
+    }
+    return posthog;
+  }
+
+  let current = win.posthog;
+  wrap(current);
+  try {
+    Object.defineProperty(win, 'posthog', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return wrap(current);
+      },
+      set(value) {
+        current = value;
+        wrap(current);
+      },
+    });
+  } catch (error) {
+    // Reported as not in place.
+  }
+}
+
+export const CAPTURE_RECORDER_SOURCE = `(${installCaptureRecorder.toString()})(window, ${JSON.stringify(STAGING_ORIGIN)}, ${JSON.stringify(CAPTURE_RECORDER_KEY)}, ${JSON.stringify(CALL_REQUEST_EVENT_PREFIX)}, ${CAPTURE_RECORD_LIMIT}, ${JSON.stringify(CAPTURE_RECORDER_MARK)});`;
+
+// US-007, in the page: the call_request_* captures recorded so far (names and
+// keys only), and whether window.posthog.capture is the recorder now.
+export function pageCallRequestCaptures(origin, key, mark) {
+  if (window.top !== window || location.origin !== origin) return { onStaging: false };
+  const state = Object.prototype.hasOwnProperty.call(window, key) ? window[key] : null;
+  if (!state || !Array.isArray(state.events)) return { onStaging: true, installed: false, active: false, events: [], dropped: 0 };
+  let active = false;
+  try {
+    const posthog = window.posthog;
+    active = Boolean(posthog && typeof posthog.capture === 'function' && posthog.capture[mark] === true);
+  } catch (error) {
+    active = false;
+  }
+  return {
+    onStaging: true,
+    installed: true,
+    active,
+    events: state.events.map((event) => ({ name: String(event.name), keys: event.keys.map(String) })),
+    dropped: Number(state.dropped) || 0,
+  };
+}
 
 export function pageMessagesState(origin, key) {
   const probe = Object.prototype.hasOwnProperty.call(window, key) ? window[key] : null;
@@ -3348,6 +3620,9 @@ async function runForget(env, roles, report) {
 
 async function checkMessages(cdp, page, role, target, expectedConversationId, report, sensitive) {
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PROBE_SOURCE }, page.sessionId);
+  // US-007: before any page script, so no call_request_* capture from this
+  // run reaches PostHog, in every mode that opens signed-in /messages.
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CAPTURE_RECORDER_SOURCE }, page.sessionId);
   await navigate(cdp, page, messagesUrlFor(target));
 
   const read = (isDone) => pollPage(cdp, page, pageMessagesState, [STAGING_ORIGIN, PROBE_KEY], isDone, {
@@ -3737,9 +4012,12 @@ export function rowStateNote(value) {
 
 const ROW_STARTER_CHECKS = Object.freeze([
   CHECKS.readTimeSeedFound, CHECKS.rowShows, CHECKS.rowQuery, CHECKS.rowExpected(null),
-  CHECKS.rowSuggests, CHECKS.rowInTime, CHECKS.rowReadTime, CHECKS.rowPicker,
+  CHECKS.rowSuggests, CHECKS.rowInTime, CHECKS.rowReadTime, CHECKS.rowShownEvent, CHECKS.rowPicker,
 ]);
-const SUGGESTED_CHECKS = Object.freeze([CHECKS.suggestedSent, CHECKS.suggestedShows, CHECKS.suggestedCard]);
+const SUGGESTED_CHECKS = Object.freeze([CHECKS.suggestedSent, CHECKS.suggestedShows, CHECKS.suggestedCard, CHECKS.suggestedSentEvent]);
+
+// US-007: the page's recorded call_request_* captures, or null.
+const readCaptures = (cdp, page) => callInPage(cdp, page, pageCallRequestCaptures, [STAGING_ORIGIN, CAPTURE_RECORDER_KEY, CAPTURE_RECORDER_MARK]).catch(() => null);
 
 // US-004 e2e 1 and 2 on the Starter's page, and with `suggested` (the run's
 // state for --send-suggested-request) e2e 3: one send through the row.
@@ -3814,6 +4092,7 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
       total: posts.length,
       quiet: posts.length - before,
     }));
+    say({ ...evaluateRowShownEvent(await readCaptures(cdp, page), 'sent'), slot: CHECKS.rowShownEvent });
     // --send-suggested-request: the row offers nothing to send at that time.
     return notRun('not run: this Starter already has an open request at the agreed time');
   }
@@ -3838,6 +4117,8 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
   }));
 
   if (!suggests.ok) return notRun('not run: the row does not suggest the agreed time');
+  // US-007: after the quiet wait, the suggestion was counted once.
+  say(evaluateRowShownEvent(await readCaptures(cdp, page)));
   // Open the picker through the row's own button.
   let opened = false;
   if (surface === 'panel') opened = await evalInPanel(cdp, instrumentation, PANEL_OPEN_PICKER_SOURCE).catch(() => false);
@@ -3875,6 +4156,8 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
     (value) => Boolean(value && (value.ok !== true ? FINAL_READ_REASONS.includes(value.reason) : value.newest && Date.parse(value.newest.startUtc) === Date.parse(expected))),
     { pollMs: CARD_POLL_MS });
   say(withWait(evaluateSuggestedCard(card.value, expected), card.timedOut));
+  // US-007 e2e 1: the one send recorded exactly one call_request_sent.
+  say(evaluateSentEvent(await readCaptures(cdp, page)));
   return undefined;
 }
 
@@ -4053,12 +4336,28 @@ async function windowListenerCount(cdp, page, type) {
   }
 }
 
+const CARD_BUTTON_EVENT_CHECKS = Object.freeze([CHECKS.cardButtonsBookEvents, CHECKS.cardButtonsDeclineEvent]);
+
+// US-006 e2e 1 to 3 on the Brand's page, then (US-007) the PostHog captures
+// those presses recorded in the page: one per Book press, and one Decline
+// counted before its confirm. Never sent to PostHog.
+async function runCardButtons(cdp, page, selectedId, instrumentation, report, shots = null) {
+  const marks = { declineAsked: null };
+  await runCardButtonSteps(cdp, page, selectedId, instrumentation, report, shots, marks);
+  const captures = await readCaptures(cdp, page);
+  const buttons = await readCardButtons(cdp, page);
+  report(evaluateBookClickedEvents(captures, buttons));
+  report(evaluateDeclineClickedEvent(marks.declineAsked, captures, buttons));
+}
+
 // US-006 e2e 1 to 3 on the Brand's page. Presses the card's own buttons in
 // the TalkJS chat; never books, pays or sends: the chooser is closed again
 // without anything picked, and Decline is confirmed only in client mode,
 // where the adapter writes nothing. e2e 3 runs on a card whose booking has
 // closed; e2e 1 and 2 need an open card and say "not decided" without one.
-async function runCardButtons(cdp, page, selectedId, instrumentation, report, shots = null) {
+// `marks.declineAsked` gets the page's captures while the Decline dialog is
+// up, before the confirm.
+async function runCardButtonSteps(cdp, page, selectedId, instrumentation, report, shots, marks) {
   const done = new Set();
   const say = (result) => {
     done.add(result.slot || result.name);
@@ -4147,6 +4446,7 @@ async function runCardButtons(cdp, page, selectedId, instrumentation, report, sh
   if (!asked.value || !asked.value.snapshot || asked.value.snapshot.dialog !== 'decline') {
     return say(withWait(evaluateCardButtonsDecline(asked.value, null, beforeDecline, target.card.requestId), asked.timedOut));
   }
+  marks.declineAsked = await readCaptures(cdp, page);
   await shoot('decline-confirm', true);
   const confirm = await callInPage(cdp, page, pageDeclineConfirm, [STAGING_ORIGIN, DECLINE_CONFIRM_KEY]).catch(() => null);
   if (!confirm || confirm.ok !== true) return notRun(`the Decline confirm could not be pressed${confirm && confirm.reason ? ` (${reasonCode(confirm.reason)})` : ''}`);
@@ -4181,7 +4481,7 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       pending.add(CHECKS.brandNoRow);
       pending.add(CHECKS.brandNoReadTime);
     }
-    if (buttons && role === 'brand') for (const name of CARD_BUTTONS_CHECKS) pending.add(name);
+    if (buttons && role === 'brand') for (const name of [...CARD_BUTTONS_CHECKS, ...CARD_BUTTON_EVENT_CHECKS]) pending.add(name);
     if (card && role === 'starter') pending.add(CHECKS.testCardSent);
     if (card) pending.add(CHECKS.testCardShows(role));
     if (readTime && role === 'starter') {

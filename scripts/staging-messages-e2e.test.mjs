@@ -203,6 +203,23 @@ import {
   pageCloseChooser,
   pageDeclineConfirm,
 } from './staging-messages-e2e.mjs';
+import {
+  CALL_REQUEST_EVENTS,
+  CALL_REQUEST_EVENT_EXPECTED_KEYS,
+  CALL_REQUEST_EVENT_KEYS,
+  CALL_REQUEST_EVENT_PREFIX,
+  CAPTURE_RECORDER_KEY,
+  CAPTURE_RECORDER_MARK,
+  CAPTURE_RECORDER_SOURCE,
+  CAPTURE_RECORD_LIMIT,
+  capturesProblem,
+  evaluateBookClickedEvents,
+  evaluateDeclineClickedEvent,
+  evaluateRowShownEvent,
+  evaluateSentEvent,
+  installCaptureRecorder,
+  pageCallRequestCaptures,
+} from './staging-messages-e2e.mjs';
 import { createRequire } from 'node:module';
 
 // Obviously fake fixtures. None of these is a real account or token.
@@ -3876,4 +3893,231 @@ test('pageDeclineConfirm presses the card buttons\' own confirm once per page', 
     assert.deepEqual(off.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'off_staging' });
     assert.deepEqual(off.clicks, []);
   }
+});
+
+/* ------------------------------ PostHog captures (US-007) ------------------------------ */
+
+const CAPTURE_NOW = Date.parse('2026-12-15T21:45:00.000Z');
+const SHOWN = CALL_REQUEST_EVENTS.shown;
+const SENT = CALL_REQUEST_EVENTS.sent;
+const BOOK = CALL_REQUEST_EVENTS.book;
+const DECLINE = CALL_REQUEST_EVENTS.decline;
+const expectedKeys = (name) => [...CALL_REQUEST_EVENT_EXPECTED_KEYS[name]];
+
+// A staging page in a vm sandbox, with the recorder source run first, the
+// way Page.addScriptToEvaluateOnNewDocument runs it before the page.
+function recorderPage({ origin = STAGING_ORIGIN, inFrame = false } = {}) {
+  const host = new URL(origin).host;
+  const sandbox = {
+    location: { origin, host, hostname: host, pathname: '/messages' },
+    document: { addEventListener() {} },
+    addEventListener() {},
+    MutationObserver: function () {},
+    getComputedStyle: () => ({}),
+    setTimeout() {},
+    clearTimeout() {},
+    Error,
+    URL,
+  };
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(CAPTURE_RECORDER_SOURCE, sandbox);
+  return {
+    sandbox,
+    run: (source) => vm.runInContext(source, sandbox),
+    captures: () => plain(vm.runInContext(`(${pageCallRequestCaptures.toString()})`, sandbox)(STAGING_ORIGIN, CAPTURE_RECORDER_KEY, CAPTURE_RECORDER_MARK)),
+  };
+}
+
+// The PostHog head snippet's shape: window.posthog is an array whose stub
+// methods queue their calls, until the SDK replaces it with an instance.
+const SNIPPET = `
+  (function (e) {
+    window.posthog = e;
+    e._i = [];
+    e.init = function () {
+      var u = e;
+      ['capture', 'identify'].forEach(function (m) {
+        u[m] = function () { u.push([m].concat(Array.prototype.slice.call(arguments, 0))); };
+      });
+      e._i.push([].slice.call(arguments));
+    };
+  })(window.posthog || []);
+  posthog.init('phc_fixture', {});
+`;
+const SDK = `
+  class PostHog {
+    constructor() { this.sent = []; }
+    capture(name, props) { this.sent.push([name, props]); return { event: name }; }
+  }
+  window.posthog = new PostHog();
+`;
+
+test('US-007: the checker\'s event names and keys match the adapter\'s', () => {
+  assert.deepEqual(Object.values(CALL_REQUEST_EVENTS).sort(), Object.values(adapterModule.ANALYTICS_EVENTS).sort());
+  assert.deepEqual([...CALL_REQUEST_EVENT_KEYS], [...adapterModule.ANALYTICS_KEYS, 'platform']);
+  assert.ok(Object.values(CALL_REQUEST_EVENTS).every((name) => name.startsWith(CALL_REQUEST_EVENT_PREFIX)));
+  for (const [name, keys] of Object.entries(CALL_REQUEST_EVENT_EXPECTED_KEYS)) {
+    assert.ok(Object.values(CALL_REQUEST_EVENTS).includes(name), name);
+    assert.deepEqual([...keys], [...keys].sort(), name);
+    assert.ok(keys.every((key) => CALL_REQUEST_EVENT_KEYS.includes(key)), name);
+  }
+});
+
+test('US-007: every signed-in /messages page gets the capture recorder before it navigates', () => {
+  const source = readFileSync(new URL('./staging-messages-e2e.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf('async function checkMessages(');
+  const beforeNavigate = source.slice(start, source.indexOf('await navigate(', start));
+  assert.ok(beforeNavigate.includes('{ source: CAPTURE_RECORDER_SOURCE }'));
+});
+
+test('US-007: the recorder keeps call_request_* captures in the page and never forwards them, before and after the SDK loads', () => {
+  const page = recorderPage();
+  page.run(SNIPPET);
+  page.run(`posthog.capture('call_request_sent', { role: 'starter', call_types: ['free'], hours_until_call: 42 });`);
+  page.run(`window.posthog.capture('$pageview', { $current_url: 'https://the-starters-3-0.webflow.io/messages' });`);
+  // The stub queued the page view only.
+  assert.deepEqual(plain(page.run('window.posthog.filter(function (item) { return Array.isArray(item); })')), [
+    ['capture', '$pageview', { $current_url: 'https://the-starters-3-0.webflow.io/messages' }],
+  ]);
+  page.run(SDK);
+  const result = plain(page.run(`window.posthog.capture('$autocapture', { $event_type: 'click' })`));
+  assert.deepEqual(result, { event: '$autocapture' });
+  page.run(`window.posthog.capture('call_request_book_clicked', { status: 'open', role: 'brand' })`);
+  // The SDK instance got the autocapture only, with itself as this.
+  assert.deepEqual(plain(page.run('window.posthog.sent')), [['$autocapture', { $event_type: 'click' }]]);
+  const captures = page.captures();
+  assert.deepEqual(captures, {
+    onStaging: true,
+    installed: true,
+    active: true,
+    events: [
+      { name: 'call_request_sent', keys: ['call_types', 'hours_until_call', 'role'] },
+      { name: 'call_request_book_clicked', keys: ['role', 'status'] },
+    ],
+    dropped: 0,
+  });
+  // Names and keys only: no value is kept.
+  const record = JSON.stringify(captures);
+  for (const value of ['starter', 'brand', 'free', '42', 'open']) assert.equal(record.includes(value), false, value);
+  assert.equal(Object.keys(page.sandbox).includes(CAPTURE_RECORDER_KEY), false, 'not enumerable');
+  // A second install changes nothing.
+  page.run(CAPTURE_RECORDER_SOURCE);
+  page.run(`window.posthog.capture('call_request_cancelled', {})`);
+  assert.equal(page.captures().events.length, 3);
+});
+
+test('US-007: through the real posthog-track.js and the adapter\'s trackAction, the recorder sees the allowed keys and platform, and PostHog sees nothing', () => {
+  const page = recorderPage();
+  page.run(SNIPPET);
+  page.run(readFileSync(new URL('../utils/posthog-track.js', import.meta.url), 'utf8'));
+  const sent = adapterModule.trackAction(SENT, {
+    role: 'starter', callTypes: ['free'], status: 'open', source: 'ai', startUtc: '2026-12-17T16:00:00.000Z',
+    conversationId: CONVERSATION_ID, requestId: 'req-fixture', name: 'Fixture Brand',
+  }, { window: page.sandbox, now: () => CAPTURE_NOW });
+  assert.equal(sent, true);
+  const captures = page.captures();
+  assert.deepEqual(captures.events, [{ name: SENT, keys: expectedKeys(SENT) }]);
+  assert.deepEqual(plain(page.run('window.posthog.filter(function (item) { return Array.isArray(item); })')), []);
+  assert.deepEqual(evaluateSentEvent(captures), { ...pass(CHECKS.suggestedSentEvent), detail: 'keys call_types, hours_until_call, platform, role, source, status' });
+});
+
+test('US-007: the recorder caps what it keeps, and a page with no PostHog reads as not in place', () => {
+  const page = recorderPage();
+  assert.equal(page.captures().active, false);
+  page.run(SDK);
+  page.run(`for (var i = 0; i < ${CAPTURE_RECORD_LIMIT + 3}; i += 1) window.posthog.capture('call_request_suggestion_shown', { role: 'starter' })`);
+  const captures = page.captures();
+  assert.equal(captures.events.length, CAPTURE_RECORD_LIMIT);
+  assert.equal(captures.dropped, 3);
+  assert.equal(capturesProblem(captures), 'the capture recorder dropped 3 capture(s)');
+});
+
+test('US-007: off the staging top frame the recorder installs nothing and reads report off staging', () => {
+  for (const options of [{ origin: 'https://thestarters.com' }, { inFrame: true }]) {
+    const page = recorderPage(options);
+    assert.equal(Object.prototype.hasOwnProperty.call(page.sandbox, CAPTURE_RECORDER_KEY), false);
+    page.run(SDK);
+    assert.equal(Object.getOwnPropertyDescriptor(page.sandbox, 'posthog').value !== undefined, true, 'a plain property');
+    page.run(`window.posthog.capture('call_request_sent', {})`);
+    assert.deepEqual(plain(page.run('window.posthog.sent')), [['call_request_sent', {}]]);
+    assert.deepEqual(page.captures(), { onStaging: false });
+  }
+});
+
+test('US-007: capturesProblem says why captures cannot be judged', () => {
+  const ok = { onStaging: true, installed: true, active: true, events: [], dropped: 0 };
+  assert.equal(capturesProblem(ok), '');
+  assert.equal(capturesProblem(null), 'the page\'s captures could not be read');
+  assert.equal(capturesProblem({ onStaging: false }), 'the page\'s captures could not be read');
+  assert.equal(capturesProblem({ ...ok, installed: false }), 'the capture recorder is not in the page');
+  assert.equal(capturesProblem({ ...ok, active: false }), 'the capture recorder is not on window.posthog.capture (PostHog missing from the page?)');
+  assert.equal(capturesProblem({ ...ok, events: null }), 'the page\'s captures could not be read');
+});
+
+const capturesOf = (...events) => ({ onStaging: true, installed: true, active: true, events, dropped: 0 });
+
+test('US-007: the row run wants one call_request_suggestion_shown with exactly its keys, and none with Request sent', () => {
+  const name = CHECKS.rowShownEvent;
+  const shown = { name: SHOWN, keys: expectedKeys(SHOWN) };
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown)), { ...pass(name), detail: 'keys hours_until_call, platform, role, source' });
+  assert.deepEqual(evaluateRowShownEvent(capturesOf()), fail(name, 'recorded 0 time(s)'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown, shown)), fail(name, 'recorded 2 time(s)'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown, { name: CALL_REQUEST_EVENTS.dismissed, keys: [] }, { name: 'call_request_made_up', keys: [] })),
+    fail(name, 'the page also recorded [other], call_request_suggestion_dismissed'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: [...expectedKeys(SHOWN), 'email', 'Fixture Name', 'x@example.com'] })),
+    fail(name, 'keys outside the allowlist: [other], email'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: ['hours_until_call', 'platform', 'role'] })), fail(name, 'missing source'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: [...expectedKeys(SHOWN), 'status'] })), fail(name, 'unexpected status'));
+  assert.deepEqual(evaluateRowShownEvent(null), fail(name, 'the page\'s captures could not be read'));
+
+  const none = CHECKS.rowNoShownEvent;
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(), 'sent'), pass(none));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown), 'sent'), fail(none, 'recorded 1 time(s)'));
+  assert.deepEqual(evaluateRowShownEvent({ onStaging: true, installed: false }, 'sent'), fail(none, 'the capture recorder is not in the page'));
+});
+
+test('US-007 e2e 1: the send run wants exactly one call_request_sent with exactly its keys', () => {
+  const name = CHECKS.suggestedSentEvent;
+  const shown = { name: SHOWN, keys: expectedKeys(SHOWN) };
+  const sent = { name: SENT, keys: expectedKeys(SENT) };
+  assert.deepEqual(evaluateSentEvent(capturesOf(shown, sent)), { ...pass(name), detail: 'keys call_types, hours_until_call, platform, role, source, status' });
+  assert.deepEqual(evaluateSentEvent(capturesOf(shown)), fail(name, 'recorded 0 time(s)'));
+  assert.deepEqual(evaluateSentEvent(capturesOf(shown, sent, sent)), fail(name, 'recorded 2 time(s)'));
+  assert.deepEqual(evaluateSentEvent(capturesOf(sent, { name: CALL_REQUEST_EVENTS.cancelled, keys: [] })), fail(name, 'the page also recorded call_request_cancelled'));
+  assert.deepEqual(evaluateSentEvent(capturesOf({ name: SENT, keys: [...expectedKeys(SENT), 'conversation_id'] })), fail(name, 'keys outside the allowlist: conversation_id'));
+  assert.deepEqual(evaluateSentEvent(capturesOf({ name: SENT, keys: ['platform', 'role'] })), fail(name, 'missing call_types, hours_until_call, source, status'));
+  assert.deepEqual(evaluateSentEvent({ ...capturesOf(sent), active: false }), fail(name, 'the capture recorder is not on window.posthog.capture (PostHog missing from the page?)'));
+});
+
+const buttonsWith = (book, decline) => ({ snapshot: { counts: { book, decline } } });
+
+test('US-007: the card-buttons run wants one call_request_book_clicked per Book press the buttons counted', () => {
+  const name = CHECKS.cardButtonsBookEvents;
+  const book = { name: BOOK, keys: expectedKeys(BOOK) };
+  const decline = { name: DECLINE, keys: expectedKeys(DECLINE) };
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, book, decline), buttonsWith(2, 1)),
+    { ...pass(name), detail: '2 press(es); keys call_types, hours_until_call, platform, role, status' });
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book), buttonsWith(2, 0)), fail(name, 'recorded 1 time(s) for 2 press(es)'));
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, { name: SHOWN, keys: [] }), buttonsWith(1, 0)), fail(name, 'the page also recorded call_request_suggestion_shown'));
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf({ name: BOOK, keys: [...expectedKeys(BOOK), 'source'] }), buttonsWith(1, 0)), fail(name, 'unexpected source'));
+  for (const buttons of [null, {}, { snapshot: null }, buttonsWith(0, 1)]) {
+    assert.deepEqual(evaluateBookClickedEvents(capturesOf(book), buttons), fail(name, 'not run: Book this call was not pressed'));
+  }
+});
+
+test('US-007: the card-buttons run wants one call_request_decline_clicked by the time the dialog asks, and none added by the confirm', () => {
+  const name = CHECKS.cardButtonsDeclineEvent;
+  const book = { name: BOOK, keys: expectedKeys(BOOK) };
+  const decline = { name: DECLINE, keys: expectedKeys(DECLINE) };
+  const asked = capturesOf(book, decline);
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, decline), buttonsWith(1, 1)),
+    { ...pass(name), detail: 'keys call_types, hours_until_call, platform, role, status' });
+  assert.deepEqual(evaluateDeclineClickedEvent(capturesOf(book), capturesOf(book, decline), buttonsWith(1, 1)), fail(name, 'recorded 0 time(s) for 1 press(es) before the confirm'));
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, decline, decline), buttonsWith(1, 1)), fail(name, 'recorded 2 time(s) after the confirm'));
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, null, buttonsWith(1, 1)), fail(name, 'the page\'s captures could not be read'));
+  assert.deepEqual(evaluateDeclineClickedEvent({ onStaging: true, installed: false }, capturesOf(decline), buttonsWith(1, 1)), fail(name, 'before the confirm: the capture recorder is not in the page'));
+  assert.deepEqual(evaluateDeclineClickedEvent(null, capturesOf(decline), buttonsWith(1, 1)), fail(name, 'not run: the captures were not read while the Decline dialog asked'));
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(decline), buttonsWith(1, 0)), fail(name, 'not run: Decline was not pressed'));
 });
