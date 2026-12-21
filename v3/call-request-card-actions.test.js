@@ -5,7 +5,7 @@ const path = require('node:path')
 const actions = require('./call-request-card-actions')
 const adapterApi = require('./call-request-adapter')
 
-const { createController, install, hostAllowed, ACTIONS, TEXT, X_ICON, NOTE_ATTRIBUTE, DIALOG_ATTRIBUTE, CONFIRM_ATTRIBUTE, LAYER_ATTRIBUTE, NOTE_MS } = actions
+const { createController, install, hostAllowed, ACTIONS, TEXT, X_ICON, NOTE_ATTRIBUTE, DIALOG_ATTRIBUTE, CONFIRM_ATTRIBUTE, LAYER_ATTRIBUTE, NOTE_MS, NOTE_TOP_PX } = actions
 
 const STAGING = 'the-starters-3-0.webflow.io'
 const NOW = Date.parse('2026-12-15T21:45:00.000Z')
@@ -542,6 +542,43 @@ test('the look uses the Figma tokens: 30 px OK, 46 px Decline (42 on a phone), t
   assert.ok(css.includes('url("data:image/svg+xml,' + encodeURIComponent(X_ICON) + '")'))
   assert.equal(X_ICON, fs.readFileSync(path.join(__dirname, '..', 'assets', 'call-request-row', 'x20.svg'), 'utf8'))
   assert.equal(css.includes('<'), false)
+})
+
+// The body of one CSS rule, by its exact selector.
+function cssRule(css, selector) {
+  const start = css.indexOf(selector + '{')
+  assert.ok(start >= 0, 'no rule for ' + selector)
+  return css.slice(start + selector.length + 1, css.indexOf('}', start))
+}
+
+test('a note sits at the top of the chat, under the TalkJS header and centred in the chat column, never at the bottom over the newest card', async () => {
+  const L = '[' + LAYER_ATTRIBUTE + ']'
+  // The staging chat header is 84 px tall; the note goes 16 px under it.
+  assert.equal(NOTE_TOP_PX, 84 + 16)
+  for (const width of [1128, 645, 400]) {
+    const p = page({ width })
+    await p.press('book', card({ status: 'expired' }))
+    assert.equal(p.note(), adapterApi.REASONS.not_open, String(width))
+    const node = p.container.querySelector('[' + NOTE_ATTRIBUTE + ']')
+    assert.equal(node.getAttribute('role'), 'status')
+    assert.equal(node.getAttribute('aria-live'), 'polite')
+    assert.equal(p.container.querySelector('[' + LAYER_ATTRIBUTE + ']').classList.contains('cra-narrow'), width < 645, String(width))
+    const css = p.doc.head.children[0].textContent
+    const note = cssRule(css, L + ' .cra-note')
+    // Anchored to the top, never to the bottom where the newest card's
+    // Book this call and Decline buttons are.
+    assert.ok(note.startsWith('position:absolute;top:' + NOTE_TOP_PX + 'px;'), note)
+    assert.equal(/(^|;)bottom:/.test(note), false)
+    // Centred in the chat column (the theme's right 70% from 645 px up):
+    // 35% from the right, less half of the 384 px box.
+    assert.ok(note.includes(';right:max(16px,calc(35% - 192px));width:384px;max-width:calc(100% - 32px);'))
+    // The look is unchanged.
+    assert.ok(note.includes('display:flex;align-items:center;gap:12px;padding:14px 16px;background:#fff;border:1px solid #EEE;border-radius:4px;box-shadow:0 2px 3px rgba(30,33,30,.06),0 16px 20px rgba(30,33,30,.14);pointer-events:auto'))
+    assert.equal(cssRule(css, L + ' .cra-note-text'), 'flex:1 1 auto;min-width:0;font-size:14px;line-height:1.7;color:#1E211E')
+    // One column keeps the top and spans the pane with 12 px sides; the
+    // text shrinks and wraps (min-width:0), so nothing overflows.
+    assert.equal(cssRule(css, L + '.cra-narrow .cra-note'), 'left:12px;right:12px;width:auto;max-width:none')
+  }
 })
 
 /* ------------------------------ lifecycle and hosts ------------------------------ */

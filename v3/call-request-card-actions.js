@@ -44,6 +44,13 @@
   const NOTE_MS = 12000
   // The 3.0 theme shows the list and the chat side by side from 645 px up.
   const TWO_COLUMN_MIN_WIDTH = 645
+  // The TalkJS chat header is 84 px tall (ChatHeader.template: 5.25rem,
+  // border box, at every width), measured on staging in the 2026-12-18
+  // capture of #talkjs-container: its 2 px bottom border is rows 82-83. A
+  // note sits 16 px under it, clear of the conversation name and away from
+  // the newest card's buttons at the bottom of the chat.
+  const CHAT_HEADER_PX = 84
+  const NOTE_TOP_PX = CHAT_HEADER_PX + 16
   const LOG_PREFIX = '[call-request-card-actions]'
   // Reasons that mean "this click was not for this viewer, or not a card":
   // nothing is shown.
@@ -64,14 +71,17 @@
   const SHADOW = 'box-shadow:0 2px 3px rgba(30,33,30,.06),0 16px 20px rgba(30,33,30,.14)'
   // The Figma look the row and picker use on staging: black-olive #1E211E,
   // olive #434B43, silver #EEE; 30 px small buttons and 46 px primary ones
-  // with their 1.25 px border inside. Boxes sit centred in the chat column
-  // (about the right 62% of a two-column inbox); one column gets a bottom
-  // sheet over a dark scrim, as the Figma phone frames do.
+  // with their 1.25 px border inside. A note sits at the top of the chat
+  // column, just under the TalkJS header, centred in it (the theme gives
+  // the chat the right 70% of a two-column inbox), so it never covers the
+  // newest card. The Decline dialog keeps its place on the right of the
+  // chat (about the right 62%); one column gets a bottom sheet over a dark
+  // scrim, as the Figma phone frames do.
   const CSS =
     L + '{position:absolute;inset:0;pointer-events:none;z-index:6;font-family:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;font-size:14px;line-height:1.7;letter-spacing:0;color:#1E211E}' +
     L + ' *{box-sizing:border-box}' +
     L + ' button{font:inherit;margin:0;cursor:pointer}' +
-    L + ' .cra-note{position:absolute;right:max(16px,calc(31% - 192px));bottom:112px;width:384px;max-width:calc(100% - 32px);display:flex;align-items:center;gap:12px;padding:14px 16px;background:#fff;border:1px solid #EEE;border-radius:4px;' + SHADOW + ';pointer-events:auto}' +
+    L + ' .cra-note{position:absolute;top:' + NOTE_TOP_PX + 'px;right:max(16px,calc(35% - 192px));width:384px;max-width:calc(100% - 32px);display:flex;align-items:center;gap:12px;padding:14px 16px;background:#fff;border:1px solid #EEE;border-radius:4px;' + SHADOW + ';pointer-events:auto}' +
     L + ' .cra-note-text{flex:1 1 auto;min-width:0;font-size:14px;line-height:1.7;color:#1E211E}' +
     L + ' .cra-small{flex:none;display:inline-flex;align-items:center;justify-content:center;height:30px;padding:0 10.75px;border:1.25px solid #1E211E;border-radius:4px;background:transparent;color:#1E211E;font-size:13px;font-weight:500;line-height:.9;white-space:nowrap}' +
     L + ' .cra-small:hover{background:#1E211E;color:#fff}' +
@@ -502,6 +512,7 @@
     DIALOG_ATTRIBUTE,
     CONFIRM_ATTRIBUTE,
     NOTE_MS,
+    NOTE_TOP_PX,
   })
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api
