@@ -208,8 +208,12 @@ import {
   CALL_REQUEST_EVENT_EXPECTED_KEYS,
   CALL_REQUEST_EVENT_KEYS,
   CALL_REQUEST_EVENT_PREFIX,
+  CALL_REQUEST_EVENT_ROLES,
+  CALL_REQUEST_EVENT_VALUES,
+  CALL_REQUEST_MAX_HOURS,
   CAPTURE_RECORDER_KEY,
   CAPTURE_RECORDER_MARK,
+  CAPTURE_RECORDER_RULES,
   CAPTURE_RECORDER_SOURCE,
   CAPTURE_RECORD_LIMIT,
   capturesProblem,
@@ -3965,6 +3969,27 @@ test('US-007: the checker\'s event names and keys match the adapter\'s', () => {
   }
 });
 
+test('US-007: the values the recorder allows are the ones the adapter\'s analyticsProps keeps', () => {
+  const props = (details) => adapterModule.analyticsProps(details, CAPTURE_NOW);
+  // Every event has the role of the side that sends it.
+  assert.deepEqual(Object.keys(CALL_REQUEST_EVENT_ROLES).sort(), Object.values(CALL_REQUEST_EVENTS).sort());
+  assert.deepEqual([...new Set(Object.values(CALL_REQUEST_EVENT_ROLES))].sort(), ['brand', 'starter']);
+  for (const role of ['starter', 'brand']) assert.equal(props({ role }).role, role);
+  assert.deepEqual(props({ role: 'admin' }), {});
+  // Statuses, sources and call types: the same sets, in the adapter's order.
+  assert.deepEqual([...CALL_REQUEST_EVENT_VALUES.status], [...adapterModule.STATUSES]);
+  for (const source of CALL_REQUEST_EVENT_VALUES.source) assert.equal(props({ source }).source, source);
+  assert.deepEqual(props({ source: 'gpt' }), {});
+  const lists = CALL_REQUEST_EVENT_VALUES.call_types.map((list) => [...list]);
+  assert.deepEqual(lists, [['free'], ['paid'], ['free', 'paid']]);
+  for (const list of [['free'], ['paid'], ['paid', 'free'], 'free,paid']) {
+    assert.ok(lists.some((allowed) => JSON.stringify(allowed) === JSON.stringify(props({ callTypes: list }).call_types)), String(list));
+  }
+  assert.equal(CALL_REQUEST_MAX_HOURS, adapterModule.MAX_HOURS_UNTIL_CALL);
+  assert.deepEqual(CAPTURE_RECORDER_RULES, { roles: CALL_REQUEST_EVENT_ROLES, values: CALL_REQUEST_EVENT_VALUES, maxHours: CALL_REQUEST_MAX_HOURS });
+  assert.deepEqual([...CALL_REQUEST_EVENT_VALUES.platform], ['v3']);
+});
+
 test('US-007: every signed-in /messages page gets the capture recorder before it navigates', () => {
   const source = readFileSync(new URL('./staging-messages-e2e.mjs', import.meta.url), 'utf8');
   const start = source.indexOf('async function checkMessages(');
@@ -3993,8 +4018,8 @@ test('US-007: the recorder keeps call_request_* captures in the page and never f
     installed: true,
     active: true,
     events: [
-      { name: 'call_request_sent', keys: ['call_types', 'hours_until_call', 'role'] },
-      { name: 'call_request_book_clicked', keys: ['role', 'status'] },
+      { name: 'call_request_sent', keys: ['call_types', 'hours_until_call', 'role'], bad: [] },
+      { name: 'call_request_book_clicked', keys: ['role', 'status'], bad: [] },
     ],
     dropped: 0,
   });
@@ -4018,9 +4043,59 @@ test('US-007: through the real posthog-track.js and the adapter\'s trackAction, 
   }, { window: page.sandbox, now: () => CAPTURE_NOW });
   assert.equal(sent, true);
   const captures = page.captures();
-  assert.deepEqual(captures.events, [{ name: SENT, keys: expectedKeys(SENT) }]);
+  // Every value, platform included, is one it may be.
+  assert.deepEqual(captures.events, [{ name: SENT, keys: expectedKeys(SENT), bad: [] }]);
   assert.deepEqual(plain(page.run('window.posthog.filter(function (item) { return Array.isArray(item); })')), []);
   assert.deepEqual(evaluateSentEvent(captures), { ...pass(CHECKS.suggestedSentEvent), detail: 'keys call_types, hours_until_call, platform, role, source, status' });
+});
+
+test('US-007: the recorder names the keys whose value is not allowed, never the value, and the checks fail on them', () => {
+  const page = recorderPage();
+  page.run(SDK);
+  const capture = (name, props) => page.run(`window.posthog.capture(${JSON.stringify(name)}, ${JSON.stringify(props)})`);
+  const good = { platform: 'v3', role: 'starter', call_types: ['free', 'paid'], status: 'open', source: 'ai', hours_until_call: 0 };
+  capture(SENT, good);
+  capture(SENT, { ...good, call_types: ['paid'], status: 'booked', source: 'text', hours_until_call: CALL_REQUEST_MAX_HOURS });
+  // Values that look like ours but are not: a member id as the role, the
+  // other side's role, a time of day as hours, a list written as one item,
+  // the wrong order, a status, source and platform that do not exist.
+  capture(SENT, {
+    platform: 'v9', role: 'mem_sb_fixture000000000000', call_types: ['free,paid'], status: 'pending', source: 'gpt', hours_until_call: 17.5,
+  });
+  capture(SENT, { ...good, role: 'brand', call_types: ['paid', 'free'], hours_until_call: -1 });
+  capture(SENT, { ...good, call_types: 'free', hours_until_call: CALL_REQUEST_MAX_HOURS + 1 });
+  capture(SENT, { ...good, hours_until_call: '42' });
+  // The Brand's press carries role brand; starter there is not allowed.
+  capture(BOOK, { platform: 'v3', role: 'brand', call_types: ['free'], status: 'expired', hours_until_call: 3 });
+  capture(BOOK, { platform: 'v3', role: 'starter', call_types: ['free'], status: 'expired', hours_until_call: 3 });
+  // A key outside the allowlist is left to the key check.
+  capture(SENT, { ...good, email: 'x@example.com' });
+  const captures = page.captures();
+  assert.deepEqual(captures.events.map((event) => event.bad), [
+    [],
+    [],
+    ['call_types', 'hours_until_call', 'platform', 'role', 'source', 'status'],
+    ['call_types', 'hours_until_call', 'role'],
+    ['call_types', 'hours_until_call'],
+    ['hours_until_call'],
+    [],
+    ['role'],
+    [],
+  ]);
+  const record = JSON.stringify(captures);
+  for (const value of ['mem_sb_fixture', 'v9', 'pending', 'gpt', '17.5', 'free,paid', 'x@example.com', 'starter', 'open']) {
+    assert.equal(record.includes(value), false, value);
+  }
+  // The send check fails on a value the recorder flagged.
+  const one = (event) => ({ ...captures, events: [event] });
+  assert.deepEqual(evaluateSentEvent(one(captures.events[0])), { ...pass(CHECKS.suggestedSentEvent), detail: 'keys call_types, hours_until_call, platform, role, source, status' });
+  assert.deepEqual(evaluateSentEvent(one(captures.events[2])),
+    fail(CHECKS.suggestedSentEvent, 'values outside the allowlist for call_types, hours_until_call, platform, role, source, status'));
+  assert.deepEqual(evaluateSentEvent(one(captures.events[5])), fail(CHECKS.suggestedSentEvent, 'values outside the allowlist for hours_until_call'));
+  assert.deepEqual(evaluateSentEvent(one(captures.events[8])), fail(CHECKS.suggestedSentEvent, 'keys outside the allowlist: email'));
+  // A capture the recorder did not check fails too.
+  assert.deepEqual(evaluateSentEvent(one({ name: SENT, keys: expectedKeys(SENT), bad: null })), fail(CHECKS.suggestedSentEvent, 'the recorder did not check the values'));
+  assert.deepEqual(evaluateSentEvent(one({ name: SENT, keys: expectedKeys(SENT) })), fail(CHECKS.suggestedSentEvent, 'the recorder did not check the values'));
 });
 
 test('US-007: the recorder caps what it keeps, and a page with no PostHog reads as not in place', () => {
@@ -4058,36 +4133,43 @@ test('US-007: capturesProblem says why captures cannot be judged', () => {
 
 const capturesOf = (...events) => ({ onStaging: true, installed: true, active: true, events, dropped: 0 });
 
-test('US-007: the row run wants one call_request_suggestion_shown with exactly its keys, and none with Request sent', () => {
+test('US-007: the row run wants one call_request_suggestion_shown with exactly its keys and allowed values, and no event with Request sent', () => {
   const name = CHECKS.rowShownEvent;
-  const shown = { name: SHOWN, keys: expectedKeys(SHOWN) };
+  const shown = { name: SHOWN, keys: expectedKeys(SHOWN), bad: [] };
   assert.deepEqual(evaluateRowShownEvent(capturesOf(shown)), { ...pass(name), detail: 'keys hours_until_call, platform, role, source' });
   assert.deepEqual(evaluateRowShownEvent(capturesOf()), fail(name, 'recorded 0 time(s)'));
   assert.deepEqual(evaluateRowShownEvent(capturesOf(shown, shown)), fail(name, 'recorded 2 time(s)'));
-  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown, { name: CALL_REQUEST_EVENTS.dismissed, keys: [] }, { name: 'call_request_made_up', keys: [] })),
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown, { name: CALL_REQUEST_EVENTS.dismissed, keys: [], bad: [] }, { name: 'call_request_made_up', keys: [], bad: [] })),
     fail(name, 'the page also recorded [other], call_request_suggestion_dismissed'));
-  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: [...expectedKeys(SHOWN), 'email', 'Fixture Name', 'x@example.com'] })),
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: [...expectedKeys(SHOWN), 'email', 'Fixture Name', 'x@example.com'], bad: [] })),
     fail(name, 'keys outside the allowlist: [other], email'));
-  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: ['hours_until_call', 'platform', 'role'] })), fail(name, 'missing source'));
-  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: [...expectedKeys(SHOWN), 'status'] })), fail(name, 'unexpected status'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: ['hours_until_call', 'platform', 'role'], bad: [] })), fail(name, 'missing source'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: [...expectedKeys(SHOWN), 'status'], bad: [] })), fail(name, 'unexpected status'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: expectedKeys(SHOWN), bad: ['role', 'source'] })),
+    fail(name, 'values outside the allowlist for role, source'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: expectedKeys(SHOWN) })), fail(name, 'the recorder did not check the values'));
   assert.deepEqual(evaluateRowShownEvent(null), fail(name, 'the page\'s captures could not be read'));
 
   const none = CHECKS.rowNoShownEvent;
   assert.deepEqual(evaluateRowShownEvent(capturesOf(), 'sent'), pass(none));
-  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown), 'sent'), fail(none, 'recorded 1 time(s)'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown), 'sent'), fail(none, 'recorded call_request_suggestion_shown'));
+  // Nothing was pressed, so any call request event is one too many.
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SENT, keys: [], bad: [] }, { name: CALL_REQUEST_EVENTS.cancelled, keys: [], bad: [] }, { name: 'call_request_made_up', keys: [], bad: [] }), 'sent'),
+    fail(none, 'recorded [other], call_request_cancelled, call_request_sent'));
   assert.deepEqual(evaluateRowShownEvent({ onStaging: true, installed: false }, 'sent'), fail(none, 'the capture recorder is not in the page'));
 });
 
-test('US-007 e2e 1: the send run wants exactly one call_request_sent with exactly its keys', () => {
+test('US-007 e2e 1: the send run wants exactly one call_request_sent with exactly its keys and allowed values', () => {
   const name = CHECKS.suggestedSentEvent;
-  const shown = { name: SHOWN, keys: expectedKeys(SHOWN) };
-  const sent = { name: SENT, keys: expectedKeys(SENT) };
+  const shown = { name: SHOWN, keys: expectedKeys(SHOWN), bad: [] };
+  const sent = { name: SENT, keys: expectedKeys(SENT), bad: [] };
   assert.deepEqual(evaluateSentEvent(capturesOf(shown, sent)), { ...pass(name), detail: 'keys call_types, hours_until_call, platform, role, source, status' });
   assert.deepEqual(evaluateSentEvent(capturesOf(shown)), fail(name, 'recorded 0 time(s)'));
   assert.deepEqual(evaluateSentEvent(capturesOf(shown, sent, sent)), fail(name, 'recorded 2 time(s)'));
-  assert.deepEqual(evaluateSentEvent(capturesOf(sent, { name: CALL_REQUEST_EVENTS.cancelled, keys: [] })), fail(name, 'the page also recorded call_request_cancelled'));
-  assert.deepEqual(evaluateSentEvent(capturesOf({ name: SENT, keys: [...expectedKeys(SENT), 'conversation_id'] })), fail(name, 'keys outside the allowlist: conversation_id'));
-  assert.deepEqual(evaluateSentEvent(capturesOf({ name: SENT, keys: ['platform', 'role'] })), fail(name, 'missing call_types, hours_until_call, source, status'));
+  assert.deepEqual(evaluateSentEvent(capturesOf(sent, { name: CALL_REQUEST_EVENTS.cancelled, keys: [], bad: [] })), fail(name, 'the page also recorded call_request_cancelled'));
+  assert.deepEqual(evaluateSentEvent(capturesOf({ name: SENT, keys: [...expectedKeys(SENT), 'conversation_id'], bad: [] })), fail(name, 'keys outside the allowlist: conversation_id'));
+  assert.deepEqual(evaluateSentEvent(capturesOf({ name: SENT, keys: ['platform', 'role'], bad: [] })), fail(name, 'missing call_types, hours_until_call, source, status'));
+  assert.deepEqual(evaluateSentEvent(capturesOf({ ...sent, bad: ['hours_until_call'] })), fail(name, 'values outside the allowlist for hours_until_call'));
   assert.deepEqual(evaluateSentEvent({ ...capturesOf(sent), active: false }), fail(name, 'the capture recorder is not on window.posthog.capture (PostHog missing from the page?)'));
 });
 
@@ -4095,13 +4177,15 @@ const buttonsWith = (book, decline) => ({ snapshot: { counts: { book, decline } 
 
 test('US-007: the card-buttons run wants one call_request_book_clicked per Book press the buttons counted', () => {
   const name = CHECKS.cardButtonsBookEvents;
-  const book = { name: BOOK, keys: expectedKeys(BOOK) };
-  const decline = { name: DECLINE, keys: expectedKeys(DECLINE) };
+  const book = { name: BOOK, keys: expectedKeys(BOOK), bad: [] };
+  const decline = { name: DECLINE, keys: expectedKeys(DECLINE), bad: [] };
   assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, book, decline), buttonsWith(2, 1)),
     { ...pass(name), detail: '2 press(es); keys call_types, hours_until_call, platform, role, status' });
   assert.deepEqual(evaluateBookClickedEvents(capturesOf(book), buttonsWith(2, 0)), fail(name, 'recorded 1 time(s) for 2 press(es)'));
-  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, { name: SHOWN, keys: [] }), buttonsWith(1, 0)), fail(name, 'the page also recorded call_request_suggestion_shown'));
-  assert.deepEqual(evaluateBookClickedEvents(capturesOf({ name: BOOK, keys: [...expectedKeys(BOOK), 'source'] }), buttonsWith(1, 0)), fail(name, 'unexpected source'));
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, { name: SHOWN, keys: [], bad: [] }), buttonsWith(1, 0)), fail(name, 'the page also recorded call_request_suggestion_shown'));
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf({ name: BOOK, keys: [...expectedKeys(BOOK), 'source'], bad: [] }), buttonsWith(1, 0)), fail(name, 'unexpected source'));
+  // The second press's role is not the Brand's.
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, { ...book, bad: ['role'] }), buttonsWith(2, 0)), fail(name, 'values outside the allowlist for role'));
   for (const buttons of [null, {}, { snapshot: null }, buttonsWith(0, 1)]) {
     assert.deepEqual(evaluateBookClickedEvents(capturesOf(book), buttons), fail(name, 'not run: Book this call was not pressed'));
   }
@@ -4109,11 +4193,14 @@ test('US-007: the card-buttons run wants one call_request_book_clicked per Book 
 
 test('US-007: the card-buttons run wants one call_request_decline_clicked by the time the dialog asks, and none added by the confirm', () => {
   const name = CHECKS.cardButtonsDeclineEvent;
-  const book = { name: BOOK, keys: expectedKeys(BOOK) };
-  const decline = { name: DECLINE, keys: expectedKeys(DECLINE) };
+  const book = { name: BOOK, keys: expectedKeys(BOOK), bad: [] };
+  const decline = { name: DECLINE, keys: expectedKeys(DECLINE), bad: [] };
   const asked = capturesOf(book, decline);
   assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, decline), buttonsWith(1, 1)),
     { ...pass(name), detail: 'keys call_types, hours_until_call, platform, role, status' });
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, decline, { name: SENT, keys: [], bad: [] }), buttonsWith(1, 1)),
+    fail(name, 'the page also recorded call_request_sent'));
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, { ...decline, bad: ['status'] }), buttonsWith(1, 1)), fail(name, 'values outside the allowlist for status'));
   assert.deepEqual(evaluateDeclineClickedEvent(capturesOf(book), capturesOf(book, decline), buttonsWith(1, 1)), fail(name, 'recorded 0 time(s) for 1 press(es) before the confirm'));
   assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, decline, decline), buttonsWith(1, 1)), fail(name, 'recorded 2 time(s) after the confirm'));
   assert.deepEqual(evaluateDeclineClickedEvent(asked, null, buttonsWith(1, 1)), fail(name, 'the page\'s captures could not be read'));

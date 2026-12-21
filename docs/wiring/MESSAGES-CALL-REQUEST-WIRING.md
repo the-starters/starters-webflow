@@ -242,8 +242,9 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 
 The same way, every signed-in `/messages` page also gets the PostHog capture
 recorder (US-007): it wraps `window.posthog.capture`, keeps `call_request_*`
-captures in the page as names and property keys only, and never forwards
-them. See [PostHog events](#posthog-events).
+captures in the page as names, property keys and the keys whose value is
+not allowed (never a value), and never forwards them. See
+[PostHog events](#posthog-events).
 
 ### Modes
 
@@ -1314,6 +1315,12 @@ requests, and what Brands do with the card. Staging only: they live in
 files `v3/messages.js` loads only on the exact staging host and localhost,
 and `trackAction` refuses every other host as well.
 
+`trackAction` reuses client mode's exact host list (`clientModeAllowed`).
+When call requests go live on thestarters.com, the events stay off there
+until that check is split from client mode on purpose: adding the live
+host to `CLIENT_MODE_HOSTS` would also let client mode post cards as the
+member there.
+
 ### The events
 
 | Event | Fires | Properties |
@@ -1347,6 +1354,13 @@ one it may be; anything else a caller passes is dropped.
 names, emails, member, conversation, request or message ids, message text,
 timezones, start times or times of day.
 
+The PostHog SDK still adds its own `$` properties to every capture, these
+included, the same as for the page's `$pageview`: `$current_url` keeps the
+page's query, so on a `/messages?with=<member id>` or
+`?conversation=<id>` deep link that id reaches PostHog with these events
+too, unless the site's PostHog setup strips the query. Changing that is a
+site-wide PostHog setting, outside these six events.
+
 Each event goes after the action's own work, inside a try/catch. A
 tracker that is missing or throws changes nothing about the action; the
 row and the buttons then warn `tracking failed` on the staging console
@@ -1361,21 +1375,28 @@ gives the call's start to within an hour.
 
 Every signed-in `/messages` page the staging checker opens, in every mode,
 wraps `window.posthog.capture` before any page script runs. Captures whose
-name starts `call_request_` are kept in the page as their name and sorted
-property keys, never a value, and are not forwarded, so a check run never
-reaches PostHog. Every other capture goes through unchanged. The checks
-print names and keys only:
+name starts `call_request_` are kept in the page as their name, their
+sorted property keys and the sorted keys whose value is not one it may be
+(checked in the page; the value itself is never kept), and are not
+forwarded, so a check run never reaches PostHog. Every other capture goes
+through unchanged. The checks print names and keys only:
 
 | Run | Check |
 | --- | --- |
-| `--call-request-row` | `starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys only` (after the 6 s quiet wait, nothing else recorded on the Starter's page); with Request sent instead, `starter: no call_request_suggestion_shown recorded while the row shows Request sent` |
-| `--send-suggested-request` (owner's go only) | `starter: exactly one call_request_sent recorded for the send, allowed keys only` (US-007 e2e 1) |
-| `--card-buttons` | `brand: one call_request_book_clicked recorded per Book this call press, allowed keys only` (presses as the buttons count them) and `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys only` (read while the dialog asks, and again after the confirm) |
+| `--call-request-row` | `starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys and values only` (after the 6 s quiet wait, nothing else recorded on the Starter's page); with Request sent instead, `starter: no call_request_* event recorded while the row shows Request sent` |
+| `--send-suggested-request` (owner's go only) | `starter: exactly one call_request_sent recorded for the send, allowed keys and values only` (US-007 e2e 1) |
+| `--card-buttons` | `brand: one call_request_book_clicked recorded per Book this call press, allowed keys and values only` (presses as the buttons count them) and `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys and values only` (read while the dialog asks, and again after the confirm); nothing but those two events on the Brand's page |
 
-"Allowed keys only" means exactly the keys that event carries in these
-runs, plus `platform`, and nothing outside `ANALYTICS_KEYS`. A recorder
-that is not on `window.posthog.capture` (no PostHog on the page) fails the
-check.
+"Allowed keys" means exactly the keys that event carries in these runs,
+plus `platform`, and nothing outside `ANALYTICS_KEYS`. "Allowed values"
+means each value is one the Properties table above allows, with `role`
+the side that sends the event (`starter` for the row's four, `brand` for
+the two presses), `platform` exactly `v3`, `call_types` one of the three
+lists in that order, and `hours_until_call` a whole number from 0 to 8784
+(`CALL_REQUEST_EVENT_ROLES`, `CALL_REQUEST_EVENT_VALUES` and
+`CALL_REQUEST_MAX_HOURS` in the checker; a unit test fails when they drift
+from the adapter). A recorder that is not on `window.posthog.capture` (no
+PostHog on the page) fails the check.
 
 Unit tests: `node --test v3/call-request-adapter.test.js
 v3/messages-call-request.test.js v3/call-request-card-actions.test.js`

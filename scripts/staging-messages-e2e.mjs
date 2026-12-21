@@ -68,14 +68,15 @@
 // US-007, PostHog. Staging's PostHog is the real project, so every signed-in
 // /messages page this checker opens wraps window.posthog.capture before any
 // page script runs: call_request_* captures are recorded in the page as
-// their name and property keys only and are never sent; other captures go
+// their name, their property keys and the keys whose value is not allowed
+// (checked in the page, never kept), and are never sent; other captures go
 // through unchanged. --call-request-row checks one
-// call_request_suggestion_shown for the suggestion (none with Request sent),
-// --send-suggested-request exactly one call_request_sent for its send, and
-// --card-buttons one call_request_book_clicked per Book press and one
-// call_request_decline_clicked on the Decline press, before its confirm.
-// Every one carries exactly its allowed keys. It prints names and keys, never
-// a value.
+// call_request_suggestion_shown for the suggestion (no call_request_* event
+// with Request sent), --send-suggested-request exactly one call_request_sent
+// for its send, and --card-buttons one call_request_book_clicked per Book
+// press and one call_request_decline_clicked on the Decline press, before its
+// confirm. Every one carries exactly its allowed keys, each with a value it
+// may have. It prints names and keys, never a value.
 //
 // US-005, the call request card. --theme <name> (with --local-code) serves
 // messages.js with its TALKJS_THEME line naming that theme, a clone such as
@@ -259,9 +260,10 @@ export const SUGGESTED_SENT_KEY = '__startersSuggestedRequestSent';
 // US-007, PostHog. Staging's PostHog posts to the real project, so every
 // signed-in /messages page this checker opens wraps window.posthog.capture
 // before any page script runs (installCaptureRecorder): call_request_*
-// captures are recorded in the page, as their name and property keys only,
-// and never forwarded; every other capture goes through unchanged. Checker
-// only: nothing in v3/ knows about it.
+// captures are recorded in the page, as their name, their property keys and
+// the keys whose value is not one it may be (never a value), and never
+// forwarded; every other capture goes through unchanged. Checker only:
+// nothing in v3/ knows about it.
 export const CAPTURE_RECORDER_KEY = '__startersCallRequestCaptures';
 // Marks the recorder's own capture function.
 export const CAPTURE_RECORDER_MARK = '__startersE2eCaptureRecorder';
@@ -288,6 +290,27 @@ export const CALL_REQUEST_EVENT_EXPECTED_KEYS = Object.freeze({
   [CALL_REQUEST_EVENTS.book]: Object.freeze(['call_types', 'hours_until_call', 'platform', 'role', 'status']),
   [CALL_REQUEST_EVENTS.decline]: Object.freeze(['call_types', 'hours_until_call', 'platform', 'role', 'status']),
 });
+// The values each key may carry, checked in the page by the recorder, which
+// keeps only the names of the keys that fail (v3/call-request-adapter.js
+// analyticsProps; a unit test fails on drift). `role` is the side that sends
+// the event; `platform` is what utils/posthog-track.js sets on the staging
+// site; `hours_until_call` is a whole number from 0 to
+// CALL_REQUEST_MAX_HOURS.
+export const CALL_REQUEST_EVENT_ROLES = Object.freeze({
+  [CALL_REQUEST_EVENTS.shown]: 'starter',
+  [CALL_REQUEST_EVENTS.dismissed]: 'starter',
+  [CALL_REQUEST_EVENTS.sent]: 'starter',
+  [CALL_REQUEST_EVENTS.cancelled]: 'starter',
+  [CALL_REQUEST_EVENTS.book]: 'brand',
+  [CALL_REQUEST_EVENTS.decline]: 'brand',
+});
+export const CALL_REQUEST_EVENT_VALUES = Object.freeze({
+  call_types: Object.freeze([Object.freeze(['free']), Object.freeze(['paid']), Object.freeze(['free', 'paid'])]),
+  status: Object.freeze(['open', 'replaced', 'cancelled', 'declined', 'expired', 'booked']),
+  source: Object.freeze(['ai', 'text']),
+  platform: Object.freeze(['v3']),
+});
+export const CALL_REQUEST_MAX_HOURS = 366 * 24;
 // The recorder keeps at most this many captures per page.
 export const CAPTURE_RECORD_LIMIT = 200;
 
@@ -378,11 +401,11 @@ export const CHECKS = Object.freeze({
   cardButtonsChooser: 'brand: Book this call opens the Schedule a call chooser (closed again, nothing booked)',
   cardButtonsDecline: 'brand: Decline asks first, then calls adapter.decline (client mode writes nothing)',
   // US-007: PostHog captures, recorded in the page and never sent.
-  rowShownEvent: 'starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys only',
-  rowNoShownEvent: 'starter: no call_request_suggestion_shown recorded while the row shows Request sent',
-  suggestedSentEvent: 'starter: exactly one call_request_sent recorded for the send, allowed keys only',
-  cardButtonsBookEvents: 'brand: one call_request_book_clicked recorded per Book this call press, allowed keys only',
-  cardButtonsDeclineEvent: 'brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys only',
+  rowShownEvent: 'starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys and values only',
+  rowNoShownEvent: 'starter: no call_request_* event recorded while the row shows Request sent',
+  suggestedSentEvent: 'starter: exactly one call_request_sent recorded for the send, allowed keys and values only',
+  cardButtonsBookEvents: 'brand: one call_request_book_clicked recorded per Book this call press, allowed keys and values only',
+  cardButtonsDeclineEvent: 'brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys and values only',
   run: 'run',
 });
 
@@ -423,7 +446,8 @@ const USAGE = [
   '                                     nothing. Needs no --theme: staging\'s TalkJS app draws the card with the',
   '                                     default the-starters-3-0 theme',
   '  (PostHog)                          every signed-in /messages page records its call_request_* captures in the',
-  '                                     page (names and keys only) and never sends them to PostHog',
+  '                                     page (names, keys and the keys whose value is not allowed; never a value)',
+  '                                     and never sends them to PostHog',
   '  --theme <name>                     with --local-code: the served messages.js uses this TalkJS theme (a clone such',
   '                                     as the-starters-3-0-qa); checker only, the checkout is not changed',
   '  --screenshot <dir>                 with the full check, --call-request-row or --card-buttons: after each role\'s',
@@ -2032,15 +2056,24 @@ function strayNames(value, allowed) {
   return [...stray].sort();
 }
 
-// What is wrong with the keys of these events, or ''. Every key must be in
-// CALL_REQUEST_EVENT_KEYS, and the event must carry exactly its expected keys.
+// What is wrong with the properties of these events, or ''. Every key must
+// be in CALL_REQUEST_EVENT_KEYS, the event must carry exactly its expected
+// keys, and the recorder must have found every value one it may be (it
+// keeps the names of the keys whose value is not, never the value).
 function keysProblem(events, eventName) {
   const outside = new Set();
+  const badValues = new Set();
+  let unchecked = false;
   const expected = CALL_REQUEST_EVENT_EXPECTED_KEYS[eventName] || [];
   for (const event of events) {
     const keys = Array.isArray(event.keys) ? event.keys : [];
     for (const key of keys) {
       if (!CALL_REQUEST_EVENT_KEYS.includes(key)) outside.add(PRINTABLE_KEY.test(key) ? key : '[other]');
+    }
+    if (Array.isArray(event.bad)) {
+      for (const key of event.bad) badValues.add(PRINTABLE_KEY.test(key) ? key : '[other]');
+    } else {
+      unchecked = true;
     }
     if (outside.size) continue;
     const missing = expected.filter((key) => !keys.includes(key));
@@ -2049,21 +2082,28 @@ function keysProblem(events, eventName) {
       return [missing.length ? `missing ${missing.join(', ')}` : '', extra.length ? `unexpected ${extra.join(', ')}` : ''].filter(Boolean).join('; ');
     }
   }
-  return outside.size ? `keys outside the allowlist: ${[...outside].sort().join(', ')}` : '';
+  if (outside.size) return `keys outside the allowlist: ${[...outside].sort().join(', ')}`;
+  if (unchecked) return 'the recorder did not check the values';
+  return badValues.size ? `values outside the allowlist for ${[...badValues].sort().join(', ')}` : '';
 }
 
 const keysDetail = (eventName) => `keys ${CALL_REQUEST_EVENT_EXPECTED_KEYS[eventName].join(', ')}`;
 
 // --call-request-row: once the row has shown its one state. With the
 // suggestion, exactly one call_request_suggestion_shown and nothing else on
-// the Starter's page; with Request sent (`state` 'sent'), none at all.
+// the Starter's page; with Request sent (`state` 'sent'), no call_request_*
+// event at all (nothing has been pressed, and an open request leaves no
+// suggestion to draw).
 export function evaluateRowShownEvent(value, state = 'suggest') {
   const sentState = state === 'sent';
   const name = sentState ? CHECKS.rowNoShownEvent : CHECKS.rowShownEvent;
   const problem = capturesProblem(value);
   if (problem) return fail(name, problem);
   const shown = eventsNamed(value, CALL_REQUEST_EVENTS.shown);
-  if (sentState) return shown.length ? fail(name, `recorded ${shown.length} time(s)`) : pass(name);
+  if (sentState) {
+    const recorded = strayNames(value, []);
+    return recorded.length ? fail(name, `recorded ${recorded.join(', ')}`) : pass(name);
+  }
   if (shown.length !== 1) return fail(name, `recorded ${shown.length} time(s)`);
   const stray = strayNames(value, [CALL_REQUEST_EVENTS.shown]);
   if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
@@ -2113,7 +2153,8 @@ export function evaluateBookClickedEvents(value, buttons) {
 
 // --card-buttons: `asked` is the captures read while the Decline dialog was
 // up, before the confirm; `value` after the confirm. One
-// call_request_decline_clicked by then, and none added by the confirm.
+// call_request_decline_clicked by then, none added by the confirm, and
+// nothing but the two press events on the Brand's page.
 export function evaluateDeclineClickedEvent(asked, value, buttons) {
   const name = CHECKS.cardButtonsDeclineEvent;
   const presses = pressesOf(buttons, 'decline');
@@ -2127,6 +2168,8 @@ export function evaluateDeclineClickedEvent(asked, value, buttons) {
   if (problem) return fail(name, problem);
   const declined = eventsNamed(value, CALL_REQUEST_EVENTS.decline);
   if (declined.length !== presses) return fail(name, `recorded ${declined.length} time(s) after the confirm`);
+  const stray = strayNames(value, [CALL_REQUEST_EVENTS.book, CALL_REQUEST_EVENTS.decline]);
+  if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
   const keys = keysProblem(declined, CALL_REQUEST_EVENTS.decline);
   if (keys) return fail(name, keys);
   return { ...pass(name), detail: keysDetail(CALL_REQUEST_EVENTS.decline) };
@@ -2349,15 +2392,43 @@ export const PROBE_SOURCE = `(${installMessagesProbe.toString()})(window, ${JSON
 // US-007, installed with Page.addScriptToEvaluateOnNewDocument before
 // /messages loads, in the staging top frame only. Every window.posthog the
 // page sets or reads (the head snippet's stub, then the SDK instance) gets
-// its capture wrapped: a call_request_* capture is recorded as its name and
-// sorted property keys, never a value, on a non-enumerable window property,
-// and is not forwarded, so it never reaches PostHog; any other capture goes
-// to the original unchanged. A recording failure never breaks the page.
-export function installCaptureRecorder(win, origin, key, prefix, limit, mark) {
+// its capture wrapped: a call_request_* capture is recorded as its name, its
+// sorted property keys and the sorted keys whose value `rules` does not allow
+// (never a value), on a non-enumerable window property, and is not
+// forwarded, so it never reaches PostHog; any other capture goes to the
+// original unchanged. A recording failure never breaks the page.
+// `rules`: { roles: event name -> role, values: key -> allowed values
+// (call_types: allowed lists), maxHours }.
+export function installCaptureRecorder(win, origin, key, prefix, limit, mark, rules) {
   if (!win || win.top !== win || !win.location || win.location.origin !== origin) return;
   if (Object.prototype.hasOwnProperty.call(win, key)) return;
   const state = { events: [], dropped: 0, wraps: 0 };
   Object.defineProperty(win, key, { value: state, enumerable: false, configurable: false, writable: false });
+  const own = (object, field) => Boolean(object) && Object.prototype.hasOwnProperty.call(object, field);
+
+  // The keys whose value is not one it may be, for an event named `name`.
+  // Keys outside the rules are left to the checker's key check.
+  function badValues(name, props) {
+    const bad = [];
+    for (const field of Object.keys(props)) {
+      const value = props[field];
+      let ok;
+      if (field === 'hours_until_call') {
+        ok = typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= rules.maxHours;
+      } else if (field === 'role') {
+        ok = own(rules.roles, name) && value === rules.roles[name];
+      } else if (field === 'call_types') {
+        ok = Array.isArray(value) && rules.values.call_types.some((list) =>
+          list.length === value.length && list.every((item, index) => value[index] === item));
+      } else if (own(rules.values, field)) {
+        ok = typeof value === 'string' && rules.values[field].indexOf(value) !== -1;
+      } else {
+        continue;
+      }
+      if (!ok) bad.push(field);
+    }
+    return bad.sort();
+  }
 
   function wrap(posthog) {
     try {
@@ -2368,8 +2439,10 @@ export function installCaptureRecorder(win, origin, key, prefix, limit, mark) {
         if (typeof name === 'string' && name.indexOf(prefix) === 0) {
           try {
             const props = arguments[1];
-            const keys = props && typeof props === 'object' ? Object.keys(props).sort() : [];
-            if (state.events.length < limit) state.events.push({ name, keys });
+            const object = props && typeof props === 'object' ? props : {};
+            const keys = Object.keys(object).sort();
+            const bad = badValues(name, object);
+            if (state.events.length < limit) state.events.push({ name, keys, bad });
             else state.dropped += 1;
           } catch (error) {
             state.dropped += 1;
@@ -2406,10 +2479,17 @@ export function installCaptureRecorder(win, origin, key, prefix, limit, mark) {
   }
 }
 
-export const CAPTURE_RECORDER_SOURCE = `(${installCaptureRecorder.toString()})(window, ${JSON.stringify(STAGING_ORIGIN)}, ${JSON.stringify(CAPTURE_RECORDER_KEY)}, ${JSON.stringify(CALL_REQUEST_EVENT_PREFIX)}, ${CAPTURE_RECORD_LIMIT}, ${JSON.stringify(CAPTURE_RECORDER_MARK)});`;
+export const CAPTURE_RECORDER_RULES = Object.freeze({
+  roles: CALL_REQUEST_EVENT_ROLES,
+  values: CALL_REQUEST_EVENT_VALUES,
+  maxHours: CALL_REQUEST_MAX_HOURS,
+});
 
-// US-007, in the page: the call_request_* captures recorded so far (names and
-// keys only), and whether window.posthog.capture is the recorder now.
+export const CAPTURE_RECORDER_SOURCE = `(${installCaptureRecorder.toString()})(window, ${JSON.stringify(STAGING_ORIGIN)}, ${JSON.stringify(CAPTURE_RECORDER_KEY)}, ${JSON.stringify(CALL_REQUEST_EVENT_PREFIX)}, ${CAPTURE_RECORD_LIMIT}, ${JSON.stringify(CAPTURE_RECORDER_MARK)}, ${JSON.stringify(CAPTURE_RECORDER_RULES)});`;
+
+// US-007, in the page: the call_request_* captures recorded so far (names,
+// keys and the keys whose value is not allowed; never a value), and whether
+// window.posthog.capture is the recorder now.
 export function pageCallRequestCaptures(origin, key, mark) {
   if (window.top !== window || location.origin !== origin) return { onStaging: false };
   const state = Object.prototype.hasOwnProperty.call(window, key) ? window[key] : null;
@@ -2425,7 +2505,11 @@ export function pageCallRequestCaptures(origin, key, mark) {
     onStaging: true,
     installed: true,
     active,
-    events: state.events.map((event) => ({ name: String(event.name), keys: event.keys.map(String) })),
+    events: state.events.map((event) => ({
+      name: String(event.name),
+      keys: event.keys.map(String),
+      bad: Array.isArray(event.bad) ? event.bad.map(String) : null,
+    })),
     dropped: Number(state.dropped) || 0,
   };
 }
