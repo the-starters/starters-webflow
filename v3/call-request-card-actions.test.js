@@ -224,6 +224,8 @@ function page(options = {}) {
     },
     getComputedStyle: () => ({ position: 'static' }),
   }
+  // utils/posthog-track.js's window.StartersTrack (US-007), when given.
+  if (options.tracker !== undefined) win.StartersTrack = options.tracker
   const inbox = {
     onCustomMessageAction(action, handler) {
       calls.actions.set(action, handler)
@@ -256,6 +258,8 @@ function page(options = {}) {
       },
     }),
   }
+  // US-007: the adapter's trackAction swapped (null: none at all).
+  if (Object.prototype.hasOwnProperty.call(options, 'trackAction')) adapter.trackAction = options.trackAction
   const isCurrent = { value: true }
   const controller = (options.install ? install : createController)({
     inbox, role: options.role || 'brand', container, calls: chooser, isCurrent: () => isCurrent.value,
@@ -621,4 +625,150 @@ test('the snapshot carries no ids, times or card text', async () => {
   await p.press('decline', card())
   const text = JSON.stringify(p.controller.snapshot())
   for (const value of ['req_c1', CONVERSATION, 'msg_card_1', START, 'Europe/Berlin']) assert.ok(!text.includes(value), value)
+})
+
+/* ------------------------------ PostHog (US-007) ------------------------------ */
+
+// utils/posthog-track.js's StartersTrack, recording each event.
+function tracker() {
+  const events = []
+  return { events, track(name, props) { events.push({ name, props: JSON.parse(JSON.stringify(props)) }) } }
+}
+
+// Thursday 17:00 Berlin is 42 h 15 min after Tuesday 22:45 Berlin.
+const OPEN_PROPS = Object.freeze({ role: 'brand', call_types: ['free', 'paid'], status: 'open', hours_until_call: 42 })
+
+test('US-007: Book this call sends call_request_book_clicked once per press, with the card\'s call types, status and hours', async () => {
+  const t = tracker()
+  const p = page({ tracker: t })
+  await p.press('book', card())
+  assert.equal(p.calls.chooserOpens, 1)
+  assert.deepEqual(t.events, [{ name: 'call_request_book_clicked', props: { ...OPEN_PROPS } }])
+  // Each press counts, whatever the chooser does.
+  const q = page({ tracker: t, chooser: false })
+  await q.press('book', card({ callTypes: 'paid' }))
+  assert.equal(q.note(), TEXT.chooserUnavailable)
+  assert.deepEqual(t.events[1], { name: 'call_request_book_clicked', props: { ...OPEN_PROPS, call_types: ['paid'] } })
+  // A booking flow that takes the event over still counts the press.
+  const r = page({ tracker: t })
+  r.on('starters:call-request-book', (event) => event.preventDefault())
+  await r.press('book', card())
+  assert.equal(t.events.length, 3)
+  for (const event of t.events) assert.deepEqual(Object.keys(event.props).filter((key) => !adapterApi.ANALYTICS_KEYS.includes(key)), [])
+})
+
+test('US-007: Decline sends call_request_decline_clicked on the press, before the confirm; the confirm and Keep it send nothing more', async () => {
+  const t = tracker()
+  const p = page({ tracker: t })
+  await p.press('decline', card())
+  assert.ok(p.dialog())
+  assert.deepEqual(t.events, [{ name: 'call_request_decline_clicked', props: { ...OPEN_PROPS } }])
+  p.dialog().querySelector('[' + CONFIRM_ATTRIBUTE + ']').click()
+  await settle()
+  assert.equal(p.note(), adapterApi.REASONS.backend_not_connected)
+  assert.equal(t.events.length, 1)
+  // Pressed again, then kept: one more event, for the press.
+  await p.press('decline', card())
+  p.dialog().querySelector('[data-a="close"]').click()
+  assert.equal(p.dialog(), null)
+  assert.deepEqual(t.events.map((event) => event.name), ['call_request_decline_clicked', 'call_request_decline_clicked'])
+  // A press while the dialog is already open is ignored, so it sends nothing.
+  await p.press('decline', card())
+  await p.press('decline', card())
+  assert.equal(t.events.length, 3)
+})
+
+test('US-007: presses on a card that is no longer open count with its status, expired once booking has closed', async () => {
+  const soon = new Date(NOW + 60 * 60000).toISOString()
+  const cases = [
+    [card({ status: 'declined' }), 'declined', 42],
+    [card({ status: 'booked', callType: 'free' }), 'booked', 42],
+    [card({ startUtc: soon, closesUtc: new Date(NOW - 60000).toISOString() }), 'expired', 1],
+    [card({ status: 'expired' }), 'expired', 42],
+  ]
+  for (const [custom, status, hours] of cases) {
+    const t = tracker()
+    const p = page({ tracker: t })
+    await p.press('book', custom)
+    await p.press('decline', custom)
+    assert.equal(p.note(), adapterApi.REASONS.not_open, status)
+    assert.equal(p.dialog(), null, status)
+    const props = { role: 'brand', call_types: ['free', 'paid'], status, hours_until_call: hours }
+    assert.deepEqual(t.events, [{ name: 'call_request_book_clicked', props }, { name: 'call_request_decline_clicked', props }], status)
+  }
+})
+
+test('US-007: a second Book press in flight, a Starter\'s press, a malformed card or an event with no conversation sends nothing', async () => {
+  let release
+  const t = tracker()
+  const p = page({ tracker: t, chooserGate: new Promise((resolve) => { release = resolve }) })
+  const handler = p.calls.actions.get(ACTIONS.book)
+  const first = handler(actionEvent(ACTIONS.book, card()))
+  await settle()
+  await handler(actionEvent(ACTIONS.book, card()))
+  assert.deepEqual(t.events, [])
+  release()
+  await first
+  await settle()
+  assert.deepEqual(t.events.map((event) => event.name), ['call_request_book_clicked'])
+
+  const starter = tracker()
+  const s = page({ tracker: starter, role: 'starter' })
+  await s.press('book', card())
+  await s.press('decline', card())
+  assert.deepEqual(starter.events, [])
+
+  const odd = tracker()
+  const o = page({ tracker: odd })
+  await o.press('book', { type: 'call_request', status: 'open' })
+  await o.press('decline', { type: 'call_request', status: 'open' })
+  await o.press('book', null)
+  await o.calls.actions.get(ACTIONS.book)({ action: ACTIONS.book, params: {}, message: { id: 'msg_x', custom: card() } })
+  await o.calls.actions.get(ACTIONS.decline)({ action: ACTIONS.decline, params: {}, conversation: { id: 'dm_other' }, message: { id: 'msg_x', conversation: { id: CONVERSATION }, custom: card() } })
+  await settle()
+  assert.deepEqual(odd.events, [])
+})
+
+test('US-007: a missing or throwing tracker changes nothing: Book opens the chooser, Decline asks and then shows its note', async () => {
+  const variants = [
+    ['no StartersTrack', {}],
+    ['StartersTrack.track throws', { tracker: { track() { throw new Error('posthog down') } } }],
+    ['the adapter has no trackAction', { tracker: tracker(), trackAction: null }],
+    ['the adapter\'s trackAction throws', { tracker: tracker(), trackAction() { throw new Error('boom') } }],
+  ]
+  for (const [label, options] of variants) {
+    const p = page(options)
+    await p.press('book', card())
+    assert.equal(p.calls.chooserOpens, 1, label)
+    assert.deepEqual(p.controller.snapshot().last, { action: 'book', result: 'ok', handled: false, chooser: 'opened' }, label)
+    await p.press('decline', card())
+    assert.ok(p.dialog(), label)
+    p.dialog().querySelector('[' + CONFIRM_ATTRIBUTE + ']').click()
+    await settle()
+    assert.equal(p.dialog(), null, label)
+    assert.equal(p.note(), adapterApi.REASONS.backend_not_connected, label)
+    assert.deepEqual(p.controller.snapshot().counts, { book: 1, decline: 1 }, label)
+    if (options.tracker && options.tracker.events) assert.deepEqual(options.tracker.events, [], label)
+  }
+})
+
+test('US-007: off the staging hosts the buttons send no event, even when the controller is created directly', async () => {
+  const t = tracker()
+  const p = page({ tracker: t, hostname: 'thestarters.com' })
+  await p.press('book', card())
+  await p.press('decline', card())
+  assert.equal(p.calls.chooserOpens, 1)
+  assert.deepEqual(t.events, [])
+})
+
+test('US-007: the events carry no ids, times, timezones or card text', async () => {
+  const t = tracker()
+  const p = page({ tracker: t })
+  await p.press('book', card())
+  await p.press('decline', card())
+  assert.equal(t.events.length, 2)
+  const text = JSON.stringify(t.events)
+  for (const value of ['req_c1', CONVERSATION, 'msg_card_1', START, '2026-12-17', '16:00', 'Europe/Berlin', 'America/New_York', 'Berlin']) {
+    assert.ok(!text.includes(value), value)
+  }
 })

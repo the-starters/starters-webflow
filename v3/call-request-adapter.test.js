@@ -913,3 +913,187 @@ test('the contract sync check fails on drift in either direction', () => {
     assert.notDeepEqual(contractMismatches(CONTRACT.replace(from, to)), [], 'drift not caught: ' + to)
   }
 })
+
+/* ------------------------------ analytics (US-007) ------------------------------ */
+
+const vm = require('node:vm')
+const { analyticsProps, trackAction, ANALYTICS_EVENTS, ANALYTICS_KEYS, MAX_HOURS_UNTIL_CALL } = api
+const HOUR = 3600 * 1000
+
+// A window on `hostname` whose StartersTrack records each call.
+function trackingWindow(hostname = STAGING, track) {
+  const calls = []
+  const win = { location: { hostname } }
+  win.StartersTrack = { track: track || ((name, props) => calls.push({ name, props: JSON.parse(JSON.stringify(props)) })) }
+  return { win, calls }
+}
+
+test('US-007: the six call request events and the five properties they may carry', () => {
+  assert.deepEqual(Object.values(ANALYTICS_EVENTS).sort(), [
+    'call_request_book_clicked',
+    'call_request_cancelled',
+    'call_request_decline_clicked',
+    'call_request_sent',
+    'call_request_suggestion_dismissed',
+    'call_request_suggestion_shown',
+  ])
+  assert.deepEqual([...ANALYTICS_KEYS], ['role', 'call_types', 'status', 'source', 'hours_until_call'])
+  assert.ok(Object.isFrozen(ANALYTICS_EVENTS) && Object.isFrozen(ANALYTICS_KEYS))
+})
+
+test('US-007: analyticsProps keeps the five allowed keys only and rejects every other key', () => {
+  const props = analyticsProps({
+    role: 'starter',
+    callTypes: ['paid', 'free'],
+    status: 'open',
+    source: 'ai',
+    startUtc: START,
+    // None of these may reach PostHog.
+    name: 'Brandy',
+    otherName: 'Brandy',
+    email: 'brandy@example.com',
+    memberId: 'mem_sb_brand00000000000000',
+    conversationId: CONVERSATION,
+    requestId: 'req_123',
+    messageId: 'msg_card1',
+    text: 'Yes, Thursday 5pm works for me',
+    quote: 'Thursday 5pm',
+    closesUtc: CLOSES,
+    starterTz: 'Asia/Manila',
+    brandTz: 'America/New_York',
+    label: 'Fri, 18 Dec · 5:00 PM',
+    platform: 'v9',
+    // The output names, passed in, are not read either.
+    call_types: ['free'],
+    hours_until_call: 1,
+  }, NOW)
+  assert.deepEqual(props, { role: 'starter', call_types: ['free', 'paid'], status: 'open', source: 'ai', hours_until_call: 69 })
+  assert.deepEqual(Object.keys(props).filter((key) => !ANALYTICS_KEYS.includes(key)), [])
+
+  // Any single key outside the allowlist gives an empty object.
+  for (const key of ['name', 'email', 'memberId', 'member_id', 'conversationId', 'conversation_id', 'requestId', 'request_id',
+    'messageId', 'text', 'message', 'startUtc_local', 'start_utc', 'time', 'timeOfDay', 'date', 'platform', 'call_types', 'hours_until_call', '__proto__']) {
+    const input = JSON.parse('{"' + key + '": "x"}')
+    assert.deepEqual(analyticsProps(input, NOW), {}, key)
+  }
+  // No details at all: no properties.
+  for (const input of [undefined, null, 'starter', 42, []]) assert.deepEqual(analyticsProps(input, NOW), {}, String(input))
+})
+
+test('US-007: each kept value must be one it may be', () => {
+  // Unknown values are dropped, not passed on.
+  assert.deepEqual(analyticsProps({ role: 'admin', callTypes: ['free', 'free'], status: 'pending', source: 'gpt' }, NOW), {})
+  assert.deepEqual(analyticsProps({ role: 'brand', callTypes: 'paid,free', status: 'expired', source: 'text' }, NOW),
+    { role: 'brand', call_types: ['free', 'paid'], status: 'expired', source: 'text' })
+  assert.deepEqual(analyticsProps({ callTypes: ['free', 'unknown'] }, NOW), {})
+  for (const status of api.STATUSES) assert.equal(analyticsProps({ status }, NOW).status, status)
+
+  // Whole hours from now to the start, rounded; never a time or a date.
+  const hoursFor = (startUtc, now = NOW) => analyticsProps({ startUtc }, now).hours_until_call
+  assert.equal(hoursFor(new Date(NOW + 26.4 * HOUR).toISOString()), 26)
+  assert.equal(hoursFor(new Date(NOW + 26.5 * HOUR).toISOString()), 27)
+  assert.equal(hoursFor(new Date(NOW + 26.5 * HOUR)), 27)
+  assert.equal(hoursFor('2026-12-15T14:00:00+01:00'), 1)
+  // A start already past counts as 0; one beyond a year and a day is capped.
+  assert.equal(hoursFor(new Date(NOW - 5 * HOUR).toISOString()), 0)
+  assert.equal(hoursFor(new Date(NOW + 900 * 24 * HOUR).toISOString()), MAX_HOURS_UNTIL_CALL)
+  assert.equal(MAX_HOURS_UNTIL_CALL, 366 * 24)
+  // No offset, not a time, or no clock: no hours at all.
+  for (const startUtc of ['2026-12-18T09:00', 'Thursday 5pm', '', null, 1734512400000]) {
+    assert.equal('hours_until_call' in analyticsProps({ startUtc }, NOW), false, String(startUtc))
+  }
+  assert.equal('hours_until_call' in analyticsProps({ startUtc: START }, NaN), false)
+  assert.equal(Number.isInteger(hoursFor(START)), true)
+})
+
+test('US-007: trackAction sends one event through window.StartersTrack with the allowed properties', () => {
+  const { win, calls } = trackingWindow()
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {
+    role: 'starter', callTypes: ['free'], status: 'open', source: 'ai', startUtc: START, conversationId: CONVERSATION, requestId: 'req_123',
+  }, { window: win, now: () => NOW }), true)
+  assert.deepEqual(calls, [{ name: 'call_request_sent', props: { role: 'starter', call_types: ['free'], status: 'open', source: 'ai', hours_until_call: 69 } }])
+  // localhost QA too.
+  for (const hostname of ['localhost', '127.0.0.1', 'The-Starters-3-0.Webflow.io']) {
+    const local = trackingWindow(hostname)
+    assert.equal(trackAction(ANALYTICS_EVENTS.bookClicked, { role: 'brand' }, { window: local.win, now: () => NOW }), true, hostname)
+    assert.equal(local.calls.length, 1, hostname)
+  }
+})
+
+test('US-007: trackAction refuses an unknown event name and every host but staging and localhost, even with STARTERS_DEBUG', () => {
+  const { win, calls } = trackingWindow()
+  for (const name of ['call_request_booked', 'form_submitted', '', undefined, 'CALL_REQUEST_SENT']) {
+    assert.equal(trackAction(name, { role: 'starter' }, { window: win, now: () => NOW }), false, String(name))
+  }
+  assert.deepEqual(calls, [])
+  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'hirethestarters.com', 'other-site.webflow.io',
+    'the-starters-3-0.webflow.io.evil.example', 'abc.trycloudflare.com', '']) {
+    const off = trackingWindow(hostname)
+    off.win.STARTERS_DEBUG = true
+    for (const name of Object.values(ANALYTICS_EVENTS)) {
+      assert.equal(trackAction(name, { role: 'starter' }, { window: off.win, now: () => NOW }), false, hostname)
+    }
+    assert.deepEqual(off.calls, [], hostname)
+  }
+})
+
+test('US-007: trackAction never throws: no window, no tracker, a tracker that throws, or a window that throws', () => {
+  const noTracker = { location: { hostname: STAGING } }
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {}, { window: noTracker }), false)
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {}, { window: { location: { hostname: STAGING }, StartersTrack: { track: 'no' } } }), false)
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {}, { window: null }), false)
+  const throwing = trackingWindow(STAGING, () => {
+    throw new Error('posthog down')
+  })
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, { role: 'starter' }, { window: throwing.win, now: () => NOW }), false)
+  const hostile = {}
+  Object.defineProperty(hostile, 'location', { get() { throw new Error('blocked') } })
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {}, { window: hostile }), false)
+  const badNow = trackingWindow()
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, { startUtc: START }, { window: badNow.win, now: () => { throw new Error('clock') } }), false)
+  assert.deepEqual(badNow.calls, [])
+})
+
+// utils/posthog-track.js in a sandbox on `hostname`, with a posthog whose
+// capture records each call (or `capture`).
+function posthogTrackPage(hostname, capture) {
+  const captured = []
+  const sandbox = {
+    location: { host: hostname, hostname, pathname: '/messages' },
+    document: { addEventListener() {} },
+    addEventListener() {},
+    MutationObserver: function () {},
+    getComputedStyle: () => ({}),
+    setTimeout() {},
+    clearTimeout() {},
+    Error,
+    URL,
+  }
+  sandbox.window = sandbox
+  if (capture !== null) {
+    sandbox.posthog = { capture: capture || ((name, props) => captured.push({ name, props: JSON.parse(JSON.stringify(props)) })) }
+  }
+  vm.createContext(sandbox)
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'utils', 'posthog-track.js'), 'utf8'), sandbox)
+  return { sandbox, captured }
+}
+
+test('US-007: through the real utils/posthog-track.js, posthog.capture gets the event once with the allowed keys and platform only', () => {
+  const page = posthogTrackPage(STAGING)
+  assert.equal(trackAction(ANALYTICS_EVENTS.declineClicked, {
+    role: 'brand', callTypes: 'free,paid', status: 'open', startUtc: START, conversationId: CONVERSATION, messageId: 'msg_card1',
+  }, { window: page.sandbox, now: () => NOW }), true)
+  assert.equal(page.captured.length, 1)
+  assert.equal(page.captured[0].name, 'call_request_decline_clicked')
+  assert.deepEqual(page.captured[0].props, { platform: 'v3', role: 'brand', call_types: ['free', 'paid'], status: 'open', hours_until_call: 69 })
+  assert.deepEqual(Object.keys(page.captured[0].props).filter((key) => ![...ANALYTICS_KEYS, 'platform'].includes(key)), [])
+})
+
+test('US-007: with PostHog missing or throwing, the real posthog-track.js swallows it and trackAction returns normally', () => {
+  const missing = posthogTrackPage(STAGING, null)
+  assert.doesNotThrow(() => trackAction(ANALYTICS_EVENTS.sent, { role: 'starter' }, { window: missing.sandbox, now: () => NOW }))
+  const throwing = posthogTrackPage(STAGING, () => {
+    throw new Error('capture failed')
+  })
+  assert.doesNotThrow(() => trackAction(ANALYTICS_EVENTS.sent, { role: 'starter' }, { window: throwing.sandbox, now: () => NOW }))
+})

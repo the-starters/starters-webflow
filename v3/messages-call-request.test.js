@@ -284,6 +284,8 @@ function page(options = {}) {
     },
     getComputedStyle: () => ({ position: 'static' }),
   }
+  // utils/posthog-track.js's window.StartersTrack (US-007), when given.
+  if (options.tracker !== undefined) win.StartersTrack = options.tracker
   const panel = { shown: true, destroyed: false, hide() { this.shown = false }, show() { this.shown = true }, destroy() { this.destroyed = true } }
   const panelWindow = { messages: [], postMessage(message, target) { this.messages.push({ message, target }) } }
   const inbox = {
@@ -336,12 +338,12 @@ function page(options = {}) {
     ? { conversation: { id: CONVERSATION }, others: [{ id: BRAND, name: 'Brandy' }] }
     : options.selection
   const adapterEnv = { hostname: options.hostname || STAGING, now: () => options.now || NOW, randomId: () => 'req-new-1', setTimeout, clearTimeout }
-  const adapter = options.adapter || {
+  const adapter = options.adapter || Object.assign({
     create: (createOptions) => adapterApi.create(Object.assign({}, createOptions, options.adapterOptions || {}, { getSession: () => session, getBearer: async () => 'bearer-1' }),
       Object.assign({}, adapterEnv, options.serverFetch ? { fetch: options.serverFetch } : {})),
     parseCard: adapterApi.parseCard,
     REASONS: adapterApi.REASONS,
-  }
+  }, options.trackAction === null ? {} : { trackAction: options.trackAction || adapterApi.trackAction })
   const env = {
     window: win,
     document: doc,
@@ -1546,4 +1548,246 @@ test('server mode leaves the closing rule out of the picker\'s help line, and tw
   rowButton(p, 'open-picker').click()
   await settle()
   assert.equal(p.controller.snapshot().picker.help, 'Brandy picks Free Call or Paid Call when booking.')
+})
+
+/* ------------------------------ PostHog (US-007) ------------------------------ */
+
+const ALLOWED_KEYS = adapterApi.ANALYTICS_KEYS
+const FRIDAY_10AM = '2026-12-18T09:00:00.000Z'
+
+// utils/posthog-track.js's StartersTrack, recording each event.
+function tracker() {
+  const events = []
+  return { events, track(name, props) { events.push({ name, props: JSON.parse(JSON.stringify(props)) }) } }
+}
+
+const names = (t) => t.events.map((event) => event.name)
+
+async function sendFromPicker(p) {
+  rowButton(p, 'open-picker').click()
+  await settle()
+  p.container.querySelector('[data-starters-call-request-send]').click()
+  await settle()
+}
+
+test('US-007: the panel\'s suggestion sends call_request_suggestion_shown once it is drawn, not on a redraw, a new read or a panel reload', async () => {
+  const t = tracker()
+  const p = page({ tracker: t })
+  p.ready()
+  p.deliver(CONVERSATION, SEED)
+  await settle()
+  // Posted to the panel, not drawn yet.
+  assert.deepEqual(t.events, [])
+  p.postFromPanel({ action: 'rendered', mode: 'suggest', text: THURSDAY_LABEL })
+  // Thursday 17:00 Berlin is 42 h 15 min after Tuesday 22:45.
+  assert.deepEqual(t.events, [{ name: 'call_request_suggestion_shown', props: { role: 'starter', source: 'ai', hours_until_call: 42 } }])
+
+  // A redraw, the same messages again, a follow-up that keeps the time, and
+  // the panel page loading again (TalkJS redrew the chat).
+  p.postFromPanel({ action: 'rendered', mode: 'suggest', text: THURSDAY_LABEL })
+  p.deliver(CONVERSATION, SEED)
+  p.deliver(CONVERSATION, [chatMessage('m3', ME, 'Great, see you then', NOW - 1000)].concat(SEED))
+  await settle()
+  assert.equal(p.calls.readTime.length, 2)
+  p.ready()
+  p.postFromPanel({ action: 'rendered', mode: 'suggest', text: THURSDAY_LABEL })
+  assert.deepEqual(names(t), ['call_request_suggestion_shown'])
+})
+
+test('US-007: a suggestion in another conversation, or a new time, counts again; coming back to one already shown does not', async () => {
+  const t = tracker()
+  const p = page({ tracker: t, readTime: (index) => json(200, index < 2 ? AGREED : { ...AGREED, start_utc: FRIDAY_10AM, quote: 'Friday 10am instead?' }) })
+  const drawn = () => p.postFromPanel({ action: 'rendered', mode: 'suggest', text: '' })
+  p.ready()
+  p.deliver(CONVERSATION, SEED)
+  await settle()
+  drawn()
+  p.select({ conversation: { id: OTHER_CONVERSATION }, others: [{ id: BRAND, name: 'Brandy' }] })
+  p.deliver(OTHER_CONVERSATION, SEED)
+  await settle()
+  drawn()
+  assert.equal(t.events.length, 2)
+  // Back to the first conversation: the same suggestion, drawn again.
+  p.select({ conversation: { id: CONVERSATION }, others: [{ id: BRAND, name: 'Brandy' }] })
+  drawn()
+  assert.equal(t.events.length, 2)
+  // A newer message brings Friday 10am instead.
+  p.deliver(CONVERSATION, [chatMessage('f1', BRAND, 'Actually, Friday 10am instead?', NOW - 1000)].concat(SEED))
+  await settle()
+  drawn()
+  assert.deepEqual(names(t), ['call_request_suggestion_shown', 'call_request_suggestion_shown', 'call_request_suggestion_shown'])
+  assert.deepEqual(t.events.map((event) => event.props.hours_until_call), [42, 42, 59])
+})
+
+test('US-007: a text-match suggestion (read-time did not read the chat) says source text', async () => {
+  const t = tracker()
+  const p = page({ tracker: t, readTime: json(500, {}) })
+  p.ready()
+  p.deliver(CONVERSATION, [chatMessage('t1', BRAND, 'are you free tomorrow at 6 pm?', NOW - 1000)])
+  await settle()
+  p.postFromPanel({ action: 'rendered', mode: 'suggest', text: '' })
+  // Wednesday 18:00 Berlin, 19 h 15 min away.
+  assert.deepEqual(t.events, [{ name: 'call_request_suggestion_shown', props: { role: 'starter', source: 'text', hours_until_call: 19 } }])
+})
+
+test('US-007: the overlay counts its suggestion once when it draws it; opening and closing the picker sends nothing more', async () => {
+  const t = tracker()
+  const p = await overlayPage({ tracker: t })
+  assert.deepEqual(names(t), ['call_request_suggestion_shown'])
+  rowButton(p, 'open-picker').click()
+  await settle()
+  p.doc.key('Escape')
+  p.deliver(CONVERSATION, SEED)
+  await settle()
+  assert.deepEqual(names(t), ['call_request_suggestion_shown'])
+})
+
+test('US-007: the x sends call_request_suggestion_dismissed once; with no suggestion on the row it sends nothing', async () => {
+  const t = tracker()
+  const p = page({ tracker: t })
+  p.ready()
+  // A dismiss with nothing suggested yet.
+  p.postFromPanel({ action: 'dismiss' })
+  p.deliver(CONVERSATION, SEED)
+  await settle()
+  p.postFromPanel({ action: 'rendered', mode: 'suggest', text: '' })
+  p.postFromPanel({ action: 'dismiss' })
+  p.postFromPanel({ action: 'dismiss' })
+  assert.deepEqual(p.lastPanelView(), { mode: 'default' })
+  assert.deepEqual(names(t), ['call_request_suggestion_shown', 'call_request_suggestion_dismissed'])
+  assert.deepEqual(t.events[1].props, { role: 'starter', source: 'ai', hours_until_call: 42 })
+})
+
+test('US-007 e2e 1: a request sent from the suggestion records exactly one call_request_sent with the allowed properties', async () => {
+  const t = tracker()
+  const p = await overlayPage({ tracker: t })
+  await sendFromPicker(p)
+  assert.equal(p.calls.sends.length, 1)
+  const sent = t.events.filter((event) => event.name === 'call_request_sent')
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].props, { role: 'starter', call_types: ['free'], status: 'open', source: 'ai', hours_until_call: 42 })
+  // The card arriving and the row redrawing Request sent add nothing.
+  p.deliver(CONVERSATION, [cardMessage('msg_card_new', THURSDAY_5PM, NOW + 10, { requestId: 'req-new-1' })].concat(SEED))
+  await settle()
+  assert.equal(p.controller.snapshot().view.mode, 'sent')
+  assert.deepEqual(names(t), ['call_request_suggestion_shown', 'call_request_sent'])
+  for (const event of t.events) assert.deepEqual(Object.keys(event.props).filter((key) => !ALLOWED_KEYS.includes(key)), [], event.name)
+})
+
+test('US-007: a request sent from the plain button has no source; a send the adapter refuses records nothing', async () => {
+  const t = tracker()
+  const p = await overlayPage({ tracker: t, messages: [chatMessage('h1', BRAND, 'Thanks for the portfolio!', NOW - 1000)] })
+  rowButton(p, 'open-picker').click()
+  await settle()
+  p.container.querySelector('[data-starters-call-request-date]').value = '2026-12-18'
+  const time = p.container.querySelector('[data-starters-call-request-time]')
+  time.value = '10:00'
+  time.dispatch('input')
+  p.container.querySelector('[data-starters-call-request-send]').click()
+  await settle()
+  assert.equal(p.calls.sends.length, 1)
+  assert.deepEqual(t.events, [{ name: 'call_request_sent', props: { role: 'starter', call_types: ['free'], status: 'open', hours_until_call: 59 } }])
+
+  for (const [status, reason] of [[409, 'calendar_clash'], [422, 'too_soon'], [500, '']]) {
+    const refused = tracker()
+    const q = await overlayPage({ tracker: refused, adapterOptions: { mode: 'server' }, serverFetch: async () => json(status, reason ? { reason } : {}) })
+    await sendFromPicker(q)
+    assert.equal(q.controller.snapshot().dialog, 'picker', reason)
+    assert.deepEqual(names(refused), ['call_request_suggestion_shown'], reason)
+  }
+})
+
+test('US-007: a cancel the adapter confirms sends call_request_cancelled once; a Change, or a cancel it refuses, sends nothing', async () => {
+  // Client mode answers backend_not_connected to both.
+  const t = tracker()
+  const p = await overlayPage({ tracker: t, messages: [cardMessage('c1', FRIDAY_10AM, NOW - 1000)] })
+  rowButton(p, 'change').click()
+  await settle()
+  p.container.querySelector('[data-starters-call-request-send]').click()
+  await settle()
+  p.doc.key('Escape')
+  rowButton(p, 'cancel').click()
+  p.container.querySelector('[data-starters-call-request-cancel]').click()
+  await settle()
+  assert.deepEqual(t.events, [])
+
+  // Server mode: a Change goes through, then the Cancel.
+  const server = tracker()
+  const posts = []
+  const request = (status, startUtc) => ({ request_id: 'req_c2', status, start_utc: startUtc, closes_utc: '2026-12-19T07:00:00.000Z', starter_tz: TZ, brand_tz: TZ, call_types: ['free'] })
+  const q = await overlayPage({
+    tracker: server,
+    messages: [cardMessage('c1', FRIDAY_10AM, NOW - 1000)],
+    adapterOptions: { mode: 'server' },
+    serverFetch: async (url) => {
+      posts.push(url.split('/').slice(-2)[0])
+      return json(200, { request: url.includes('/change/') ? request('open', '2026-12-19T09:00:00.000Z') : request('cancelled', '2026-12-19T09:00:00.000Z') })
+    },
+  })
+  rowButton(q, 'change').click()
+  await settle()
+  q.container.querySelector('[data-starters-call-request-date]').value = '2026-12-19'
+  const time = q.container.querySelector('[data-starters-call-request-time]')
+  time.value = '10:00'
+  time.dispatch('input')
+  q.container.querySelector('[data-starters-call-request-send]').click()
+  await settle()
+  assert.equal(q.controller.snapshot().view.mode, 'sent')
+  assert.deepEqual(server.events, [])
+  rowButton(q, 'cancel').click()
+  q.container.querySelector('[data-starters-call-request-cancel]').click()
+  await settle()
+  assert.deepEqual(posts, ['change', 'cancel'])
+  assert.equal(q.controller.snapshot().view.mode, 'default')
+  // The request as the Starter cancelled it: open, Saturday 10:00 Berlin, 83 h away.
+  assert.deepEqual(server.events, [{ name: 'call_request_cancelled', props: { role: 'starter', call_types: ['free'], status: 'open', hours_until_call: 83 } }])
+})
+
+test('US-007 e2e 2: with the tracker missing or throwing, the suggestion, the dismiss and the send all still work', async () => {
+  const variants = [
+    ['no StartersTrack', {}],
+    ['StartersTrack.track throws', { tracker: { track() { throw new Error('posthog down') } } }],
+    ['StartersTrack is not usable', { tracker: { track: 'nope' } }],
+    ['the adapter has no trackAction', { tracker: tracker(), trackAction: null }],
+    ['the adapter\'s trackAction throws', { tracker: tracker(), trackAction() { throw new Error('boom') } }],
+  ]
+  for (const [label, options] of variants) {
+    const p = await overlayPage(options)
+    // The suggestion drew despite the failing tracker.
+    assert.equal(p.container.querySelector('[data-starters-call-request-row]').getAttribute('data-starters-call-request-row'), 'suggest', label)
+    await sendFromPicker(p)
+    assert.equal(p.calls.sends.length, 1, label)
+    assert.equal(p.calls.sends[0].params.custom.startUtc, THURSDAY_5PM, label)
+    assert.deepEqual(p.controller.snapshot().view, { mode: 'sent', label: THURSDAY_LABEL, proposed: false }, label)
+    assert.equal(p.container.querySelector('[data-starters-call-request-row]').textContent, 'Request sent' + THURSDAY_LABEL + 'ChangeCancel', label)
+    assert.equal(p.controller.snapshot().dialog, '', label)
+    if (options.tracker && options.tracker.events) assert.deepEqual(options.tracker.events, [], label)
+
+    const q = await overlayPage(options)
+    rowButton(q, 'dismiss').click()
+    assert.equal(q.controller.snapshot().view.mode, 'default', label)
+    assert.deepEqual(JSON.parse(q.storageMap.get(DISMISSED_KEY_PREFIX + CONVERSATION)), [THURSDAY_5PM], label)
+  }
+})
+
+test('US-007: no event carries an id, a name, a timezone, a time or message text', async () => {
+  const t = tracker()
+  const p = await overlayPage({ tracker: t })
+  await sendFromPicker(p)
+  const q = await overlayPage({ tracker: t })
+  rowButton(q, 'dismiss').click()
+  assert.deepEqual(names(t), ['call_request_suggestion_shown', 'call_request_sent', 'call_request_suggestion_shown', 'call_request_suggestion_dismissed'])
+  const text = JSON.stringify(t.events)
+  for (const secret of [CONVERSATION, ME, BRAND, 'Brandy', 'req-new-1', 'msg_card_new', THURSDAY_5PM, '2026-12-17', '17:00', '16:00', 'Thursday', 'Thu', TZ, 'Berlin', 'works for me']) {
+    assert.equal(text.includes(secret), false, secret)
+  }
+  for (const event of t.events) assert.deepEqual(Object.keys(event.props).filter((key) => !ALLOWED_KEYS.includes(key)), [], event.name)
+})
+
+test('US-007: off the staging hosts the row sends no event, even when its controller is created directly', async () => {
+  const t = tracker()
+  const p = await overlayPage({ tracker: t, hostname: 'thestarters.com' })
+  assert.equal(p.controller.snapshot().view.mode, 'suggest')
+  rowButton(p, 'dismiss').click()
+  assert.deepEqual(t.events, [])
 })

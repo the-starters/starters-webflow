@@ -38,7 +38,17 @@
  *   Figma icons from assets/call-request-row.
  *
  * It never sends a TalkJS message itself: the only write is the adapter's,
- * after the Starter presses Send. It sends no analytics (US-007 adds them).
+ * after the Starter presses Send.
+ *
+ * PostHog (US-007), through the adapter's trackAction, which keeps only the
+ * allowed properties (role, call_types, status, source, hours_until_call):
+ * call_request_suggestion_shown once per suggested time per conversation
+ * when the row draws it, call_request_suggestion_dismissed on its x,
+ * call_request_sent after the adapter reports a new request sent (not a
+ * Change), and call_request_cancelled after it reports a cancel. Each goes
+ * after the action's own work, and a missing or failing tracker changes
+ * nothing.
+ *
  * Diagnostics follow the shared staging-only console gate and name codes
  * only, never ids, times or message text.
  */
@@ -85,6 +95,13 @@
   const TO_PANEL = 'starters-call-request-view'
   const LAYER_ATTRIBUTE = 'data-starters-call-request-layer'
   const STYLE_ATTRIBUTE = 'data-starters-call-request-style'
+  // US-007: the row's PostHog events (the adapter's ANALYTICS_EVENTS).
+  const TRACK_EVENTS = Object.freeze({
+    shown: 'call_request_suggestion_shown',
+    dismissed: 'call_request_suggestion_dismissed',
+    sent: 'call_request_sent',
+    cancelled: 'call_request_cancelled',
+  })
   // The 3.0 theme shows the list and the chat side by side from a 645 px
   // wide frame up (talkjs-themes/the-starters-3-0/GlobalCSS.template).
   const TWO_COLUMN_MIN_WIDTH = 645
@@ -807,6 +824,10 @@
     const shown = { mode: '', text: '', at: 0 }
     const firstShownAt = { default: 0, suggest: 0, sent: 0, booked: 0 }
     const stats = { readTimeCalls: 0, readTimeFailures: 0, lastOutcome: '' }
+    // Each conversation and suggested time the row has drawn (in memory
+    // only), so call_request_suggestion_shown goes once per suggestion, not
+    // per redraw or read.
+    const suggestionsShown = new Set()
 
     function warn(code) {
       const debug = win && win.STARTERS_DEBUG === true
@@ -822,6 +843,22 @@
         return false
       }
       return true
+    }
+
+    // US-007. One PostHog event, after the action's own work. The adapter's
+    // trackAction keeps only the allowed properties; a tracker that is
+    // missing or throws changes nothing here.
+    function track(name, details) {
+      try {
+        if (!adapterApi || typeof adapterApi.trackAction !== 'function') return
+        adapterApi.trackAction(name, Object.assign({}, details, { role: 'starter' }), { window: win, now })
+      } catch (error) {}
+    }
+
+    // Where the suggestion came from: read-time, or the text match after
+    // read-time did not read the chat (suggestionFor).
+    function sourceOf(state) {
+      return state.aiFailed ? 'text' : 'ai'
     }
 
     function conversationState(id) {
@@ -1152,12 +1189,29 @@
       onRowAction(data.action)
     }
 
+    // Called when a surface has drawn the row: the panel's "rendered", or the
+    // overlay after it is built.
     function recordShown(mode, shownText) {
       const kind = mode === 'suggest' || mode === 'sent' || mode === 'booked' ? mode : 'default'
       shown.mode = kind
       shown.text = shownText
       shown.at = clock()
       if (!firstShownAt[kind]) firstShownAt[kind] = shown.at
+      if (kind === 'suggest') suggestionShown()
+    }
+
+    // call_request_suggestion_shown, once per conversation and suggested
+    // time: a redraw, a poll or a panel reload of the same suggestion sends
+    // nothing more.
+    function suggestionShown() {
+      if (!current) return
+      const state = conversationState(current.conversationId)
+      const view = viewFor(state)
+      if (view.mode !== 'suggest') return
+      const key = current.conversationId + ' ' + view.startUtc
+      if (suggestionsShown.has(key)) return
+      suggestionsShown.add(key)
+      track(TRACK_EVENTS.shown, { source: sourceOf(state), startUtc: view.startUtc })
     }
 
     /* ---------- DOM ---------- */
@@ -1327,13 +1381,14 @@
       const state = conversationState(current.conversationId)
       const view = viewFor(state)
       if (action === 'open-picker') {
-        openPicker('send', view.mode === 'suggest' ? new Date(view.startUtc) : null)
+        const fromSuggestion = view.mode === 'suggest'
+        openPicker('send', fromSuggestion ? new Date(view.startUtc) : null, null, fromSuggestion ? sourceOf(state) : '')
       } else if (action === 'dismiss') {
-        if (view.mode === 'suggest') {
-          state.dismissed.add(view.startUtc)
-          saveDismissed(state)
-        }
+        if (view.mode !== 'suggest') return render()
+        state.dismissed.add(view.startUtc)
+        saveDismissed(state)
         render()
+        track(TRACK_EVENTS.dismissed, { source: sourceOf(state), startUtc: view.startUtc })
       } else if (action === 'change') {
         const open = openRequest(state.cards, now(), state.sent, state.closed)
         if (!open) return render()
@@ -1391,7 +1446,9 @@
       return shade
     }
 
-    function openPicker(kind, initial, open) {
+    // `source` ('ai' or 'text') when the picker opened from a suggestion, so
+    // call_request_sent can say the request came from it.
+    function openPicker(kind, initial, open, source) {
       if (!current) return
       const state = conversationState(current.conversationId)
       const values = initial ? inputValues(initial, starterTz) : { date: '', time: '' }
@@ -1431,6 +1488,7 @@
       const picker = dialog
       picker.sending = false
       picker.callTypes = null
+      picker.source = source || ''
 
       function show(node, on) {
         if (on) node.removeAttribute('hidden')
@@ -1550,6 +1608,15 @@
         storageSet(storage, tipKey, '1')
         if (dialog === picker) closeDialog()
         else render()
+        // A new request only: a Change replaces one and is not counted.
+        if (kind !== 'change') {
+          track(TRACK_EVENTS.sent, {
+            callTypes: result.request.callTypes || input.callTypes,
+            status: result.request.status,
+            source: picker.source,
+            startUtc: result.request.startUtc || input.startUtc,
+          })
+        }
       })
     }
 
@@ -1590,6 +1657,8 @@
         conversationState(conversationId).closed.add(open.requestId)
         if (dialog === own) closeDialog()
         else render()
+        // The request's status when the Starter cancelled it (open).
+        track(TRACK_EVENTS.cancelled, { callTypes: open.callTypes, status: open.status, startUtc: open.startUtc })
       })
     }
 
