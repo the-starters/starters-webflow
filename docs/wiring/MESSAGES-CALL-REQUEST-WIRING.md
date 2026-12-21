@@ -40,6 +40,11 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   later. Live on staging with this branch's code and staging's default theme
   (2026-12-18, no `--theme`): e2e 3 passed; e2e 1 and 2 wait for an open
   card. See [Brand card buttons](#brand-card-buttons).
+- PostHog events for call requests (US-007) are built and unit tested,
+  staging only: six events through `utils/posthog-track.js`, with the
+  properties built from an allowlist. The staging checker records them in
+  its own Chrome and never sends them to PostHog. See
+  [PostHog events](#posthog-events).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15, with a per-load refresh marker on both tags so browsers never
   run a cached copy; thestarters.com still loads releases with the old tags
@@ -235,6 +240,11 @@ records results on a non-enumerable `window.__startersMessagesE2E`. Every
 wrapper returns the original result and rethrows the original error. It never
 patches TalkJS internals and only runs in the top frame of the staging origin.
 
+The same way, every signed-in `/messages` page also gets the PostHog capture
+recorder (US-007): it wraps `window.posthog.capture`, keeps `call_request_*`
+captures in the page as names and property keys only, and never forwards
+them. See [PostHog events](#posthog-events).
+
 ### Modes
 
 | Mode | What it does | Checks |
@@ -296,6 +306,8 @@ profiles, never a saved session.
 - Book a call, pay, or decline for real. `--card-buttons` closes the Schedule
   a call chooser without pressing anything in it, and confirms Decline only
   when the adapter is in client mode, where it writes nothing.
+- Send a `call_request_*` event to PostHog: the recorder keeps them in its own
+  Chrome (see [PostHog events](#posthog-events)).
 - Open any host other than `the-starters-3-0.webflow.io`, or touch production.
   `--local-code` (and `--theme` with it) only changes what this checker's own
   Chrome receives for five jsDelivr URLs; it changes nothing that anyone else
@@ -462,6 +474,15 @@ declined):
 | Same, final | 24 passed, 4 failed. **e2e 3 passed live:** Book this call on the Thu 17 Dec card (status open, close time passed) showed "This call request is no longer open." and raised no event, opened no chooser and no dialog. e2e 1 and 2: `not decided`, no open card from the test Starter (the Fri 18 Dec card is declined), so the book, chooser and decline checks did not run. |
 | Orchestrator re-check: `--local-code --card-buttons`, no `--theme` | 23 passed, 4 failed (one line fewer: no theme setup line). Staging's default `the-starters-3-0` theme is byte-identical to `main` and draws the card. e2e 3 passed; the 4 failures are only the missing open card and the three e2e 1 and 2 lines that need it. |
 | US-006 review: `--canary-only`, then `--local-code --card-buttons` (review fixes: conversation ids that disagree are refused, the decline dialog takes the focus, the decline-listener guard) | 3 passed; then 23 passed, 4 failed, the same 4 lines. e2e 3 passed live with the review's `fromMessageAction`, so TalkJS's real event names one conversation. Nothing booked, paid, sent or declined. |
+
+US-007, 2026-12-21 (this branch, `--local-code`; the checker's recorder
+kept every `call_request_*` capture in its own Chrome, so nothing reached
+PostHog; nothing booked, paid, sent or declined):
+
+| Run | Result |
+| --- | --- |
+| `--local-code --card-buttons` | 28 passed, 1 failed. `brand: one call_request_book_clicked recorded per Book this call press, allowed keys only` passed for 2 presses (the closed Thu 17 Dec card and the open card), keys `call_types, hours_until_call, platform, role, status`. `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys only` passed with the same keys. The 1 failure is the known test data: the chooser stayed shut because the test Starter's call availability could not be confirmed (Schedule a call hidden). |
+| `--local-code --call-request-row` | 26 passed, 6 failed. `starter: expected row state: not decided: the agreed Thursday 5pm has passed`, so the suggestion, its timing, the read-time count, `starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys only` and the picker printed `not run`. The seeded time (Thu 17 Dec) is over; a fresh agreed time needs a new owner-approved seed before the row check can decide again. Row files served with the tag's query, no row and no read-time call for the Brand. |
 
 ## Hand-off contract and adapter
 
@@ -881,7 +902,8 @@ members' own messages: system messages and `call_request` cards do not count.
 
 - Sends a TalkJS message or card itself: the only write is the adapter's,
   after the Starter presses Send.
-- Sends PostHog events (US-007 adds them).
+- Sends a PostHog property beyond the five allowed ones, or any id, name,
+  time or text (see [PostHog events](#posthog-events)).
 - Calls a booking endpoint, checks a calendar or applies a notice rule (JP's).
 - Logs ids, times or message text: staging console lines name codes only.
 
@@ -1287,7 +1309,81 @@ never printed.
 
 ## PostHog events
 
-Filled in by US-007.
+US-007. Six events tell the team how often suggestions show and turn into
+requests, and what Brands do with the card. Staging only: they live in
+files `v3/messages.js` loads only on the exact staging host and localhost,
+and `trackAction` refuses every other host as well.
+
+### The events
+
+| Event | Fires | Properties |
+| --- | --- | --- |
+| `call_request_suggestion_shown` | Once when the Starter's row draws a suggested time for a conversation: the panel's own "rendered" message, or the overlay once it is built. A redraw, a new read of the same time, a panel reload or coming back to the conversation sends nothing more; another conversation or another time counts again (per page load). | `role`, `source`, `hours_until_call` |
+| `call_request_suggestion_dismissed` | Once when the Starter presses the suggestion's x. | `role`, `source`, `hours_until_call` |
+| `call_request_sent` | Once after the adapter reports a new request sent. A Change (a new time for an open request) is not counted, nor is a send the adapter refuses. | `role`, `call_types`, `status`, `hours_until_call`, and `source` when the picker opened from a suggestion |
+| `call_request_cancelled` | Once after the adapter reports a cancel (server mode; client mode answers `backend_not_connected` and nothing is sent). | `role`, `call_types`, `status`, `hours_until_call` |
+| `call_request_book_clicked` | Once per Brand press on Book this call, after the press's own work (the event, the chooser or the note). | `role`, `call_types`, `status`, `hours_until_call` |
+| `call_request_decline_clicked` | Once per Brand press on Decline, on the press, before the confirm; the confirm and Keep it send nothing more. | `role`, `call_types`, `status`, `hours_until_call` |
+
+A Starter's press on a card a Brand forged, a press the buttons ignore
+(one already in flight, or Decline while its dialog is open), a card that
+does not parse and an action event with no conversation send nothing.
+
+### Properties
+
+`trackAction` in [`v3/call-request-adapter.js`](../../v3/call-request-adapter.js)
+builds the properties from `ANALYTICS_KEYS` only, and each value must be
+one it may be; anything else a caller passes is dropped.
+
+| Property | Values |
+| --- | --- |
+| `role` | `starter` or `brand` |
+| `call_types` | The call types the card or request offers: `["free"]`, `["paid"]` or `["free", "paid"]` |
+| `status` | The card's or request's status when the action happened: one of the card statuses. An open card whose booking has closed counts as `expired`. |
+| `source` | Where the suggested time came from: `ai` (read-time) or `text` (the text match after read-time did not read the chat) |
+| `hours_until_call` | Whole hours from now to the call's start, rounded; 0 when the start has passed, capped at a year and a day |
+
+`utils/posthog-track.js` adds `platform` (`v3` on staging). Never sent:
+names, emails, member, conversation, request or message ids, message text,
+timezones, start times or times of day.
+
+Each event goes after the action's own work, inside a try/catch. A
+tracker that is missing or throws changes nothing about the action; the
+row and the buttons then warn `tracking failed` on the staging console
+only when `trackAction` itself throws.
+
+Staging's PostHog posts to `https://ph.thestarters.com`, the real project,
+so events from people using staging are real analytics data (PostHog's own
+`$host` tells them apart). An event's timestamp plus `hours_until_call`
+gives the call's start to within an hour.
+
+### Staging check
+
+Every signed-in `/messages` page the staging checker opens, in every mode,
+wraps `window.posthog.capture` before any page script runs. Captures whose
+name starts `call_request_` are kept in the page as their name and sorted
+property keys, never a value, and are not forwarded, so a check run never
+reaches PostHog. Every other capture goes through unchanged. The checks
+print names and keys only:
+
+| Run | Check |
+| --- | --- |
+| `--call-request-row` | `starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys only` (after the 6 s quiet wait, nothing else recorded on the Starter's page); with Request sent instead, `starter: no call_request_suggestion_shown recorded while the row shows Request sent` |
+| `--send-suggested-request` (owner's go only) | `starter: exactly one call_request_sent recorded for the send, allowed keys only` (US-007 e2e 1) |
+| `--card-buttons` | `brand: one call_request_book_clicked recorded per Book this call press, allowed keys only` (presses as the buttons count them) and `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys only` (read while the dialog asks, and again after the confirm) |
+
+"Allowed keys only" means exactly the keys that event carries in these
+runs, plus `platform`, and nothing outside `ANALYTICS_KEYS`. A recorder
+that is not on `window.posthog.capture` (no PostHog on the page) fails the
+check.
+
+Unit tests: `node --test v3/call-request-adapter.test.js
+v3/messages-call-request.test.js v3/call-request-card-actions.test.js`
+(the allowlist, each event once with its properties, and US-007 e2e 2: with
+the tracker missing or throwing, the send still goes through the adapter and
+the row shows Request sent), and `node --test
+scripts/staging-messages-e2e.test.mjs` (the recorder, with the real
+`utils/posthog-track.js`, and the checks).
 
 ## Staging proof and hand-off to JP
 

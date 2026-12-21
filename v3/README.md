@@ -5502,6 +5502,12 @@ the error reasons and the events are defined in the
 [card buttons](#messages-call-request-card-buttons); status and the live send
 check are in the
 [wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#hand-off-contract-and-adapter).
+It also holds the call request PostHog events both of those send (US-007,
+not part of JP's contract): `trackAction` sends one of six `call_request_*`
+events through `utils/posthog-track.js`, with the properties rebuilt from an
+allowlist (`role`, `call_types`, `status`, `source`, `hours_until_call`), on
+the staging site and localhost only, and never throws. See
+[PostHog events](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#posthog-events).
 
 ```sh
 node --test v3/call-request-adapter.test.js
