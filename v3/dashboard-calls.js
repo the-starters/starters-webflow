@@ -17,6 +17,16 @@
   const BOOKINGS_PATH = '/booking_record/get/v3'
   const CONFIRM_PATH = '/booking/confirm/v3'
   const CONFIRM_FAILURE_COPY = 'The call could not be confirmed. Please try again.'
+  // booking/confirm/v3 answers with these texts when Nylas did not answer the
+  // confirm in time, or while that first attempt is still being settled. A
+  // retry with the same stored attempt key is safe and finishes the confirm,
+  // so the Starter gets plain retry copy instead of the internal text.
+  const CONFIRM_PENDING_COPY =
+    'Confirming is taking longer than usual. Wait a minute, then press Confirm again. The call will not be booked twice.'
+  const CONFIRM_RETRY_SAFE_ERRORS = [
+    'Provider confirmation outcome is unknown; reconciliation is required',
+    'Another booking action requires completion or reconciliation',
+  ]
   const DASHBOARD_CALL_MODULES = [
     {
       globalName: 'StartersDashboardCallActions',
@@ -507,6 +517,13 @@
         return false
       }
     })
+  }
+
+  function confirmFailureCopy(serverMessage) {
+    const message = clean(serverMessage)
+    if (!message) return CONFIRM_FAILURE_COPY
+    if (CONFIRM_RETRY_SAFE_ERRORS.includes(message)) return CONFIRM_PENDING_COPY
+    return message
   }
 
   function waitForMemberstack(timeoutMs) {
@@ -3973,7 +3990,7 @@
         console.error('[dashboard-calls] confirmation failed closed:', error && error.message)
         // A failure after the server confirmed (key cleanup or the list
         // refresh) must not tell the Starter the call was not confirmed.
-        if (!confirmed) showError(serverMessage || CONFIRM_FAILURE_COPY)
+        if (!confirmed) showError(confirmFailureCopy(serverMessage))
       } finally {
         try {
           await releaseConfirmation(claim)
