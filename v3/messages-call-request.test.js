@@ -1762,6 +1762,9 @@ test('US-007 e2e 2: with the tracker missing or throwing, the suggestion, the di
     assert.equal(p.container.querySelector('[data-starters-call-request-row]').textContent, 'Request sent' + THURSDAY_LABEL + 'ChangeCancel', label)
     assert.equal(p.controller.snapshot().dialog, '', label)
     if (options.tracker && options.tracker.events) assert.deepEqual(options.tracker.events, [], label)
+    // Only a throwing trackAction reaches the row's own catch, which names a
+    // code on the staging console.
+    assert.equal(p.calls.warnings.includes('[messages-call-request] tracking failed'), typeof options.trackAction === 'function', label)
 
     const q = await overlayPage(options)
     rowButton(q, 'dismiss').click()

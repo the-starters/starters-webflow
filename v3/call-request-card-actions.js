@@ -305,7 +305,9 @@
         if (!check.card) return
         const status = check.card.status === 'open' && !check.open ? 'expired' : check.card.status
         api.trackAction(name, { role, callTypes: check.card.callTypes, status, startUtc: check.card.startUtc }, { window: win, now })
-      } catch (error) {}
+      } catch (error) {
+        warn('tracking failed')
+      }
     }
 
     /* ---------- Book this call ---------- */

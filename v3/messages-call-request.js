@@ -852,7 +852,9 @@
       try {
         if (!adapterApi || typeof adapterApi.trackAction !== 'function') return
         adapterApi.trackAction(name, Object.assign({}, details, { role: 'starter' }), { window: win, now })
-      } catch (error) {}
+      } catch (error) {
+        warn('tracking failed')
+      }
     }
 
     // Where the suggestion came from: read-time, or the text match after

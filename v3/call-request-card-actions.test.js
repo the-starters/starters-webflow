@@ -749,6 +749,9 @@ test('US-007: a missing or throwing tracker changes nothing: Book opens the choo
     assert.equal(p.note(), adapterApi.REASONS.backend_not_connected, label)
     assert.deepEqual(p.controller.snapshot().counts, { book: 1, decline: 1 }, label)
     if (options.tracker && options.tracker.events) assert.deepEqual(options.tracker.events, [], label)
+    // Only a throwing trackAction reaches the buttons' own catch, which names
+    // a code on the staging console.
+    assert.equal(p.calls.warnings.includes('[call-request-card-actions] tracking failed'), typeof options.trackAction === 'function', label)
   }
 })
 
