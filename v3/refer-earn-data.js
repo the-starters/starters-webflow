@@ -52,6 +52,17 @@
  * After the sections draw, "$[amount]", "within [X] days" and "[payout timing
  * from Program rules]" in the page's text are filled from the program rules.
  *
+ * Get paid card: for someone with a code, after the sections draw, POST
+ * /payout-email {member_token} reads the PayPal email we pay rewards to. The card
+ * shows it with Change, or a field and Save ({member_token, email}); "Paid so far"
+ * shows once we have paid them. It is drawn here, not in the Designer, as the last
+ * block of the earnings summary ([data-re-stats]); if earnings did not load, as a
+ * card above .refer-earn_columns. An authored element with data-re-payout-slot,
+ * if the page has one, holds it instead. The card is [data-re-payout]; it gets
+ * data-re-payout-attention="true" while money is earned or on its way (earned
+ * minus paid in the /stats totals) and there is no email to send it to. A 404
+ * (route not deployed), not enrolled or signed out draws no card.
+ *
  * Staging hosts log `[starters refer earn data]` lines to the console;
  * production stays silent (repo convention).
  */
@@ -553,6 +564,333 @@
         columns.style.display = 'none'
     }
 
+    /* ------------------------------ Get paid card ---------------------------- */
+
+    /** The same check as aff-api POST /payout-email: something@something.something, 254 characters at most. */
+    var EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+
+    var isEmail = function (value) {
+        var email = typeof value === 'string' ? value.trim() : ''
+        return email.length <= 254 && EMAIL.test(email)
+    }
+
+    /** "$1,250.50" and "$300.00": money already paid, always with the cents. */
+    var exactDollars = function (cents) {
+        return '$' + (cents / 100).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+    }
+
+    /** "Paid so far: $300.00", or null before the first payout. */
+    var paidText = function (paidCents) {
+        return typeof paidCents === 'number' && isFinite(paidCents) && paidCents > 0 ? 'Paid so far: ' + exactDollars(paidCents) : null
+    }
+
+    /** Rewards earned and not paid yet (waiting out the hold or due), from the /stats totals; 0 without them. */
+    var owedCents = function (stats) {
+        var totals = (stats && stats.totals) || {}
+        var earned = typeof totals.earnedCents === 'number' ? totals.earnedCents : 0
+        var paid = typeof totals.paidCents === 'number' ? totals.paidCents : 0
+        return Math.max(0, earned - paid)
+    }
+
+    /** The card asks for attention when money is earned or on its way and there is no PayPal email to send it to. */
+    var needsAttention = function (email, stats) {
+        return !email && owedCents(stats) > 0
+    }
+
+    var PAYOUT_COPY = {
+        title: 'Get paid',
+        line: 'We pay rewards by PayPal. Add the email of your PayPal account.',
+        field: 'PayPal email',
+        saved: 'Saved.',
+        loadFailed: 'We couldn’t load your PayPal email. Try again in a moment.',
+    }
+
+    /** What a failed save says; the field keeps what was typed. */
+    var SAVE_MESSAGES = {
+        'invalid-email': 'That doesn’t look like an email address.',
+        'rate-limited': 'Too many tries. Wait a minute, then try again.',
+        'signed-out': 'You’re signed out. Sign in again, then save your email.',
+        error: 'Couldn’t save. Try again in a minute.',
+    }
+
+    /** A /payout-email answer: ready (email, paidCents), not-enrolled, invalid-email, signed-out, rate-limited, off (404) or error. */
+    var payoutAnswer = function (result) {
+        var reply = result && result.reply
+        if (reply && reply.ok === true) {
+            if (reply.enrolled !== true) return { state: 'not-enrolled' }
+            return {
+                state: 'ready',
+                email: typeof reply.payoutEmail === 'string' && reply.payoutEmail ? reply.payoutEmail : null,
+                paidCents: typeof reply.paidCents === 'number' && isFinite(reply.paidCents) ? reply.paidCents : 0,
+            }
+        }
+        var error = reply && reply.error
+        if (error === 'invalid_email') return { state: 'invalid-email' }
+        if (error === 'invalid_member') return { state: 'signed-out' }
+        if (error === 'rate_limited' || (result && result.status === 429)) return { state: 'rate-limited' }
+        // the route isn't deployed, or the server has no Memberstack key
+        if (result && result.status === 404) return { state: 'off' }
+        return { state: 'error' }
+    }
+
+    /** POST /payout-email {member_token}: the member's PayPal email and what we have paid them. */
+    var readPayout = async function (ctx) {
+        try {
+            var token = await memberToken(ctx.memberstack)
+            if (!token) return { state: 'signed-out' }
+            return payoutAnswer(await post(ctx.base, 'payout-email', { member_token: token }))
+        } catch (error) {
+            log('payout email read failed: ' + (error && error.message ? error.message : String(error)))
+            return { state: 'error' }
+        }
+    }
+
+    /** POST /payout-email {member_token, email}: saved (with the email as stored), or why not. */
+    var savePayout = async function (ctx, email) {
+        try {
+            var token = await memberToken(ctx.memberstack)
+            if (!token) return { state: 'signed-out' }
+            var answer = payoutAnswer(await post(ctx.base, 'payout-email', { member_token: token, email: String(email).trim() }))
+            if (answer.state === 'ready') return answer.email ? { state: 'saved', email: answer.email, paidCents: answer.paidCents } : { state: 'error' }
+            return SAVE_MESSAGES[answer.state] ? answer : { state: 'error' }
+        } catch (error) {
+            log('payout email save failed: ' + (error && error.message ? error.message : String(error)))
+            return { state: 'error' }
+        }
+    }
+
+    /** The page's small button, built the way its States embed builds Try again. */
+    var SMALL_BUTTON = 'w-variant-27ed3d18-8cbb-ccab-ea95-dfb46e9fe071'
+
+    var pageButton = function (id, label, style, type) {
+        var wrap = document.createElement('div')
+        wrap.className = 'button_main-wrap'
+        wrap.setAttribute('data-button-theme', 'black')
+        wrap.setAttribute('data-button-style', style)
+        var clickable = document.createElement('div')
+        clickable.className = 'clickable_wrap'
+        var button = document.createElement('button')
+        button.type = type
+        button.className = 'clickable_btn'
+        button.setAttribute('aria-labelledby', id)
+        clickable.appendChild(button)
+        var element = document.createElement('div')
+        element.className = 'button_main-element ' + SMALL_BUTTON
+        var text = document.createElement('div')
+        text.className = 'button_main-text'
+        text.id = id
+        text.textContent = label
+        element.appendChild(text)
+        wrap.appendChild(clickable)
+        wrap.appendChild(element)
+        return { wrap: wrap, button: button, text: text }
+    }
+
+    var setButtonOn = function (b, on) {
+        b.button.disabled = !on
+        b.wrap.style.opacity = on ? '' : '0.5'
+        if (on) b.wrap.removeAttribute('aria-disabled')
+        else b.wrap.setAttribute('aria-disabled', 'true')
+    }
+
+    var focus = function (el) {
+        if (el && typeof el.focus === 'function') el.focus()
+    }
+
+    /** Layout for the card, keyed on its data attributes; colours are the page's own. */
+    var PAYOUT_CSS = [
+        '[data-re-payout]{display:flex;flex-direction:column;gap:.75rem;color:var(--colors--black-olive)}',
+        '[data-re-stats]>[data-re-payout]{padding-top:1.5rem;border-top:1px solid var(--colors--silver)}',
+        '[data-re-payout-card]{max-width:25rem;padding:1.5rem;background:var(--colors--white);border:1px solid var(--colors--silver);border-radius:.375rem}',
+        '[data-re-payout][data-re-payout-attention]{padding:1rem;border:0;border-radius:.375rem;background:var(--colors--sunny-melon)}',
+        '[data-re-payout] p{margin:0}',
+        '[data-re-payout] [hidden]{display:none!important}',
+        '[data-re-payout-row]{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}',
+        '[data-re-payout-email]{flex:1 1 10rem;min-width:0;font-weight:600;overflow-wrap:anywhere}',
+        '[data-re-payout-input]{flex:1 1 12rem;min-width:0;margin:0;padding:.625rem .75rem;border:1px solid var(--refer-earn--ring,#d1d1cf);border-radius:.375rem;background:var(--refer-earn--field,#f4f4f2);color:inherit;font:inherit;font-size:.875rem;line-height:1.5}',
+        '[data-re-payout-input]:focus{outline:2px solid var(--colors--black-olive);outline-offset:1px}',
+    ].join('\n')
+
+    var addPayoutStyle = function () {
+        if (!document.head || document.getElementById('re-payout-style')) return
+        var style = document.createElement('style')
+        style.id = 're-payout-style'
+        style.textContent = PAYOUT_CSS
+        document.head.appendChild(style)
+    }
+
+    /**
+     * The Get paid card for a /payout-email read: the email on file with Change, or a field
+     * and Save (off until the field holds an email), and Paid so far once we have paid. A read
+     * that failed shows a note and Try again. Everything is set with textContent.
+     */
+    var payoutCard = function (ctx, read, stats) {
+        var st = { email: null, paidCents: 0, mode: 'failed', busy: false }
+        var take = function (answer) {
+            st.email = answer.email || null
+            st.paidCents = answer.paidCents || 0
+            st.mode = st.email ? 'view' : 'edit'
+        }
+        if (read.state === 'ready') take(read)
+
+        var make = function (tag, attr, text, className) {
+            var el = document.createElement(tag)
+            if (attr) el.setAttribute(attr[0], attr[1])
+            if (className) el.className = className
+            if (text) el.textContent = text
+            return el
+        }
+        var card = make('div', ['data-re-payout', ''])
+        var title = make('div', ['role', 'heading'], PAYOUT_COPY.title, 'refer-earn_stats-label')
+        title.setAttribute('aria-level', '3')
+        var line = make('p', null, PAYOUT_COPY.line, 'refer-earn_stats-sub')
+
+        var view = make('div', ['data-re-payout-row', 'view'])
+        var shown = make('span', ['data-re-payout-email', ''])
+        var change = pageButton('re-payout-change', 'Change', 'secondary', 'button')
+        view.appendChild(shown)
+        view.appendChild(change.wrap)
+
+        var form = make('form', ['data-re-payout-row', 'form'])
+        form.noValidate = true
+        var input = make('input', ['data-re-payout-input', ''])
+        input.type = 'email'
+        input.name = 'paypal-email'
+        input.autocomplete = 'email'
+        input.maxLength = 254
+        input.placeholder = PAYOUT_COPY.field
+        input.setAttribute('aria-label', PAYOUT_COPY.field)
+        input.setAttribute('inputmode', 'email')
+        input.setAttribute('autocapitalize', 'off')
+        input.setAttribute('spellcheck', 'false')
+        var save = pageButton('re-payout-save', 'Save', 'primary', 'submit')
+        var cancel = pageButton('re-payout-cancel', 'Cancel', 'secondary', 'button')
+        form.appendChild(input)
+        form.appendChild(save.wrap)
+        form.appendChild(cancel.wrap)
+
+        var paid = make('p', ['data-re-payout-paid', ''], '', 'refer-earn_stats-sub')
+        var status = make('p', ['role', 'status'])
+        status.setAttribute('aria-live', 'polite')
+        status.setAttribute('data-re-payout-status', '')
+        var retry = pageButton('re-payout-retry', 'Try again', 'secondary', 'button')
+        ;[title, line, view, form, paid, status, retry.wrap].forEach(function (el) {
+            card.appendChild(el)
+        })
+
+        var render = function () {
+            var failed = st.mode === 'failed'
+            if (!failed && needsAttention(st.email, stats)) card.setAttribute('data-re-payout-attention', 'true')
+            else card.removeAttribute('data-re-payout-attention')
+            view.hidden = st.mode !== 'view'
+            form.hidden = st.mode !== 'edit'
+            cancel.wrap.hidden = !st.email
+            retry.wrap.hidden = !failed
+            shown.textContent = st.email || ''
+            var paidLine = failed ? null : paidText(st.paidCents)
+            paid.hidden = !paidLine
+            paid.textContent = paidLine || ''
+            input.readOnly = st.busy
+            setButtonOn(save, !st.busy && isEmail(input.value))
+            setButtonOn(cancel, !st.busy)
+            setButtonOn(retry, !st.busy)
+        }
+        var say = function (text) {
+            status.textContent = text || ''
+        }
+
+        input.addEventListener('input', render)
+        change.button.addEventListener('click', function () {
+            if (st.busy) return
+            st.mode = 'edit'
+            input.value = st.email || ''
+            say('')
+            render()
+            focus(input)
+        })
+        cancel.button.addEventListener('click', function () {
+            if (st.busy || !st.email) return
+            st.mode = 'view'
+            say('')
+            render()
+            focus(change.button)
+        })
+        form.addEventListener('submit', async function (event) {
+            if (event && typeof event.preventDefault === 'function') event.preventDefault()
+            if (st.busy || st.mode !== 'edit' || !isEmail(input.value)) return
+            st.busy = true
+            save.text.textContent = 'Saving…'
+            say('')
+            render()
+            var saved = await savePayout(ctx, input.value)
+            log('payout email save: ' + saved.state)
+            st.busy = false
+            save.text.textContent = 'Save'
+            if (saved.state === 'saved') {
+                take(saved)
+                say(PAYOUT_COPY.saved)
+                render()
+                focus(change.button)
+                return
+            }
+            say(SAVE_MESSAGES[saved.state] || SAVE_MESSAGES.error)
+            render()
+        })
+        retry.button.addEventListener('click', async function () {
+            if (st.busy) return
+            st.busy = true
+            render()
+            var again = await readPayout(ctx)
+            log('payout email read (again): ' + again.state)
+            st.busy = false
+            if (again.state === 'ready') {
+                take(again)
+                say('')
+            }
+            render()
+        })
+
+        if (st.mode === 'failed') say(PAYOUT_COPY.loadFailed)
+        render()
+        return card
+    }
+
+    /** Where the card goes: an authored slot, the end of the earnings summary, or above the earnings columns. */
+    var payoutSpot = function (earningsFailed) {
+        if (document.querySelector('[data-re-payout]')) return null
+        var slot = document.querySelector('[data-re-payout-slot]')
+        if (slot) return function (card) { slot.appendChild(card) }
+        var panel = earningsFailed ? null : document.querySelector('[data-re-stats]')
+        if (panel) return function (card) { panel.appendChild(card) }
+        var columns = document.querySelector('.refer-earn_columns')
+        if (columns && columns.parentNode) {
+            return function (card) {
+                card.setAttribute('data-re-payout-card', '')
+                columns.before(card)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Draws the Get paid card for someone with a code: reads /payout-email, then shows the card
+     * unless the route is off, they aren't enrolled or are signed out. Returns the card or null.
+     */
+    var showPayout = async function (ctx, stats, earningsFailed) {
+        var spot = payoutSpot(earningsFailed)
+        if (!spot) {
+            log('no place for the Get paid card')
+            return null
+        }
+        var read = await readPayout(ctx)
+        log('payout email: ' + read.state)
+        if (read.state !== 'ready' && read.state !== 'error' && read.state !== 'rate-limited') return null
+        addPayoutStyle()
+        var card = payoutCard(ctx, read, stats)
+        spot(card)
+        return card
+    }
+
     /* --------------------------------- boot --------------------------------- */
 
     var run = async function () {
@@ -571,6 +909,11 @@
             if (todo.rules) fillPage(todo.rules)
             if (todo.note) showNote(todo.note, ctx)
             if (todo.earningsFailed) showEarningsFailed()
+            if (result.state === 'ready') {
+                showPayout(ctx, result.stats, todo.earningsFailed).catch(function (error) {
+                    log('Get paid card failed: ' + (error && error.message ? error.message : String(error)))
+                })
+            }
         })
     }
 
@@ -593,6 +936,16 @@
         join: join,
         apply: apply,
         NOTES: NOTES,
+        isEmail: isEmail,
+        paidText: paidText,
+        owedCents: owedCents,
+        needsAttention: needsAttention,
+        readPayout: readPayout,
+        savePayout: savePayout,
+        payoutCard: payoutCard,
+        showPayout: showPayout,
+        PAYOUT_COPY: PAYOUT_COPY,
+        SAVE_MESSAGES: SAVE_MESSAGES,
     }
 
     run().catch(function (error) {
