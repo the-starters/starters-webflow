@@ -63,6 +63,11 @@
  * minus paid in the /stats totals) and there is no email to send it to. A 404
  * (route not deployed), not enrolled or signed out draws no card.
  *
+ * A Starter whose connected Stripe account is ready (stripeReady in the /payout-email
+ * answer) is paid by Stripe transfer into the account they connected at Build Profile.
+ * Their card says so, with "Paid so far" once we have paid them, and has no PayPal
+ * field, no Change and never asks for attention. stripeReady false or missing: PayPal.
+ *
  * Staging hosts log `[starters refer earn data]` lines to the console;
  * production stays silent (repo convention).
  */
@@ -600,6 +605,7 @@
     var PAYOUT_COPY = {
         title: 'Get paid',
         line: 'We pay rewards by PayPal. Add the email of your PayPal account.',
+        stripeLine: 'We pay your rewards straight to the Stripe account you connected. There’s nothing to set up.',
         field: 'PayPal email',
         saved: 'Saved.',
         loadFailed: 'We couldn’t load your PayPal email. Try again in a moment.',
@@ -613,7 +619,11 @@
         error: 'Couldn’t save. Try again in a minute.',
     }
 
-    /** A /payout-email answer: ready (email, paidCents), not-enrolled, invalid-email, signed-out, rate-limited, off (404) or error. */
+    /**
+     * A /payout-email answer: ready (email, paidCents, stripeReady), not-enrolled, invalid-email,
+     * signed-out, rate-limited, off (404) or error. stripeReady is true only when the server says
+     * so; missing means PayPal.
+     */
     var payoutAnswer = function (result) {
         var reply = result && result.reply
         if (reply && reply.ok === true) {
@@ -622,6 +632,7 @@
                 state: 'ready',
                 email: typeof reply.payoutEmail === 'string' && reply.payoutEmail ? reply.payoutEmail : null,
                 paidCents: typeof reply.paidCents === 'number' && isFinite(reply.paidCents) ? reply.paidCents : 0,
+                stripeReady: reply.stripeReady === true,
             }
         }
         var error = reply && reply.error
@@ -722,14 +733,16 @@
     /**
      * The Get paid card for a /payout-email read: the email on file with Change, or a field
      * and Save (off until the field holds an email), and Paid so far once we have paid. A read
-     * that failed shows a note and Try again. Everything is set with textContent.
+     * that failed shows a note and Try again. A Starter paid by Stripe (stripeReady) gets a line
+     * saying so and Paid so far, with no PayPal field and no Change. Everything is set with
+     * textContent.
      */
     var payoutCard = function (ctx, read, stats) {
         var st = { email: null, paidCents: 0, mode: 'failed', busy: false }
         var take = function (answer) {
             st.email = answer.email || null
             st.paidCents = answer.paidCents || 0
-            st.mode = st.email ? 'view' : 'edit'
+            st.mode = answer.stripeReady === true ? 'stripe' : st.email ? 'view' : 'edit'
         }
         if (read.state === 'ready') take(read)
 
@@ -780,8 +793,16 @@
 
         var render = function () {
             var failed = st.mode === 'failed'
-            if (!failed && needsAttention(st.email, stats)) card.setAttribute('data-re-payout-attention', 'true')
+            var stripe = st.mode === 'stripe'
+            if (stripe) {
+                // paid into the Stripe account they connected: no PayPal field, no Change, no Try again
+                ;[view, form, retry.wrap].forEach(function (el) {
+                    if (el.parentNode) el.remove()
+                })
+            }
+            if (!failed && !stripe && needsAttention(st.email, stats)) card.setAttribute('data-re-payout-attention', 'true')
             else card.removeAttribute('data-re-payout-attention')
+            line.textContent = stripe ? PAYOUT_COPY.stripeLine : PAYOUT_COPY.line
             view.hidden = st.mode !== 'view'
             form.hidden = st.mode !== 'edit'
             cancel.wrap.hidden = !st.email

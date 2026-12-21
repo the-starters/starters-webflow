@@ -575,7 +575,7 @@ test('Get paid: only email-shaped input counts, the paid line has cents, and att
 
 test('Get paid: reading and saving post the member token (and the trimmed email) to /payout-email, and map each answer', async () => {
     const read = load({ 'payout-email': ON_FILE })
-    same(await read.api.readPayout({ base: API, memberstack: signedIn('tok-4') }), { state: 'ready', email: MAYA_PAYPAL, paidCents: 30000 })
+    same(await read.api.readPayout({ base: API, memberstack: signedIn('tok-4') }), { state: 'ready', email: MAYA_PAYPAL, paidCents: 30000, stripeReady: false })
     same(read.calls.map((c) => [c.url, c.body]), [[API + '/payout-email' + PIN, { member_token: 'tok-4' }]])
 
     const saved = load({ 'payout-email': payoutReply({ payoutEmail: MAYA_PAYPAL }) })
@@ -774,4 +774,90 @@ test('Get paid: a failed read shows a note and Try again, which reads again', as
     assert.equal(page.part('[data-re-payout-row="form"]').hidden, false)
     assert.equal(page.wrapOf('re-payout-retry').hidden, true)
     assert.equal(page.card.getAttribute('data-re-payout-attention'), 'true')
+})
+
+/* --------------------------- Get paid card: Stripe --------------------------- */
+
+const STRIPE_CARD = 'Get paid We pay your rewards straight to the Stripe account you connected. There’s nothing to set up.'
+
+/** No PayPal field, no Change, Save, Cancel or Try again anywhere in the card, hidden or not. */
+function assertNoPayPalForm(page, label) {
+    for (const selector of ['[data-re-payout-input]', '[data-re-payout-row="form"]', '[data-re-payout-row="view"]', '[data-re-payout-email]', 'form', 'input']) {
+        assert.equal(page.part(selector), null, label + ': no ' + selector)
+    }
+    for (const id of ['re-payout-change', 're-payout-save', 're-payout-cancel', 're-payout-retry']) assert.equal(page.buttonOf(id), null, label + ': no ' + id)
+    assert.doesNotMatch(page.card.text(), /PayPal|Change|Save|Cancel|Try again/, label)
+}
+
+test('Get paid, Stripe: a Starter paid by Stripe is told so, with the paid line, no PayPal field or Change, and no attention', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': payoutReply({ stripeReady: true, paidCents: 30000 }) })
+    assert.ok(page.card, 'the card is drawn')
+    assert.equal(page.panel.children[page.panel.children.length - 1], page.card, 'still the last block of the earnings summary')
+    assert.equal(page.card.shown(), STRIPE_CARD + ' Paid so far: $300.00')
+    assert.equal(page.part('[role="heading"]').textContent, 'Get paid')
+    assertNoPayPalForm(page, 'Stripe')
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false, '$550 on its way and no PayPal email, but Stripe pays it')
+    assert.equal(page.payoutCalls().length, 1, 'read once, nothing saved')
+
+    const withFallback = await earningsPage({
+        join: JOIN_READY,
+        stats: STATS_READY,
+        'payout-email': payoutReply({ stripeReady: true, payoutEmail: MAYA_PAYPAL, payoutEmailUpdatedAt: '2026-12-20T09:00:00.000Z', paidCents: 125050 }),
+    })
+    assert.equal(withFallback.card.shown(), STRIPE_CARD + ' Paid so far: $1,250.50')
+    assert.doesNotMatch(withFallback.card.text(), /maya\.reyes/, 'a PayPal email on file is not shown')
+    assertNoPayPalForm(withFallback, 'Stripe with a PayPal email on file')
+    assert.equal(withFallback.card.hasAttribute('data-re-payout-attention'), false)
+})
+
+test('Get paid, Stripe: no paid line before the first payout, and still no attention with money on its way', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': payoutReply({ stripeReady: true }) })
+    assert.equal(page.card.shown(), STRIPE_CARD)
+    assert.equal(page.part('[data-re-payout-paid]').hidden, true)
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false)
+    assertNoPayPalForm(page, 'Stripe, nothing paid')
+
+    const noEarnings = await earningsPage({ join: JOIN_READY, stats: { status: 500, body: null }, 'payout-email': payoutReply({ stripeReady: true, paidCents: 30000 }) })
+    assert.ok(noEarnings.card.hasAttribute('data-re-payout-card'), 'earnings didn’t load: a card of its own above the columns')
+    assert.equal(noEarnings.card.shown(), STRIPE_CARD + ' Paid so far: $300.00')
+    assert.equal(noEarnings.card.hasAttribute('data-re-payout-attention'), false)
+})
+
+test('Get paid, Stripe: a failed read, then Try again finding a ready Stripe account, shows the Stripe card', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': [{ status: 500, body: null }, payoutReply({ stripeReady: true, paidCents: 30000 })] })
+    assert.match(page.card.shown(), /Try again$/)
+    await page.buttonOf('re-payout-retry').fire('click')
+    assert.equal(page.payoutCalls().length, 2)
+    assert.equal(page.card.shown(), STRIPE_CARD + ' Paid so far: $300.00')
+    assertNoPayPalForm(page, 'Stripe after Try again')
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false)
+})
+
+test('Get paid: a /payout-email answer without stripeReady is the PayPal card, exactly as with stripeReady false', async () => {
+    const readWith = async (answer) => load({ 'payout-email': answer }).api.readPayout({ base: API, memberstack: signedIn() })
+    same(await readWith(NO_EMAIL), { state: 'ready', email: null, paidCents: 0, stripeReady: false }, 'missing')
+    same(await readWith(payoutReply({ stripeReady: false })), { state: 'ready', email: null, paidCents: 0, stripeReady: false }, 'false')
+    for (const odd of ['true', 1, null]) assert.equal((await readWith(payoutReply({ stripeReady: odd }))).stripeReady, false, 'only true means Stripe: ' + JSON.stringify(odd))
+    assert.ok(!('stripeReady' in NO_EMAIL.body), 'the fixture really leaves it out')
+
+    const look = (page) => ({
+        shown: page.card.shown(),
+        attention: page.card.getAttribute('data-re-payout-attention'),
+        form: page.part('[data-re-payout-row="form"]').hidden,
+        view: page.part('[data-re-payout-row="view"]').hidden,
+        cancel: page.wrapOf('re-payout-cancel').hidden,
+        paid: page.part('[data-re-payout-paid]').hidden,
+    })
+    for (const [missing, explicit] of [
+        [NO_EMAIL, payoutReply({ stripeReady: false })],
+        [ON_FILE, { status: 200, body: { ...ON_FILE.body, stripeReady: false } }],
+    ]) {
+        const a = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': missing })
+        const b = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': explicit })
+        assert.deepEqual(look(a), look(b))
+        assert.match(a.card.shown(), /^Get paid We pay rewards by PayPal\. Add the email of your PayPal account\./)
+        assert.ok(a.part('[data-re-payout-input]'), 'the PayPal field is there')
+    }
+    const noEmail = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': NO_EMAIL })
+    assert.equal(noEmail.card.getAttribute('data-re-payout-attention'), 'true', 'missing stripeReady, no email and money on its way: still asks')
 })
