@@ -2,58 +2,740 @@
 
 The call request front end for `/messages`. The AI reads the chat for the
 agreed call time, the Starter sends it as a call request card, and the card
-shows each person the right buttons. JP builds the booking backend and wires it
-to this front end.
+shows each person the right buttons. JP builds the booking backend and wires
+it to this front end.
 
-The page itself is [`v3/messages.js`](../../v3/messages.js), with the shared
-TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-session.js).
+This first part is the setup guide for JP: what runs where, the Webflow tags,
+the read-time endpoint, the TalkJS theme, the adapter and how to switch it to
+server mode, JP's open items, testing on staging, and the production
+checklist. The sections from [Staging check](#staging-check) down keep the
+full detail and the verification log for each story, through
+[PostHog events](#posthog-events) (US-007).
 
-## Status
+Read with it:
 
-- The staging check below exists and passes live on staging, signed-in part
-  included (18 of 18 on 2026-12-15; see the [Verification log](#verification-log)).
-- The hand-off contract and the call request adapter exist and are unit
-  tested (US-002). `/messages` loads the adapter only with the Starter's row
-  (US-004), for Starters on the staging site. Client mode
-  is proven live: `--send-test-card` sent one card on 2026-12-15 and both roles
-  read it back with `call_request` custom data (22 of 22).
-- The Xano endpoint that reads the agreed call time exists on staging
-  (US-003) and passes live: 25 of 26 test chats, median 1.6 s, and the
-  `--read-time` check (21 of 21). See
-  [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time).
-- The Starter's call request row (US-004) is built and unit tested, and it
-  passed live on staging with this branch's code served by the checker
-  (`--local-code --call-request-row`, 29 of 29 on 2026-12-15). It is merged
-  to `main` (PR #1220) and jsDelivr `@main` was purged, so staging serves it,
-  and the checker sees the deployed row. See
-  [Starter action row and time picker](#starter-action-row-and-time-picker).
-- The call request card (US-005) is built in the `the-starters-3-0` theme
-  to Jerico's Figma design, merged to `main` in #1231. Since 2026-12-18 the
-  Figma version is the `the-starters-3-0` theme on the TalkJS test-mode app
-  that staging uses (byte-identical to `main`), so staging draws the card; the
-  live app is untouched.
-  See [Call request card](#call-request-card).
-- The Brand's card buttons (US-006), Book this call and Decline, are built
-  and unit tested, front end only and staging only. Book raises the book event
-  and falls back to the Schedule a call chooser; Decline asks, then calls the
-  adapter, which in client mode writes nothing. JP's booking flow connects
-  later. Live on staging with this branch's code and staging's default theme
-  (2026-12-18, no `--theme`): e2e 3 passed; e2e 1 and 2 wait for an open
-  card. See [Brand card buttons](#brand-card-buttons).
-- PostHog events for call requests (US-007) are built and unit tested,
-  staging only: six events through `utils/posthog-track.js`, with the
-  properties built from an allowlist. The staging checker records them in
-  its own Chrome and never sends them to PostHog. See
-  [PostHog events](#posthog-events).
-- Staging `/messages` loads the Messages scripts from `main` since
-  2026-12-15, with a per-load refresh marker on both tags so browsers never
-  run a cached copy; thestarters.com still loads releases with the old tags
-  (see [How staging loads Messages](#how-staging-loads-messages)).
-  Nothing else in this guide is installed in Webflow, and US-004 needs no
-  other Webflow change.
-- The signed-in part of the check needs a saved session for each role. The
-  owner makes them once with `--sign-in` (see [Saved sessions](#saved-sessions)).
-- Sections marked "Filled in by" are placeholders for later stories.
+- [MESSAGES-CALL-REQUEST-CONTRACT.md](MESSAGES-CALL-REQUEST-CONTRACT.md): the
+  card's custom data, the six endpoints JP builds, the error reasons and the
+  browser events. This is the contract JP builds against.
+- [MESSAGES-CALL-REQUEST-XANO.md](MESSAGES-CALL-REQUEST-XANO.md): the Xano side
+  of the AI time reader (where it lives, the lock, cache, cap, kill switch).
+- [`v3/call-request-ai-contract.md`](../../v3/call-request-ai-contract.md):
+  the read-time request and response.
+
+## Status on 2026-12-21
+
+- US-001 to US-007 are built.
+- On `main`, and so on staging: the staging check (US-001), the adapter in
+  client mode (US-002), the read-time endpoint docs and checks (US-003), the
+  Starter's row (US-004) and the card in the theme (US-005). PRs #1217,
+  #1218, #1219, #1220, #1221, #1231 and #1232, all merged.
+- Not merged, both draft PRs and stacked:
+  - US-006, the Brand's card buttons: PR #1236, branch
+    `feature/messages-call-request`, into `main`.
+  - US-007, the PostHog events: PR #1237, branch
+    `feature/messages-call-request-posthog`, on top of #1236. See
+    [PostHog events](#posthog-events).
+- Until #1236 merges and `@main` is purged, Book this call and Decline do
+  nothing on a normal staging visit: TalkJS drops a card action that no
+  script handles. The staging checker runs them with `--local-code`.
+- The adapter is in client mode. JP's six endpoints do not exist yet.
+- Nothing new runs on thestarters.com. The released `messages.js` there
+  holds the US-004 loader, and its host gate requests no call request file.
+
+## Where the code is
+
+| What | File |
+| --- | --- |
+| Page loader, the staging host gate, the theme name | [`v3/messages.js`](../../v3/messages.js) (`CALL_REQUEST_HOSTS`, `callRequestScriptBase`, `TALKJS_THEME`) |
+| Mode switch, endpoints, events, reason texts | [`v3/call-request-adapter.js`](../../v3/call-request-adapter.js) (`CALL_REQUEST_MODE`, `XANO_API_BASE`, `ENDPOINTS`, `EVENTS`, `REASONS`) |
+| Starter's row, picker, read-time caller | [`v3/messages-call-request.js`](../../v3/messages-call-request.js) |
+| Brand's Book this call and Decline (US-006, PR #1236) | [`v3/call-request-card-actions.js`](../../v3/call-request-card-actions.js) |
+| PostHog events (US-007, PR #1237) | `trackAction` and `ANALYTICS_KEYS` in the adapter, sent through [`utils/posthog-track.js`](../../utils/posthog-track.js) |
+| Existing Schedule a call chooser | [`v3/messages-calls.js`](../../v3/messages-calls.js) |
+| The card | [`talkjs-themes/the-starters-3-0/UserMessage.template`](../../talkjs-themes/the-starters-3-0/UserMessage.template) |
+| TalkJS session and app choice | [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-session.js) |
+| Staging checker | [`scripts/staging-messages-e2e.mjs`](../../scripts/staging-messages-e2e.mjs) |
+
+Unit tests: `node --test v3/*.test.js utils/*.test.js` from the repository
+root.
+
+## What runs where
+
+| | Staging, `the-starters-3-0.webflow.io` | Live, `thestarters.com` and `www.thestarters.com` |
+| --- | --- | --- |
+| Messages files | `starters-webflow@main`, with a new `s=<Date.now()>` marker on every load | `starters-webflow@latest` (the newest release tag, `v1.59.787` on 2026-12-21), no marker |
+| Call request files | Loaded by `messages.js`: the adapter and the row for a Starter; the adapter and the card buttons for a Brand or a Starter (card buttons once #1236 merges) | None requested |
+| Members | Memberstack test mode (`mem_sb_` ids) | Production members |
+| TalkJS app | Test-mode app `tsvaeCVc` | Live app `LmYV8DIA` |
+| Theme `the-starters-3-0` | Draws the call request card | No card. Untouched. |
+| read-time endpoint | Answers test members from the staging origin | Refuses with 403 |
+| Adapter mode | Client: posts open cards as the Starter | Never loaded. If it were, client mode answers `client_mode_not_allowed`. |
+
+`v3/talkjs-auth-session.js` picks the TalkJS environment from the host:
+`the-starters-3-0.webflow.io` is test, thestarters.com and
+hirethestarters.com (with or without `www`) are production. It refuses a
+member whose environment does not match (a test member on the live site, or
+the reverse).
+
+### The staging gate
+
+Every call request file is behind one rule: the page host must be exactly
+`the-starters-3-0.webflow.io`, `localhost` or `127.0.0.1`, compared after
+lower-casing. The list is exact, and `window.STARTERS_DEBUG` cannot widen it.
+It is checked in four places:
+
+| File | Constant | What it stops |
+| --- | --- | --- |
+| `v3/messages.js` | `CALL_REQUEST_HOSTS` | Requesting any call request file |
+| `v3/messages-call-request.js` | `HOSTS` | Installing the row |
+| `v3/call-request-card-actions.js` | `HOSTS` | Registering the card's message actions |
+| `v3/call-request-adapter.js` | `CLIENT_MODE_HOSTS` | Client mode posting a card |
+
+The reason: the team cuts releases from `main` often, so anything merged
+reaches `@latest`, and thestarters.com, soon after. The gate keeps the
+feature off the live site whatever is released. `v3/messages.test.js` proves
+that a Brand, a Starter and a member with no plan add nothing on
+thestarters.com: no file, listener, message action or timer.
+
+The Webflow switch below uses a looser rule, any `*.webflow.io` host, to pick
+`@main`. Another `webflow.io` host would get `@main` code but no call request
+files.
+
+### `@main` and `@latest`
+
+- **Staging follows `main`.** After a merge, purge each changed file on
+  jsDelivr, for example
+  `https://purge.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/call-request-adapter.js`,
+  then rerun the staging check. The `s=<Date.now()>` marker on the page tags
+  keeps browsers off their 7-day cached copies, and `messages.js` passes its
+  own query on to the call request files so they stay fresh too. Details:
+  [How staging loads Messages](#how-staging-loads-messages).
+- **Live follows release tags.** A new tag reaches thestarters.com through
+  `@latest`. Browsers keep `@latest` files for up to 7 days; the `?v=` value
+  on the live `messages.js` tag is what makes returning browsers fetch again.
+
+## Webflow script tags
+
+Server mode needs no Webflow change. Everything below is on the Messages page
+today.
+
+### What the Messages page loads
+
+Read from `https://the-starters-3-0.webflow.io/messages` with `curl` on
+2026-12-21. In page order, the tags this feature depends on:
+
+| # | Tag | Used for |
+| --- | --- | --- |
+| 1 | `<script src="https://static.memberstack.com/scripts/v2/memberstack.js" data-memberstack-app="…"></script>` | The member and their plan |
+| 2 | `<script defer src="https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/utils/posthog-track.js"></script>` | The tracker US-007 sends events through |
+| 3 | An inline embed that defines `window.getXanoAuthToken` and `window.xanoAuthFetch` | The Xano bearer for read-time, the call settings reads and JP's endpoints |
+| 4 | The Messages switch, an inline script in the page head (below) | `messages-calls.js`, then `messages.js` |
+
+Not confirmed: which of tags 1 to 3 come from the site-wide custom code and
+which from the Messages page's own settings.
+
+The page also needs `#talkjs-container` (Webflow class
+`messages-app_container`, 45rem high) and the booking modals the Schedule a
+call chooser uses: `popup-booking-main`, `popup-booking` and
+`popup-stripe-card`.
+
+### The Messages switch
+
+Exactly as the staging page serves it:
+
+```html
+<script>
+  (function () {
+    var staging = /\.webflow\.io$/.test(window.location.hostname);
+    var base = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@' + (staging ? 'main' : 'latest');
+    var fresh = staging ? 's=' + Date.now() : '';
+    document.write('<script defer src="' + base + '/v3/messages-calls.js' + (fresh ? '?' + fresh : '') + '"><\/script>');
+    document.write('<script defer src="' + base + '/v3/messages.js?v=1.59.732' + (fresh ? '&' + fresh : '') + '"><\/script>');
+  })();
+</script>
+```
+
+What it writes:
+
+| Host | First tag | Second tag |
+| --- | --- | --- |
+| Staging (`*.webflow.io`) | `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages-calls.js?s=<Date.now()>` | `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js?v=1.59.732&s=<Date.now()>` |
+| thestarters.com, www.thestarters.com | `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages-calls.js` | `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732` |
+
+`messages-calls.js` must come first. Both tags are `defer`, so they run in
+page order, and `messages.js` installs the Schedule a call chooser from
+`messages-calls.js` when the inbox mounts.
+
+The live page carries the same switch (read with `curl` on 2026-12-21), so
+it writes the same `@latest` tags it had before.
+
+### What `messages.js` loads itself
+
+| File | Who gets it |
+| --- | --- |
+| `https://cdn.talkjs.com/talk.js` | Every member |
+| `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/talkjs-auth-session.js?v=1.59.732` | Every member. Always `@latest`, on staging too. |
+| `<folder>/call-request-adapter.js<query>` | Staging hosts: Starters and Brands |
+| `<folder>/messages-call-request.js<query>` | Staging hosts: Starters only |
+| `<folder>/call-request-card-actions.js<query>` | Staging hosts: Starters and Brands (once #1236 merges) |
+
+`<folder>` is the folder `messages.js` was served from: jsDelivr
+`gh/the-starters/starters-webflow@<ref>/v3/` (staging serves `@main`), or the
+page's own server on localhost. `<query>` is `messages.js`'s own query
+(`?v=1.59.732&s=<time>` on staging) when it is at most 128 characters of
+letters, digits and `. _ ~ = & -`; otherwise the files load with no query. A
+file that fails or takes more than 15 seconds only logs a staging console
+warning. The inbox works as before.
+
+**A new browser file for JP.** If JP's booking step needs its own file on
+`/messages`, load it from `messages.js` the same way (same folder, same
+query, same host gate) so it follows `@main` on staging with no Webflow
+change. Only a file the page head itself must load goes into the switch.
+
+## Read-time endpoint (US-003)
+
+The AI reads the agreed call time on the server. The OpenAI key is only in
+Xano. This endpoint is ours, separate from JP's booking group; JP does not
+need to change it, but it is part of the production checklist.
+
+| | |
+| --- | --- |
+| URL | `POST https://x08a-5ko8-jj1r.n7c.xano.io/api:2PphXxRT/talkjs/call-request/read-time/v3` |
+| Xano | Workspace 2, branch `v1`, API group "Call Request AI (staging)" (id 424), endpoint id 12634, `auth = user_v3`. JP's "Scheduling Calls In-App" group (id 11) is untouched. |
+| Auth | `Authorization: Bearer <token>`, the member's Xano bearer from `window.getXanoAuthToken`. On a 401 the caller gets a fresh bearer and tries once more. |
+| Caller | The Starter's row only. The endpoint reads the caller as the Starter and the other participant as the Brand; a Brand never calls it. |
+
+Request body:
+
+```json
+{
+  "conversation_id": "<the open TalkJS conversation id>",
+  "starter_tz": "Asia/Manila",
+  "brand_tz": "America/New_York"
+}
+```
+
+`conversation_id` must match `^[A-Za-z0-9_:.|~-]{1,1024}$`. Both timezones
+must be IANA names Xano knows. Today the row sends the Starter's own timezone
+as `brand_tz` (see [JP's open items](#jps-open-items)).
+
+Response (200):
+
+```json
+{
+  "status": "agreed",
+  "start_utc": "2026-12-17T09:00:00.000Z",
+  "timezone": "Asia/Manila",
+  "quote": "Thursday 5pm works for me",
+  "reason": "The Brand accepted the Starter's Thursday 5pm.",
+  "cached": false
+}
+```
+
+- `status` is `agreed`, `proposed` or `none`. `start_utc` is `null` for
+  `none`.
+- When the AI did not read the chat, `status` is `none` and `reason` is a
+  code: `cap_reached`, `ai_unavailable`, `switched_off`, `ai_error`,
+  `ai_refused` or `ai_bad_answer`. None of these is cached. On any of them,
+  and on any network or HTTP failure, the row falls back to a text match on
+  the last 6 chat messages.
+
+**Errors.** 400: a bad `conversation_id` or timezone. 401: no bearer, or it
+expired. 403: not a test member, not the staging origin, or the conversation
+is missing, does not have exactly two participants, does not include the
+caller, or the other participant is not a test member. Every one of these is
+the same 403, so the answer never shows whether a conversation exists. 500:
+the TalkJS test configuration is missing, or TalkJS did not return the
+messages. Use the HTTP status, never the message text.
+
+**What it reads.** The newest 50 messages from the TalkJS **test** app,
+keeping at most 12 chat messages. Call request cards (`custom.type` or
+`custom.kind` `call_request`) and empty messages are skipped. The prompt
+labels the people "Starter" and "Brand" and sends each message's text with
+its local send time. The model is GPT-6 Luna on the OpenAI Responses API,
+reasoning effort low, `store: false`, 30 second timeout.
+
+**Cache.** One answer per conversation and newest kept chat message, in the
+`call_time_read` table (id 1412). A second call with no new chat message
+answers with `cached: true` and no OpenAI call. A new call request card does
+not count as a new message. The cache ignores timezones and the clock: a
+saved answer stays until the next message, even after the agreed time has
+passed.
+
+**Cost.** About $0.0001 a read. Xano stops calling OpenAI after 2,000 reads
+in a UTC day (failed and eval reads count) and answers `cap_reached`. The
+OpenAI project behind the key has a $25 monthly budget, set by the owner on
+2026-12-15. At the cap, 2,000 reads a day is about $6 a month.
+
+**Switches.** Set the Xano environment variable `CALL_REQUEST_AI_OFF` to `1`
+to switch the endpoint off (`none` / `switched_off`, no TalkJS read, no
+OpenAI call). Delete `OPENAI_API_KEY` to stop only the spending
+(`ai_unavailable`).
+
+**When the row calls it.** On opening a conversation whose loaded messages
+talk about a day or time (usually answered from the cache), then only after a
+new chat message that passes the loose time check, or within 3 messages
+after a read that found a time. One read at a time per conversation. The
+browser gives up after 20 seconds. Details:
+[When read-time runs](#when-read-time-runs).
+
+Measured on staging: 25 of 26 test chats right through the endpoint, median
+1.6 seconds.
+
+## TalkJS theme
+
+| | |
+| --- | --- |
+| Theme | `the-starters-3-0` (set in `v3/messages.js` as `TALKJS_THEME`), base `default_v7` |
+| Version | The files in `talkjs-themes/the-starters-3-0/` on `main`, from PR #1231 (merge `00912636`). The test app got them from repo commit `c79e3fb3`, whose theme folder is identical to `main` and to `feature/messages-call-request`. A TalkJS theme has no version number of its own. |
+| Test-mode app (staging) | `tsvaeCVc`. Has the card since 2026-12-18. |
+| Live app (thestarters.com) | `LmYV8DIA`. Untouched, no card. |
+| Profile modal theme | `the-starters-3-0-profile` has no card. On `/hire/<slug>` a call request shows as plain text. |
+
+**How it was promoted (2026-12-18, owner's go).** Backups first: a full
+snapshot of all 13 test-app themes, and a durable copy in HQ. The new card
+went to a clone, `the-starters-3-0-qa`, for screenshots and owner approval.
+Then `talkjs-themes/tools/promote-to-real.mjs --themes the-starters-3-0
+--confirm` ran against the **test** app with `TALKJS_TARGET=test`. It
+changed `UserMessage.template` (the card) and `MessageField.template` (the
+test app's copy was behind; this brought the message box auto-grow the live
+app already had). The tool proved every other theme byte-identical
+afterwards. The record is in HQ:
+`companies/the-starters/projects/messages-call-request/talkjs-theme-backup-plan.md`.
+Not confirmed for this guide: that the test app still matches `main`. It
+matched on 2026-12-18 and was not re-read.
+
+**Rollback (test app).** Re-push the pre-change snapshot for that one
+theme:
+
+```sh
+# test target only: TALKJS_TARGET=test, TALKJS_TEST_APP_ID=tsvaeCVc and the
+# test app's sk_test_ key in TALKJS_SECRET_KEY, injected, never typed
+node talkjs-themes/tools/restore.mjs the-starters-3-0 --snapshot <pre-promote snapshot> --confirm
+```
+
+The pre-change snapshot is
+`full-themes-backup-2026-12-18T14-38-24-test-app-pre-promote.json`, kept on
+the HQ operator's Mac in `repos/private/.scratch/talkjs-chat-theme-test-app/`.
+The durable copy is
+`companies/the-starters/projects/messages-call-request/talkjs-theme-backups/full-themes-backup-2026-12-18T13-39-57-test-app.json`
+in HQ. Reverting PR #1231 puts the repository files back. A rollback changes
+how messages look, never what they hold.
+
+**Rules.**
+
+- Do not edit `the-starters-3-0` in the TalkJS dashboard. The next push
+  overwrites dashboard edits with no warning
+  ([talkjs-themes README](../../talkjs-themes/README.md#rules)).
+- The live TalkJS app stays untouched until the production rollout. Only the
+  test app's key is used for this project.
+- Card status edits need no theme change. JP's backend edits `status` (and
+  adds `callType` on `booked`), and the theme draws the new state.
+- A theme cannot read the clock. An open card whose `closesUtc` has passed
+  keeps its buttons until JP's backend edits it; the adapter answers
+  `not_open` meanwhile.
+
+## Adapter and server mode
+
+Every call request write the front end makes goes through
+`v3/call-request-adapter.js`. One constant decides where the writes go:
+
+```js
+// The single switch between staging client mode and JP's endpoints.
+const CALL_REQUEST_MODE = 'client'
+```
+
+| Action | Who | Client mode (today) | Server mode |
+| --- | --- | --- | --- |
+| `send` | Starter | Posts an open card as the Starter through TalkJS, `closesUtc` = start minus 2 hours. Staging hosts only. | `POST talkjs/call-request/send/v3` |
+| `change` | Starter | Answers `backend_not_connected`, writes nothing | `POST talkjs/call-request/change/v3` |
+| `cancel` | Starter | Answers `backend_not_connected`, writes nothing | `POST talkjs/call-request/cancel/v3` |
+| `decline` | Brand | Raises the decline event, then answers `backend_not_connected` | Raises the decline event, then `POST talkjs/call-request/decline/v3` unless a listener took it |
+| `book` | Brand | Raises the book event. Calls no endpoint. | The same |
+| `listCards` | Either | Reads the cards in the latest 30 messages through TalkJS | The same |
+
+In server mode the endpoints are `XANO_API_BASE` +
+`/talkjs/call-request/<action>/v3`, with `XANO_API_BASE` =
+`https://x08a-5ko8-jj1r.n7c.xano.io/api:tCpV3oqd` (the TalkJS API group that
+holds `talkjs/user-token/v3` and `talkjs/conversation/v3`). Each call is a
+JSON `POST` with the member's Xano bearer, a 15 second timeout, and one retry
+with a fresh bearer on 401. Request and response shapes:
+[Endpoints JP builds](MESSAGES-CALL-REQUEST-CONTRACT.md#endpoints-jp-builds).
+
+### Browser events
+
+The Brand's two card buttons raise one event each on `window`. There are
+only these two. There is no "sent" or "cancelled" browser event: the
+Starter's send, change and cancel go straight to JP's endpoints through the
+adapter in server mode. PostHog gets `call_request_sent` and
+`call_request_cancelled` events for them; see
+[PostHog events](#posthog-events).
+
+| Event | Raised by | Raised when |
+| --- | --- | --- |
+| `starters:call-request-book` | `adapter.book()` | The Brand presses Book this call on an open card |
+| `starters:call-request-decline` | `adapter.decline()` | The Brand confirms Decline in the dialog on an open card |
+
+Both are cancelable `CustomEvent`s with a frozen `detail`:
+
+| Key | Value |
+| --- | --- |
+| `requestId` | The card's `requestId` |
+| `conversationId` | The TalkJS conversation id |
+| `messageId` | The card's TalkJS message id, or `''` |
+| `startUtc`, `closesUtc` | ISO 8601 UTC |
+| `starterTz`, `brandTz` | IANA timezones |
+| `callTypes` | Array, for example `["free", "paid"]` |
+| `mode` | `client` or `server` |
+
+Neither event fires for a card that is not open (any other status, or
+`closesUtc` at or before now), for a Starter (`not_allowed`), or for an event
+that names no conversation or two different ones (`invalid`).
+
+**What `preventDefault()` means.**
+
+- **Book.** A listener that calls `event.preventDefault()` takes the booking
+  over. `adapter.book()` answers `handled: true`, and the card buttons do
+  nothing else: the Schedule a call chooser stays shut and no note shows.
+  JP's flow then shows its own booking step. When no listener takes it, the
+  existing chooser from `v3/messages-calls.js` opens, and the Brand books the
+  usual way. The chooser does not get the card's time; it picks a slot from
+  the Starter's scheduler. JP's flow gets the time from `detail.startUtc`.
+- **Decline.** A listener that calls `event.preventDefault()` takes the
+  decline over, and the adapter calls no endpoint. Without a listener, server
+  mode posts to JP's `decline` endpoint. JP needs a decline listener only to
+  run something before or in place of that endpoint.
+
+The listener must be on the `/messages` page and registered before the
+Brand presses a button:
+
+```js
+window.addEventListener('starters:call-request-book', (event) => {
+  event.preventDefault() // JP's flow takes the booking; the chooser stays shut
+  const { requestId, conversationId, startUtc, callTypes } = event.detail
+  // open JP's booking step for this request
+})
+```
+
+### What the page shows
+
+The page shows the adapter's `message` for a reason. The texts live in
+`REASONS` in the adapter.
+
+| Reason | HTTP | Text |
+| --- | --- | --- |
+| `calendar_clash` | 409 | That time clashes with your calendar. Pick another time. |
+| `too_soon` | 422 | That time is too soon. Pick a later time. |
+| `not_open` | 409 | This call request is no longer open. |
+| `calendar_not_connected` | 409 | Connect your calendar before you send a call request. (The row shows a "Connect a calendar to send call requests." strip with a Connect calendar link instead.) |
+| `no_call_types` | 409 | Turn on a Free Call or a Paid Call before you send a call request. |
+| `not_allowed` | 403 | You can’t do that with this call request. (The card buttons show nothing for it.) |
+| `not_found` | 404 | This call request could not be found. |
+| `invalid` | 400 | Something in this call request isn’t right. Pick the time again. (The card buttons show nothing for it.) |
+| `auth` | (adapter) | Your session has ended. Refresh the page and try again. |
+| `unavailable` | (adapter) | Something went wrong. Try again in a moment. |
+| `backend_not_connected` | (adapter, client mode) | This goes live when the booking backend is connected. |
+| `client_mode_not_allowed` | (adapter) | Call requests aren’t available on this page yet. |
+| `no_session` | (adapter, client mode) | The chat isn’t ready yet. Try again in a moment. |
+
+JP's endpoints answer a reason with `{ "reason": "<reason>" }` and a 4xx
+status, or a Xano precondition whose message is the reason. Without a known
+reason the adapter reads the status: 400 and 422 are `invalid`, 401 `auth`,
+403 `not_allowed`, 404 `not_found`, 409 `not_open`, anything else
+`unavailable`.
+
+The card buttons add their own notes:
+
+| When | Note or dialog |
+| --- | --- |
+| Book or Decline on a card that is not open | "This call request is no longer open." Nothing else happens. |
+| Book, no listener took it, and the chooser cannot open (no bookable call type, or no chooser on the page) | "Booking couldn’t open for this Starter right now." |
+| Decline pressed | Dialog "Decline this call request?", "This tells the Starter this time doesn’t work for you.", with Keep it and Decline |
+
+Notes show for 12 seconds near the top of the chat, with an OK button. In
+the Starter's picker, the line "Booking closes 2 hours before the call." shows
+only in client mode, where the page sets that rule.
+
+### What JP builds on the server
+
+From the [contract](MESSAGES-CALL-REQUEST-CONTRACT.md):
+
+- [ ] A `call_request` table that keeps both people, the conversation, the
+      card's TalkJS message id, status, times, timezones and call types.
+- [ ] `send`, `change`, `cancel` and `decline` for the browser, each
+      answering `200` with `{ "request": <CallRequest> }` in the contract's
+      shape. The adapter refuses a response without a valid `request_id`,
+      status, both times, both timezones and `call_types`.
+- [ ] `booked` (from JP's booking backend once a booking is confirmed) and
+      `expire` (from a scheduled job). Both must refuse any member's bearer
+      token, the Starter's and the Brand's alike.
+- [ ] Every endpoint finds the member from the bearer (the browser never
+      sends a member id) and checks the caller is one of the conversation's
+      two participants with the right role, as `talkjs/conversation/v3` does.
+- [ ] `send` checks a calendar is connected and a call type is on, applies
+      JP's notice rule (`too_soon`, and `closesUtc`), checks the Starter's
+      calendar for the longest call type offered (`calendar_clash`), marks any
+      open request in the conversation `replaced` and edits its card, then
+      posts the new card as the Starter. At most one open request per
+      conversation.
+- [ ] Every status change edits the card in TalkJS in the same call, before
+      answering: `PUT /v1/{appId}/conversations/{conversationId}/messages/{messageId}`
+      with `{ "text", "custom" }`, sending the whole custom object each time.
+      New cards: `POST /v1/{appId}/conversations/{conversationId}/messages`
+      with `[{ "text", "sender": "<Starter's member id>", "type": "UserMessage", "custom" }]`.
+      The TalkJS secret key stays in Xano.
+- [ ] An endpoint that meets an open request whose `closes_utc` has passed
+      expires it first, then answers `not_open`.
+- [ ] Never trust card fields from a browser. Act only on `request_id`
+      looked up in the table (see the requestId check under
+      [JP's open items](#jps-open-items)).
+
+### Switching to server mode
+
+1. JP's `send`, `change`, `cancel` and `decline` exist on Xano and accept
+   staging test members from `https://the-starters-3-0.webflow.io`.
+2. Try them before flipping the switch. On staging `/messages`, signed in as
+   the test Starter, the page has `window.StartersCallRequestAdapter`. In the
+   console:
+   `await StartersCallRequestAdapter.create({ mode: 'server', role: 'starter' }).send({ conversationId, startUtc, starterTz, brandTz, callTypes: ['free'] })`
+   calls JP's `send` and returns `{ ok, mode, request }` or
+   `{ ok: false, reason, message }`. The `mode` option is for tests and
+   console checks only.
+3. In `v3/call-request-adapter.js` change `CALL_REQUEST_MODE` from `'client'`
+   to `'server'`. If the endpoints are not in the `api:tCpV3oqd` group,
+   change `XANO_API_BASE` in the same file. Nothing else in the front end
+   changes.
+4. Run `node --test v3/call-request-adapter.test.js`, then the full unit
+   suite. The adapter test fails if the adapter and the contract disagree on
+   an endpoint, event, reason or card field.
+5. Before merging, run the branch on staging with the checker's
+   `--local-code` (see [Testing on staging](#testing-on-staging)). It serves
+   the checkout's Messages files in the checker's own Chrome only.
+6. Merge to `main`, purge `v3/call-request-adapter.js` on jsDelivr `@main`,
+   and rerun the staging checks. Staging now writes through JP's endpoints.
+7. A release tag carries the change to `@latest`. The staging gate still
+   keeps it off thestarters.com until the production checklist is done.
+
+## JP's open items
+
+- [ ] **Expiry of open cards.** The `expire` endpoint and the scheduled job
+      that calls it for open requests past `closes_utc`. Until then an open
+      card keeps its buttons after it closes.
+- [ ] **Booking notice rule.** How close to the call a request can still be
+      booked. It sets `closesUtc` and `too_soon` in server mode. Client mode
+      uses 2 hours (mockup decision Q3); the card says "2 hours" only when
+      `closesUtc` is exactly 2 hours before `startUtc`.
+- [ ] **Slot already taken.** When the requested time is no longer free at
+      booking. No status or flag exists for it. Figma draws "This time is no
+      longer free". It needs a contract addition and a theme state.
+- [ ] **Booked call moved or cancelled.** No status exists after `booked`,
+      and the card has no previous start time. Figma frames "Booked call
+      cancelled" `11191:1976` and "Booked call moved" `11191:1988`. They need
+      a cancelled-after-booking status, a `previousStartUtc` field and theme
+      states.
+- [ ] **The Join link.** Figma's booked row has Join, on from 10 minutes
+      before the call. The card carries no link today. It needs a card field
+      from JP and a front-end change.
+- [ ] **Cancel endpoint.** `talkjs/call-request/cancel/v3`. The Starter's row
+      already calls `adapter.cancel` from Cancel (and from "Cancel this
+      request" in the Change sheet). A Cancel on the card itself waits for it.
+- [ ] **requestId belongs to conversationId.** Any participant can send a
+      message with any custom data from their browser, and the theme cannot
+      tell JP's cards from forged ones. The front end only checks that the
+      TalkJS event names one conversation. Each endpoint must load the row by
+      `request_id`, refuse when its conversation is not the `conversation_id`
+      sent (`not_found`), and check the caller against that row.
+- [ ] **What happens to a booking made on a request that closed at the same
+      moment.** Left to JP's booking flow by the contract.
+
+**Open owner decision: where the Brand's timezone comes from.** No stored
+source holds a Brand's timezone (checked on 2026-12-15: `user_v3`,
+`brands_v3`, the legacy `brands` table, the booking tables, the Brand's
+Memberstack fields and TalkJS user data). It affects:
+
+- **The card's text**, the plain fallback TalkJS uses in notifications,
+  emails and the inbox preview. Client mode writes the time in `brandTz`,
+  then in the Starter's zone when they differ; in server mode JP's backend
+  writes the text. The drawn card is not affected: each person sees their
+  own device time.
+- **The picker**: the "`<Brand>` sees 9:00 AM in New York" line.
+- **read-time**: the row sends the Starter's zone as `brand_tz`, so a
+  Brand's "5pm" with no zone named is read in the Starter's zone.
+
+Today the row falls back to the zone read-time says the time was meant in,
+then the open card's `brandTz`, then the Starter's own. In server mode JP's
+`send` may take the Brand's zone from its own records. One option: store the
+Brand's browser timezone, for example at sign-in. Details:
+[Data sources](#data-sources-the-brands-timezone-and-the-call-types).
+
+## Testing on staging
+
+`scripts/staging-messages-e2e.mjs` opens `/messages` as the test Starter and
+the test Brand in headless Chrome and prints one `PASS` or `FAIL` line per
+check. It only opens `https://the-starters-3-0.webflow.io`, never handles a
+password, and prints no ids, emails, tokens or message text. Full reference:
+[Staging check](#staging-check).
+
+### First-time setup
+
+1. Node 22 or later (the script uses Node's built-in `WebSocket`; no
+   `npm install`) and Google Chrome. `CHROME_PATH` overrides the default
+   `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`.
+2. Save a session per role, by hand, once:
+   `node scripts/staging-messages-e2e.mjs --sign-in`. A Chrome window opens
+   on staging `/login` for the Starter, then the Brand. Sign in through
+   Memberstack as usual. Use a **Talent** Starter and a **paid Brand that has
+   finished its brand profile**; any other account fails. The sign-in
+   details are not in the repository; ask the owner.
+3. Sessions are kept in `~/.starters-staging-qa/messages-sessions/<role>`
+   (mode `0700`; `STAGING_SESSION_DIR` overrides it). The script refuses a
+   folder inside a git work tree. When a session expires, run
+   `--sign-in <role>` again. To switch a role to another account:
+   `--forget-sessions <role>`, then `--sign-in <role>`.
+4. Check it works: `--canary-only`, then a full run with no flags.
+
+Both roles open `/messages?with=<the other member>` unless
+`STAGING_MESSAGES_CONVERSATION_ID` is set. The first `?with=` visit can make
+Xano provision the two-person conversation.
+
+### Checker modes
+
+| Mode | What it does | Sends a message? |
+| --- | --- | --- |
+| (none) | Canary, both roles signed in, inbox mounted, the shared conversation authorized and selected | No. TalkJS marks the conversation read. |
+| `--canary-only` | One GET of `/messages`: 200, no "Page not found", no "Application error" | No |
+| `--smoke` | Logged-out `/messages` lands on `/login` | No |
+| `--sign-in [starter\|brand]`, `--forget-sessions [starter\|brand]` | Save or delete a role's session | No |
+| `--read-time` | Full run, then read-time twice for the shared conversation (second answer cached) and once for a made-up id (403) | No. May make one OpenAI call and add one `call_time_read` row. |
+| `--call-request-row` | Full run, then the Starter's row: the one state the conversation's cards call for, the picker, one read-time call on open; and no row and no read-time call for the Brand | No. One read-time call. |
+| `--card-buttons` | Full run, then on the Brand's page: Book this call on a closed card (note only); on an open card, Book (event fires, chooser opens and is closed untouched) and Decline with its confirm (client mode only) | No. Never books, pays or declines for real. |
+| `--local-code` | With the full run, `--call-request-row`, `--send-suggested-request` or `--card-buttons`: serves this checkout's five Messages files in the checker's own Chrome only | No |
+| `--theme <name>`, `--screenshot <dir>`, `--screenshot-height <px>` | Visual checks with a clone theme and PNGs of each chat pane, saved outside git | No |
+| `--send-test-card` | **Owner's go only.** Full run, then sends one open card as the test Starter through a client-mode adapter, read back by both roles | Yes, one card |
+| `--send-suggested-request` | **Owner's go only.** `--call-request-row`, then sends the suggested time once through the picker's own Send | Yes, one card |
+| `--seed-thursday-5pm` | **Owner-approved once, already used on 2026-12-15.** Sends two chat messages. A second run refuses (`already_seeded`). | Yes, two messages |
+
+The send modes put real messages in the staging test conversation. TalkJS may
+email or notify the test members, and client mode cannot edit or delete a
+card afterwards. Run them only with the owner's go.
+
+Every signed-in page the checker opens records `call_request_*` PostHog
+captures in the page and never forwards them, so a check run sends nothing
+to PostHog. `--call-request-row`, `--send-suggested-request` and
+`--card-buttons` check those captures; see
+[PostHog events](#posthog-events).
+
+Until #1236 merges, the card buttons exist only in this branch, so
+`--card-buttons` needs `--local-code`.
+
+**After the switch to server mode:**
+
+- `--send-test-card` still creates its own adapter with `mode: 'client'`, so
+  it keeps testing client mode.
+- `--send-suggested-request` sends through the page's adapter, so in server
+  mode it calls JP's `send`. Not confirmed: its read-back checks against a
+  card JP's backend posted.
+- `--card-buttons` stops before the Decline confirm in server mode, and
+  before pressing Decline at all when any other `starters:call-request-decline`
+  listener is on the page. Its Book check expects the chooser to open, so a
+  book listener that calls `preventDefault()` makes that line fail. Not
+  confirmed: how the check should read a Book that JP's flow takes over; it
+  needs a change when JP's listener lands.
+
+### Proving Book this call
+
+Book this call opens the chooser only for a Starter the chooser can book.
+To prove Book end to end (the `--card-buttons` e2e 1 lines), the staging
+Starter in the checker's session needs:
+
+- a published profile (the chooser resolves the Starter's `/hire/<slug>`),
+- a test calendar connected,
+- at least one call type (Free Call or Paid Call) switched on and bookable,
+
+and the shared conversation needs an open card from that Starter whose
+booking closes at least 10 minutes ahead. The checker never sends one; one
+owner-approved `--send-test-card` run makes one (it starts three days ahead).
+
+Today neither account qualifies. The test Starter has no published profile.
+JP's test Starter, `jp-dionisio`, has both call types off. (Both as checked
+before this guide was written; not re-checked here.) Fix one of them, then
+point the checker at it with `--forget-sessions starter` and
+`--sign-in starter`. Not confirmed: whether `jp-dionisio` has a test calendar
+connected.
+
+The Brand side needs the existing test Brand: a paid Brand with a finished
+brand profile.
+
+## Production checklist
+
+Nothing here is decided or done. Production is a separate decision after
+staging.
+
+- [ ] **Privacy review.** Before production (PRD requirement). What leaves
+      the site: the last 12 chat messages of both people, labelled
+      "Starter" and "Brand" with their local send times, go to OpenAI with
+      `store: false`. What Xano keeps in `call_time_read`: the conversation
+      id, the newest message id, the status, start time and timezone, the
+      AI's short quote from the chat, its reason, the model, latency and
+      token counts. Covers the privacy policy and OpenAI as a data processor.
+- [ ] **User notice.** What Starters and Brands are told about the AI reading
+      chat times. Today no screen says it: the row labels a suggestion "From
+      the chat", and the first-time tip says "Agreed on a time in the chat?
+      Send it here and the brand can book it from the chat." Brands are told
+      nothing, though their messages are read too. The owner decides the
+      wording and where it shows.
+- [ ] **Booking notice rule (JP).** Decided and built in `send` and
+      `change`: it sets `closesUtc` and `too_soon`.
+- [ ] **Cost cap.** Confirm the numbers for production volume: the $25 a
+      month budget on the OpenAI project whose key Xano holds, and the Xano
+      cap of 2,000 OpenAI reads a UTC day (`call_request/read_time_core`).
+      Keep the `CALL_REQUEST_AI_OFF` kill switch.
+- [ ] **read-time for production members.** The endpoint is locked to
+      Memberstack test members, the staging origin and the TalkJS test app.
+      Production needs a version that serves production members on
+      thestarters.com and reads the live TalkJS app, and the row's
+      `READ_TIME_URL` (in `v3/messages-call-request.js`) points at it. Not
+      confirmed: which Xano environment variables hold the live TalkJS app id
+      and secret.
+- [ ] **JP's backend live** and tested on staging in server mode, with
+      `CALL_REQUEST_MODE = 'server'` released.
+- [ ] **Decide the order.** The theme README's rule is controller first,
+      theme last: TalkJS drops card actions no script handles, and nothing
+      errors. If the row goes live before the theme, Brands see plain "Call
+      request" text with no buttons until the theme is promoted.
+- [ ] **Theme to the live TalkJS app** (`LmYV8DIA`). Snapshot first, then
+      `node talkjs-themes/tools/promote-to-real.mjs` (dry run, read the diff),
+      then `--confirm`, with the live key from `staging-qa/.env`
+      ([Promotion](../../talkjs-themes/README.md#promotion-step-6-the-live-cutover)).
+      Decide whether the profile modal theme needs the card too; the tool
+      warns when one of the pair is promoted alone.
+- [ ] **Remove the staging gate.** Allow the production hosts in
+      `CALL_REQUEST_HOSTS` (`v3/messages.js`) and `HOSTS`
+      (`v3/messages-call-request.js`, `v3/call-request-card-actions.js`), and
+      update the tests in `v3/messages.test.js` and the module tests that
+      prove nothing loads on thestarters.com. Leave `CLIENT_MODE_HOSTS` in the
+      adapter as it is: client mode must never post on the live site.
+- [ ] **Analytics.** The US-007 events run only on the staging hosts:
+      `trackAction` reuses client mode's host list (`clientModeAllowed`).
+      Split that check from client mode before the events can run on
+      thestarters.com; adding the live host to `CLIENT_MODE_HOSTS` would also
+      let client mode post cards there. Include in the privacy review that the
+      PostHog SDK's `$current_url` keeps a `/messages?with=` or
+      `?conversation=` id unless the site's PostHog setup strips the query.
+      See [PostHog events](#posthog-events).
+- [ ] **Release.** The repository's sequence for an `@latest` page: merge to
+      `main`, tag a semver release, purge jsDelivr `@latest` for the changed
+      files, verify the served bytes
+      ([Sync Safety](../../README.md#sync-safety)). Also bump `?v=` on the
+      live `messages.js` tag in the Messages switch so browsers drop their
+      7-day copies. The same README prefers a pinned tag for production in an
+      env-switch loader, with the previous tag as the rollback; the Messages
+      switch still uses `@latest`. Decide whether to pin it for this rollout.
+- [ ] **Rollback plan.** Which tag to go back to (or switching the gate off
+      again), how to restore the live theme from the promotion's pre-PUT
+      snapshot
+      ([Restore](../../talkjs-themes/README.md#restore)), and the read-time
+      kill switch.
 
 ## Staging check
 
@@ -374,9 +1056,10 @@ The HQ operator checked this by running the served switch for each host.
   `messages-call-request.js`, so the row files are fresh too.
 - **Live** (thestarters.com, with or without `www`) gets exactly the old
   `@latest` tags, no marker, and browser caching as before. The live page
-  itself was not published: it still has the old static `@latest` tags, which
-  are the same URLs. The next live publish, by anyone, carries the switch
-  there, and it writes those same tags.
+  now carries the same switch: `curl` of `https://www.thestarters.com/messages`
+  on 2026-12-21 showed the same inline script as staging, and on that host it
+  writes those same `@latest` URLs. Not confirmed: when it was published, or
+  by whom.
 - **Purge after a merge.** jsDelivr caches `@main` on its CDN and ignores the
   query string for that cache. After merging Messages changes to `main`, purge
   each changed file so jsDelivr serves the new copy, for example
@@ -401,10 +1084,8 @@ The HQ operator checked this by running the served switch for each host.
     loads (staging and localhost only; see
     [What loads where](#what-loads-where)), so the marker reaches them. Before
     this, they were requested with no query and stayed cached for 7 days after
-    each merge even when `messages.js` was fresh. This needs the merge of this
-    change: until then the deployed `messages.js` loads the row files without
-    the marker, and `--call-request-row` says so (see the
-    [Verification log](#verification-log)).
+    each merge even when `messages.js` was fresh. This is on `main` since
+    PR #1221.
   - If a browser still runs old code, a hard reload of `/messages`
     (Cmd+Shift+R) or DevTools' "Disable cache" fixes it.
 - **Rollback.** The HQ operator keeps a copy of the head code from before
@@ -1406,7 +2087,3 @@ the tracker missing or throwing, the send still goes through the adapter and
 the row shows Request sent), and `node --test
 scripts/staging-messages-e2e.test.mjs` (the recorder, with the real
 `utils/posthog-track.js`, and the checks).
-
-## Staging proof and hand-off to JP
-
-Filled in by US-008.
