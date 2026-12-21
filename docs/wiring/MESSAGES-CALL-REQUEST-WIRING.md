@@ -43,8 +43,12 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
 - PostHog events for call requests (US-007) are built and unit tested,
   staging only: six events through `utils/posthog-track.js`, with the
   properties built from an allowlist. The staging checker records them in
-  its own Chrome and never sends them to PostHog. See
-  [PostHog events](#posthog-events).
+  its own Chrome and never sends them to PostHog. Live on staging with this
+  branch's code (2026-12-21, after an owner-approved re-seed and one
+  suggested send): `call_request_suggestion_shown`, `call_request_sent`,
+  `call_request_book_clicked` and `call_request_decline_clicked` each passed
+  with their allowed keys and values, and no event fired while the row
+  showed Request sent. See [PostHog events](#posthog-events).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15, with a per-load refresh marker on both tags so browsers never
   run a cached copy; thestarters.com still loads releases with the old tags
@@ -486,6 +490,21 @@ PostHog; nothing booked, paid, sent or declined):
 | `--local-code --card-buttons` | 28 passed, 1 failed. `brand: one call_request_book_clicked recorded per Book this call press, allowed keys only` passed for 2 presses (the closed Thu 17 Dec card and the open card), keys `call_types, hours_until_call, platform, role, status`. `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys only` passed with the same keys. The 1 failure is the known test data: the chooser stayed shut because the test Starter's call availability could not be confirmed (Schedule a call hidden). |
 | `--local-code --call-request-row` | 26 passed, 6 failed. `starter: expected row state: not decided: the agreed Thursday 5pm has passed`, so the suggestion, its timing, the read-time count, `starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys only` and the picker printed `not run`. The seeded time (Thu 17 Dec) is over; a fresh agreed time needs a new owner-approved seed before the row check can decide again. Row files served with the tag's query, no row and no read-time call for the Brand. |
 | US-007 review: `--local-code --card-buttons` (the recorder now checks values in the page) | 28 passed, 1 failed. `brand: one call_request_book_clicked recorded per Book this call press, allowed keys and values only` passed for 2 presses and `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys and values only` passed: role `brand`, `platform` `v3`, a known status and call type list, whole hours in range, and no other `call_request_*` event on the Brand's page. The 1 failure is the same known chooser test data. |
+
+US-007 live, 2026-12-21, 16:25 to 16:35 UTC (this branch; the owner approved
+exactly one re-seed, two chat messages, and one suggested call request card
+for this; the recorder kept every `call_request_*` capture in the checker's
+Chrome, so nothing reached PostHog; nothing booked, paid or declined):
+
+| Run | Result |
+| --- | --- |
+| `--local-code --call-request-row`, before sending | 26 passed, 6 failed: `not decided: the agreed Thursday 5pm has passed` (Thu 17 Dec), as above. Nothing sent. |
+| `--seed-thursday-5pm --reseed` (owner's go, once) | 24 passed, 0 failed, exit 0. `starter: re-seed allowed` passed: the Thu 17 Dec seed's time had passed, and with a fresh pair the row check would expect the suggestion (detail: the open request is at another time, older than the agreed time; the test Starter's Mon 21 Dec card was still open). The Starter's question and the Brand's reply were each sent once from their own page and show for both people. **2 chat messages sent.** |
+| `--read-time --expect-thursday-5pm` | 23 passed, 0 failed, exit 0. `agreed` for the coming Thursday 17:00 in the Starter's timezone (Thu 24 Dec), the same from the cache; made-up conversation 403. Nothing sent. |
+| `--local-code --call-request-row` | 32 passed, 0 failed, exit 0. Expected state the agreed Thursday 5pm suggestion; the row suggested it 4.7 s after the inbox mount; one read-time call on open and none after; picker ready (`free`). **`starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys and values only` passed live** (keys `hours_until_call, platform, role, source`). No row and no read-time call for the Brand. Nothing sent. |
+| `--local-code --send-suggested-request` (owner's go, once) | 36 passed, 0 failed, exit 0. Suggestion after 2.4 s, `call_request_suggestion_shown` passed again, then the row's own Send posted the card, the row showed Request sent for that time, and the sent card is the newest open card at it. **US-007 e2e 1 passed live: `starter: exactly one call_request_sent recorded for the send, allowed keys and values only`** (keys `call_types, hours_until_call, platform, role, source, status`). **1 call request card sent.** |
+| `--local-code --call-request-row`, after the send | 32 passed, 0 failed, exit 0. Expected state Request sent for the agreed Thursday 5pm; the row showed it with Change and Cancel and no suggestion, 0.8 s after the inbox mount; one read-time call on open and none after. **`starter: no call_request_* event recorded while the row shows Request sent` passed** (US-007 e2e 2). Nothing sent. |
+| `--local-code --card-buttons` | 28 passed, 1 failed. `call_request_book_clicked` (2 presses) and `call_request_decline_clicked` passed with keys `call_types, hours_until_call, platform, role, status`. The 1 failure is the known chooser test data (the test Starter's call availability could not be confirmed). Nothing sent, booked or declined. |
 
 ## Hand-off contract and adapter
 
