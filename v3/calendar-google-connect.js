@@ -387,6 +387,12 @@
       return { transitionId: open.transition_id, from: open.from, to: text(open.to) ? open.to : null }
     }
 
+    // Any switch the server reports, used or not, blocks the older delete-and-reconnect way.
+    function serverHasSwitch(starter) {
+      const open = starter && starter.open_calendar_switch
+      return Boolean(open) && typeof open === 'object'
+    }
+
     // 'open', 'clear' or 'unclear'. The dry run changes nothing.
     async function checkOpenSwitch(currentGrant) {
       try {
@@ -410,10 +416,12 @@
 
     // Switches with every call kept. true = done. false = no switch started and
     // none is open, so the older way can run. Anything less certain throws.
-    // server: the open switch from the server, or null. Only one switch can be
-    // open, so its ID is used before a kept ID for the same two calendars.
-    async function switchKeepingCalls(id, from, currentGrant, payload, server) {
+    // starter: the profile read. Only one switch can be open, so the server ID
+    // is used before a kept ID for the same two calendars.
+    async function switchKeepingCalls(id, from, currentGrant, payload, starter) {
       const to = payload.in_grant_id
+      const server = serverSwitch(starter)
+      const serverOpen = serverHasSwitch(starter)
       const earlier = readSwitches(id)
       const known = server && server.from === from && (server.to === to || server.to === null) ? { transitionId: server.transitionId, from, to } : null
       const current = known || earlier.find(function (entry) { return entry.from === from && entry.to === to }) || { transitionId: newId(), from, to }
@@ -456,8 +464,8 @@
             retriedOpen = true
             continue
           }
-          const neverStarted = SWITCH_OFF.test(message) && !earlier.length && !known
-          if (!unknown && (neverStarted || await checkOpenSwitch(currentGrant) === 'clear')) {
+          const neverStarted = SWITCH_OFF.test(message) && !earlier.length
+          if (!unknown && !serverOpen && (neverStarted || await checkOpenSwitch(currentGrant) === 'clear')) {
             warn('calendar switch with calls kept was refused', message)
             forgetSwitches(id)
             return false
@@ -532,9 +540,9 @@
           const server = serverSwitch(starter)
           const open = server && server.to === callback.grantId ? server : kept.filter(function (entry) { return entry.to === callback.grantId }).pop()
           if (open) {
-            if (await switchKeepingCalls(id, open.from, callback.grantId, grantPayload, server)) return finishConnected()
+            if (await switchKeepingCalls(id, open.from, callback.grantId, grantPayload, starter)) return finishConnected()
           } else {
-            const state = await checkOpenSwitch(callback.grantId)
+            const state = serverHasSwitch(starter) ? 'open' : await checkOpenSwitch(callback.grantId)
             if (state === 'open' || (kept.length && state !== 'clear')) {
               throw Object.assign(new Error('calendar switch is still open'), { switchOpen: true })
             }
@@ -577,7 +585,7 @@
             })
           } catch (error) {
             if (!REPLACE_REFUSAL.test(messageOf(error))) throw error
-            if (await switchKeepingCalls(id, starter.nylas_grant_id, starter.nylas_grant_id, grantPayload, serverSwitch(starter))) return finishConnected()
+            if (await switchKeepingCalls(id, starter.nylas_grant_id, starter.nylas_grant_id, grantPayload, starter)) return finishConnected()
             await removeCurrent()
             grant = await post('/grants/add/v3', grantPayload)
           }
