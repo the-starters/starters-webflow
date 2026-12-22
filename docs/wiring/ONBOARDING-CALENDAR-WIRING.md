@@ -19,8 +19,9 @@ an account of another Starter before a switch starts.
   after a successful real delete.
 - `starter/get_by_memberstack/v3` can return `open_calendar_switch` for the owner:
   `{transition_id, status, phase, from, to, target, updated_at}`, or `null` when no switch is open. `from` is the old
-  grant, `to` is the new grant (`null` while the server has none yet) and `target` is `calendar` or `platform`. When `from` is the current old grant and `to` is
-  the returned account or `null`, the script sends that `transition_id`, before a kept ID for the same two calendars.
+  grant, `to` is the new grant (`null` while the server has none yet) and `target` is `calendar` or `platform`. When
+  `from` is the current old grant and `to` is the returned account or `null`, the script sends that `transition_id`,
+  before a kept ID for the same two calendars.
   So a browser that never held the ID (a second device, cleared storage) can continue the switch. A field with no
   `transition_id` or no `from`, or a switch to another account or to the platform calendar, does not give the ID to
   send. Any non-null `open_calendar_switch` object (used or not, also status `invalid`) still means a switch is open:
