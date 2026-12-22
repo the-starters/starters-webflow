@@ -808,6 +808,48 @@ test('a 401 from read-time gets one retry with a fresh bearer', async () => {
   assert.equal(p.lastPanelView().mode, 'suggest')
 })
 
+// The two shapes of window.getXanoAuthToken a Messages page can carry. Each
+// keeps one saved token and trades the Memberstack cookie for a new one only
+// when it has none or is told to refresh. The inline helper on the page reads
+// one value, getXanoAuthToken(forceRefresh = false), so any object counts as
+// "refresh"; scheduling-auth.js and scheduling-bridge.js read
+// getXanoAuthToken(options) and look at options.forceRefresh.
+function tokenHelper(shape) {
+  const helper = { trades: 0, args: [] }
+  let saved = null
+  helper.getXanoAuthToken = async function (value) {
+    helper.args.push(value)
+    const refresh = shape === 'inline' ? Boolean(value) : Boolean(value && value.forceRefresh)
+    if (refresh) saved = null
+    if (saved) return saved
+    helper.trades += 1
+    saved = 'xano-' + helper.trades
+    return saved
+  }
+  return helper
+}
+
+test('read-time reuses the page helper\'s saved Xano token and refreshes it only after a 401', async () => {
+  for (const shape of ['inline', 'options']) {
+    const helper = tokenHelper(shape)
+    const p = page({ readTime: (index) => (index === 1 ? json(401, {}) : json(200, AGREED)) })
+    delete p.env.getBearer
+    p.win.getXanoAuthToken = helper.getXanoAuthToken
+    p.ready()
+    p.deliver(CONVERSATION, SEED)
+    await settle()
+    // A second conversation with an agreed time: a second read, the same token.
+    // Its first answer is a 401, so the row asks once for a fresh token.
+    p.select({ conversation: { id: OTHER_CONVERSATION }, others: [{ id: BRAND }] })
+    p.deliver(OTHER_CONVERSATION, SEED)
+    await settle()
+    assert.equal(p.calls.readTime.length, 3, shape)
+    // Never { forceRefresh: false }: the inline helper would read that object as "refresh".
+    assert.deepEqual(helper.args, [undefined, undefined, { forceRefresh: true }], shape)
+    assert.equal(helper.trades, 2, shape)
+  }
+})
+
 test('read-time with no Xano bearer falls back to the text match', async () => {
   const p = page()
   p.env.getBearer = async () => ''

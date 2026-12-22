@@ -33,6 +33,7 @@ import {
   SEED_MESSAGES,
   SEED_SENT_KEY,
   comingThursday5pmUtc,
+  decideReseed,
   evaluateReadTimeCached,
   evaluateReadTimeForeign,
   evaluateReadTimeShared,
@@ -2265,6 +2266,21 @@ test('parseArgs: --seed-thursday-5pm is its own mode, by its exact flag only', (
   assert.equal(runTimeoutMs({ mode: 'seed-thursday-5pm' }), 9 * 60 * 1000);
 });
 
+test('parseArgs: --reseed goes only with --seed-thursday-5pm, by its exact flag, once', () => {
+  assert.deepEqual(parseArgs(['--seed-thursday-5pm', '--reseed']), { mode: 'seed-thursday-5pm', reseed: true });
+  assert.deepEqual(parseArgs(['--reseed', '--seed-thursday-5pm']), { mode: 'seed-thursday-5pm', reseed: true });
+  // Without it the seed is unchanged.
+  assert.equal('reseed' in parseArgs(['--seed-thursday-5pm']), false);
+  for (const argv of [['--reseed'], ['--read-time', '--reseed'], ['--send-test-card', '--reseed'], ['--local-code', '--send-suggested-request', '--reseed'], ['--call-request-row', '--reseed']]) {
+    assert.throws(() => parseArgs(argv), /--reseed only with --seed-thursday-5pm/, argv.join(' '));
+  }
+  assert.throws(() => parseArgs(['--seed-thursday-5pm', '--reseed', '--reseed']), /use --reseed once/);
+  for (const arg of ['--reseed=yes', '--re-seed', '--reseeds']) {
+    assert.throws(() => parseArgs(['--seed-thursday-5pm', arg]), /unknown argument/, arg);
+  }
+  assert.equal(runTimeoutMs(parseArgs(['--seed-thursday-5pm', '--reseed'])), 9 * 60 * 1000);
+});
+
 test('parseArgs: --expect-thursday-5pm only goes with --read-time', () => {
   assert.deepEqual(parseArgs(['--read-time', '--expect-thursday-5pm']), { mode: 'read-time', expect: 'thursday-5pm' });
   assert.deepEqual(parseArgs(['--expect-thursday-5pm', '--read-time']), { mode: 'read-time', expect: 'thursday-5pm' });
@@ -2591,8 +2607,79 @@ test('Thursday seed: nothing is read or sent off staging, in a frame, without th
   assert.equal(page.sends.length, 1);
 });
 
+test('Thursday seed read gives the page\'s timezone, never text or ids', async () => {
+  const store = seedConversation();
+  store.add(CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter);
+  const read = await seedPage(store, STARTER_ID).run(seedReadInput());
+  assert.equal(read.ok, true);
+  assert.deepEqual(Object.keys(read).sort(), ['found', 'ok', 'timeZone']);
+  assert.equal(read.timeZone, Intl.DateTimeFormat().resolvedOptions().timeZone);
+  for (const secret of [...BOTH_SEED_TEXTS, STARTER_ID, CONVERSATION_ID, 'msg_']) assert.equal(JSON.stringify(read).includes(secret), false, secret);
+});
+
+test('--reseed in the page: the earlier pair passes the guard up to guardAfter, a newer seed still refuses, one send per page', async () => {
+  const store = seedConversation();
+  const oldAsk = store.add(CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter);
+  const oldReply = store.add(CONVERSATION_ID, BRAND_ID, SEED_MESSAGES.brand);
+  const reseedInput = (role, guardAfter) => ({ ...seedSendInput(role), guardAfter });
+
+  // Without guardAfter the seed refuses as before.
+  const plainPage = seedPage(store, STARTER_ID);
+  assert.deepEqual(await plainPage.run(seedSendInput('starter')), { ok: false, reason: 'already_seeded' });
+  assert.deepEqual(plainPage.sends, []);
+  // A guardAfter that does not cover the whole earlier pair, or is not a
+  // usable time, refuses too.
+  for (const guardAfter of [oldAsk.createdAt, 0, -1, NaN, Infinity, String(oldReply.createdAt), null]) {
+    const page = seedPage(store, STARTER_ID);
+    assert.deepEqual(await page.run(reseedInput('starter', guardAfter)), { ok: false, reason: 'already_seeded' }, String(guardAfter));
+    assert.deepEqual(page.sends, [], String(guardAfter));
+    assert.equal(Object.prototype.hasOwnProperty.call(page.sandbox, SEED_SENT_KEY), false, String(guardAfter));
+  }
+  assert.equal(store.messages.length, 2);
+
+  // Up to the newest earlier seed message: the Starter asks again, once.
+  const starter = seedPage(store, STARTER_ID);
+  const asked = await starter.run(reseedInput('starter', oldReply.createdAt));
+  assert.deepEqual(evaluateSeedSent('starter', asked), pass(CHECKS.seedSent('starter')));
+  assert.deepEqual(plain(starter.sends), [{ text: SEED_MESSAGES.starter }]);
+  assert.equal((await starter.run(reseedInput('starter', oldReply.createdAt))).reason, 'already_sent');
+  assert.equal(store.messages.length, 3);
+
+  // The Brand answers the new question once.
+  const brand = seedPage(store, BRAND_ID);
+  const answered = await brand.run(reseedInput('brand', oldReply.createdAt));
+  assert.deepEqual(evaluateSeedSent('brand', answered), pass(CHECKS.seedSent('brand')));
+  assert.equal((await brand.run(reseedInput('brand', oldReply.createdAt))).reason, 'already_sent');
+  assert.equal(store.messages.length, 4);
+
+  // A second re-seed with the same cutoff finds the new pair and sends nothing.
+  for (const [memberId, role] of [[STARTER_ID, 'starter'], [BRAND_ID, 'brand']]) {
+    const again = seedPage(store, memberId);
+    assert.deepEqual(await again.run(reseedInput(role, oldReply.createdAt)), { ok: false, reason: 'already_seeded' }, role);
+    assert.deepEqual(again.sends, [], role);
+  }
+  assert.equal(store.messages.length, 4);
+
+  // The read sees the newest pair: the new question from the Starter, the
+  // new reply after it.
+  const read = await seedPage(store, STARTER_ID).run(seedReadInput([asked.messageId, answered.messageId]));
+  assert.deepEqual(evaluateThursdaySeedFound(read), pass(CHECKS.readTimeSeedFound));
+  assert.deepEqual(read.found.map((entry) => entry.count), [2, 2]);
+  assert.equal(seedSentAt(read), store.messages[1].createdAt);
+  assert.ok(seedSentAt(read) > oldReply.createdAt);
+
+  // A seed message with no time is never taken for the earlier pair.
+  const untimed = seedConversation();
+  untimed.add(CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter);
+  const reply = untimed.add(CONVERSATION_ID, BRAND_ID, SEED_MESSAGES.brand);
+  delete reply.createdAt;
+  const untimedPage = seedPage(untimed, STARTER_ID);
+  assert.deepEqual(await untimedPage.run(reseedInput('starter', Date.parse('2027-01-01T00:00:00.000Z'))), { ok: false, reason: 'already_seeded' });
+  assert.deepEqual(untimedPage.sends, []);
+});
+
 test('main --seed-thursday-5pm and --read-time --expect-thursday-5pm stop at setup without sessions', async (t) => {
-  for (const argv of [['--seed-thursday-5pm'], ['--read-time', '--expect-thursday-5pm']]) {
+  for (const argv of [['--seed-thursday-5pm'], ['--seed-thursday-5pm', '--reseed'], ['--read-time', '--expect-thursday-5pm']]) {
     const sessionDir = await tempDir(t);
     const { code, lines } = await runMain(argv, { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
     assert.equal(code, EXIT_CODES.setup, argv.join(' '));
@@ -3157,6 +3244,150 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
   assert.deepEqual(expectedRowState(null, AGREED), { state: null, reason: 'the conversation could not be read' });
   assert.deepEqual(expectedRowState({ ok: false, reason: 'not_allowed' }, AGREED), { state: null, reason: 'the conversation could not be read (not_allowed)' });
   assert.deepEqual(expectedRowState({ ok: false, reason: 'Thursday at 5pm' }, AGREED), { state: null, reason: 'the conversation could not be read (an unknown reason)' });
+});
+
+test('the expected row state after a re-seed: only the newest seed pair counts, as in the row', async () => {
+  const seedTimesOf = (list) => list.filter((message) => [SEED_MESSAGES.starter, SEED_MESSAGES.brand].includes(message.plaintext)).map((message) => message.createdAt);
+  // The earlier pair, an open request at another time, then the same pair again.
+  const reseeded = rowConversation(['ask', 'reply', { card: OTHER_TIME }, 'ask', 'reply']);
+  assert.deepEqual(expectedRowState(await rowConversationPage(reseeded).run(), AGREED),
+    { state: 'suggest', detail: 'the open request is at another time, older than the agreed time' });
+  // The row pins its suggestion to the newest message with the AI's quote: a
+  // message of the newest pair, both newer than the open request.
+  const [newReply, newAsk, oldReply, oldAsk] = seedTimesOf(reseeded);
+  for (const sourceAt of [newReply, newAsk]) assert.equal(rowOwnView(reseeded, sourceAt).mode, 'suggest');
+  // Pinned to the earlier pair it would show Request sent: why the earlier pair no longer counts.
+  for (const sourceAt of [oldReply, oldAsk]) assert.equal(rowOwnView(reseeded, sourceAt).mode, 'sent');
+
+  const undecided = [
+    // Half a re-seed (the Brand never answered): the newest pair straddles the card.
+    ['the Brand did not answer the new question', ['ask', 'reply', { card: OTHER_TIME }, 'ask'], 'an open request at another time is newer than the agreed time'],
+    // A chat message after the new pair, newer than the open request.
+    ['a newer chat message after the re-seed', ['ask', 'reply', { card: OTHER_TIME }, 'ask', 'reply', { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the open request may settle another time'],
+  ];
+  for (const [label, steps, reason] of undecided) {
+    assert.deepEqual(expectedRowState(await rowConversationPage(rowConversation(steps)).run(), AGREED), { state: null, reason }, label);
+  }
+  // Request sent for the agreed time is unchanged by an earlier pair.
+  assert.deepEqual(expectedRowState(await rowConversationPage(rowConversation(['ask', 'reply', { card: OTHER_TIME }, 'ask', 'reply', { card: AGREED }])).run(), AGREED),
+    { state: 'sent', detail: 'open request at the agreed time' });
+});
+
+// --reseed (US-007, 2026-12-21): the staging conversation as it stands, in
+// the Starter's timezone. rowConversation's steps are 5 minutes apart from
+// 2026-12-15T18:05Z, so the earlier pair is a Tuesday evening in Dubai and its
+// Thursday 5pm is 2026-12-17T13:00Z.
+const RESEED_TZ = 'Asia/Dubai';
+const RESEED_PREVIOUS = '2026-12-17T13:00:00.000Z';
+const RESEED_NEXT = '2026-12-24T13:00:00.000Z';
+const RESEED_NOW = Date.parse('2026-12-21T16:30:00.000Z');
+// The Thu 17 Dec suggested send (closed for booking), the declined Fri 18 Dec
+// card, and an open card for Mon 21 Dec 19:00Z that closes at 17:00Z.
+const STAGING_CARDS = Object.freeze([{ card: RESEED_PREVIOUS }, { card: '2026-12-18T09:00:00.000Z', status: 'declined' }, { card: '2026-12-21T19:00:00.000Z' }]);
+
+function reseedSeedRead(list, timeZone = RESEED_TZ) {
+  const newest = (text) => list.filter((message) => message.plaintext === text).sort((a, b) => b.createdAt - a.createdAt);
+  const [asks, replies] = [newest(SEED_MESSAGES.starter), newest(SEED_MESSAGES.brand)];
+  const entry = (copies, fromMe) => ({ count: copies.length, fromMe: copies.length ? fromMe : false, createdAt: copies.length ? copies[0].createdAt : 0, idSeen: false });
+  return { ok: true, found: [entry(asks, true), entry(replies, false)], timeZone };
+}
+
+async function reseedCase(steps, now = RESEED_NOW, timeZone = RESEED_TZ) {
+  const list = rowConversation(steps);
+  const conversation = { ...await rowConversationPage(list).run(), now };
+  return { list, decision: decideReseed(reseedSeedRead(list, timeZone), conversation) };
+}
+
+test('decideReseed: refuses while the newest seed\'s Thursday 5pm is still ahead, and sends nothing', async () => {
+  assert.equal(comingThursday5pmUtc(rowConversation(['ask'])[0].createdAt, RESEED_TZ), RESEED_PREVIOUS);
+  const steps = ['ask', 'reply', ...STAGING_CARDS];
+  for (const now of [Date.parse('2026-12-16T12:00:00.000Z'), Date.parse(RESEED_PREVIOUS) - 1]) {
+    const { decision } = await reseedCase(steps, now);
+    assert.deepEqual(decision, fail(CHECKS.reseedAllowed, 'not sent: the newest seed\'s Thursday 5pm is still ahead'), new Date(now).toISOString());
+  }
+  // After a re-seed on Monday 21 Dec, its own Thursday (24 Dec) is ahead, so
+  // a second re-seed refuses: the newest pair counts, not the earlier one.
+  const ahead = decideReseed(
+    { ok: true, timeZone: RESEED_TZ, found: [{ count: 2, fromMe: true, createdAt: RESEED_NOW, idSeen: false }, { count: 2, fromMe: false, createdAt: RESEED_NOW + 60000, idSeen: false }] },
+    { ...await rowConversationPage(rowConversation(['ask', 'reply'])).run(), now: RESEED_NOW + 120000 },
+  );
+  assert.deepEqual(ahead, fail(CHECKS.reseedAllowed, 'not sent: the newest seed\'s Thursday 5pm is still ahead'));
+});
+
+test('decideReseed: allows one re-seed once the Thursday has passed and the row would suggest the next one', async () => {
+  const steps = ['ask', 'reply', ...STAGING_CARDS];
+  // Monday afternoon: the Mon 21 Dec card is still open, older than a fresh pair.
+  const open = await reseedCase(steps);
+  assert.deepEqual(open.decision, {
+    ...pass(CHECKS.reseedAllowed),
+    detail: 'the open request is at another time, older than the agreed time',
+    after: open.list.find((message) => message.plaintext === SEED_MESSAGES.brand).createdAt,
+  });
+  assert.equal(formatLine(open.decision), `PASS ${CHECKS.reseedAllowed} (the open request is at another time, older than the agreed time)`);
+  // After that card closes for booking: nothing open.
+  const closed = await reseedCase(steps, Date.parse('2026-12-21T17:30:00.000Z'));
+  assert.equal(closed.decision.ok, true);
+  assert.equal(closed.decision.detail, 'no open request');
+  // `after` is the newest earlier seed message, whichever text it is.
+  assert.equal(closed.decision.after, Math.max(...closed.list.filter((message) => BOTH_SEED_TEXTS.includes(message.plaintext)).map((message) => message.createdAt)));
+
+  // After the re-seed lands, the checker's next target and state are the
+  // ones decideReseed predicted, and the row agrees.
+  const now = RESEED_NOW;
+  const list = rowConversation(steps);
+  const fresh = [
+    { id: 'msg_new_ask', type: 'UserMessage', sender: { id: STARTER_ID }, plaintext: SEED_MESSAGES.starter, createdAt: now + 1000, custom: {} },
+    { id: 'msg_new_reply', type: 'UserMessage', sender: { id: BRAND_ID }, plaintext: SEED_MESSAGES.brand, createdAt: now + 2000, custom: {} },
+  ];
+  const after = [fresh[1], fresh[0], ...list];
+  const read = reseedSeedRead(after);
+  assert.deepEqual(evaluateThursdaySeedFound(read), pass(CHECKS.readTimeSeedFound));
+  assert.equal(comingThursday5pmUtc(seedSentAt(read), RESEED_TZ), RESEED_NEXT);
+  assert.deepEqual(expectedRowState({ ...await rowConversationPage(after).run(), now: now + 3000 }, RESEED_NEXT),
+    { state: 'suggest', detail: 'the open request is at another time, older than the agreed time' });
+  const { cards } = rowModule.readMessages(after, STARTER_ID, adapterModule.parseCard);
+  const view = rowModule.rowView({
+    now: now + 3000,
+    suggestion: { at: new Date(RESEED_NEXT), sourceAt: fresh[1].createdAt, status: 'agreed' },
+    dismissed: new Set(),
+    open: rowModule.openRequest(cards, now + 3000, null, null),
+    booked: rowModule.bookedCall(cards, now + 3000),
+    starterTz: RESEED_TZ,
+  });
+  assert.equal(view.mode, 'suggest');
+  assert.equal(view.startUtc, RESEED_NEXT);
+});
+
+test('decideReseed: refuses when the row would not suggest the next Thursday, or the inputs are missing', async () => {
+  const cases = [
+    // An open request already at the next Thursday 5pm: Request sent, no suggestion to send.
+    [['ask', 'reply', { card: RESEED_NEXT }], 'the Starter already has an open request at the next Thursday 5pm, so the row would show Request sent'],
+    // A booked call at the next Thursday 5pm.
+    [['ask', 'reply', { card: RESEED_NEXT, status: 'booked' }], 'the row check could not decide after a re-seed: the Starter has a booked call at the agreed time'],
+    // A chat message after the open Mon 21 Dec card and before a fresh pair.
+    [['ask', 'reply', ...STAGING_CARDS, { chat: 'Can we move it?', from: 'brand' }], 'the row check could not decide after a re-seed: a chat message newer than the open request may settle another time'],
+    // No earlier pair at all, or the reply is missing.
+    [[...STAGING_CARDS], 'no earlier seed pair to follow (the Starter\'s message: the message is not in the conversation)'],
+    [['ask', ...STAGING_CARDS], 'no earlier seed pair to follow (the Brand\'s reply: the message is not in the conversation)'],
+  ];
+  for (const [steps, reason] of cases) {
+    const { decision } = await reseedCase(steps);
+    assert.deepEqual(decision, fail(CHECKS.reseedAllowed, `not sent: ${reason}`), reason);
+  }
+  const { decision: badZone } = await reseedCase(['ask', 'reply'], RESEED_NOW, 'Mars/Olympus');
+  assert.equal(badZone.reason, 'not sent: the page timezone is unknown');
+  const { decision: noZone } = await reseedCase(['ask', 'reply'], RESEED_NOW, '');
+  assert.equal(noZone.reason, 'not sent: the page did not give the seed\'s send time and timezone');
+  const list = rowConversation(['ask', 'reply']);
+  const seedRead = reseedSeedRead(list);
+  const conversation = await rowConversationPage(list).run();
+  assert.equal(decideReseed(seedRead, { ...conversation, now: 0 }).reason, 'not sent: the page clock was not read');
+  assert.equal(decideReseed(seedRead, null).reason, 'not sent: the conversation could not be read (an unknown reason)');
+  assert.equal(decideReseed(seedRead, { ok: false, reason: 'adapter_missing' }).reason, 'not sent: the conversation could not be read (adapter_missing)');
+  assert.equal(decideReseed(null, { ...conversation, now: RESEED_NOW }).reason, 'not sent: no earlier seed pair to follow (the Starter\'s message: the page returned nothing)');
+  assert.equal(decideReseed({ ok: false, reason: 'no_session' }, { ...conversation, now: RESEED_NOW }).reason, 'not sent: no earlier seed pair to follow (the Starter\'s message: the page answered no_session)');
+  // A refusal carries no `after`, so the page guard is never loosened.
+  for (const [steps, reason] of cases) assert.equal('after' in (await reseedCase(steps)).decision, false, reason);
 });
 
 test('pageRowConversation reads only on staging, in the top frame, with the page\'s adapter and session', async () => {

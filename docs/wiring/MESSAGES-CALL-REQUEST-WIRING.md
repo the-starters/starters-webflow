@@ -63,7 +63,7 @@ root.
 
 | | Staging, `the-starters-3-0.webflow.io` | Live, `thestarters.com` and `www.thestarters.com` |
 | --- | --- | --- |
-| Messages files | `starters-webflow@main`, with a new `s=<Date.now()>` marker on every load | `starters-webflow@latest` (the newest release tag, `v1.59.787` on 2026-12-21), no marker |
+| Messages files | `starters-webflow@main`, with a new `s=<Date.now()>` marker on every load | `starters-webflow@latest` (the newest release tag, `v1.59.792` on 2026-12-22), no marker |
 | Call request files | Loaded by `messages.js`: the adapter and the row for a Starter; the adapter and the card buttons for a Brand or a Starter (card buttons once #1236 merges) | None requested |
 | Members | Memberstack test mode (`mem_sb_` ids) | Production members |
 | TalkJS app | Test-mode app `tsvaeCVc` | Live app `LmYV8DIA` |
@@ -449,7 +449,7 @@ The card buttons add their own notes:
 | When | Note or dialog |
 | --- | --- |
 | Book or Decline on a card that is not open | "This call request is no longer open." Nothing else happens. |
-| Book, no listener took it, and the chooser cannot open (no bookable call type, or no chooser on the page) | "Booking couldn’t open for this Starter right now." |
+| Book, no listener took it, and the chooser cannot open (no bookable call type, or no chooser on the page). Right after a chat opens, Book first waits for that chat's availability | "Booking couldn’t open for this Starter right now." |
 | Decline pressed | Dialog "Decline this call request?", "This tells the Starter this time doesn’t work for you.", with Keep it and Decline |
 
 Notes show for 12 seconds near the top of the chat, with an OK button. In
@@ -521,10 +521,13 @@ From the [contract](MESSAGES-CALL-REQUEST-CONTRACT.md):
 - [ ] **Expiry of open cards.** The `expire` endpoint and the scheduled job
       that calls it for open requests past `closes_utc`. Until then an open
       card keeps its buttons after it closes.
-- [ ] **Booking notice rule.** How close to the call a request can still be
-      booked. It sets `closesUtc` and `too_soon` in server mode. Client mode
-      uses 2 hours (mockup decision Q3); the card says "2 hours" only when
-      `closesUtc` is exactly 2 hours before `startUtc`.
+- [ ] **Booking notice rule: 24 hours, decided by JP on 2026-12-22.** The
+      platform rule, so the card never offers a time that `send` then
+      refuses. In server mode `closesUtc` is `startUtc` minus 24 hours, and a
+      start less than 24 hours away answers `too_soon`. Still to do: build it
+      in `send` and `change`, and move the front end off its 2 hours (client
+      mode, the picker's line, and the closed card's text, which says "2
+      hours" only when `closesUtc` is exactly 2 hours before `startUtc`).
 - [ ] **Slot already taken.** When the requested time is no longer free at
       booking. No status or flag exists for it. Figma draws "This time is no
       longer free". It needs a contract addition and a theme state.
@@ -548,10 +551,11 @@ From the [contract](MESSAGES-CALL-REQUEST-CONTRACT.md):
 - [ ] **What happens to a booking made on a request that closed at the same
       moment.** Left to JP's booking flow by the contract.
 
-**Open owner decision: where the Brand's timezone comes from.** No stored
-source holds a Brand's timezone (checked on 2026-12-15: `user_v3`,
-`brands_v3`, the legacy `brands` table, the booking tables, the Brand's
-Memberstack fields and TalkJS user data). It affects:
+**Where the Brand's timezone comes from: the Brand's browser, saved at
+sign-in. Decided by JP on 2026-12-22, not built yet.** No stored source holds
+a Brand's timezone (checked on 2026-12-15: `user_v3`, `brands_v3`, the legacy
+`brands` table, the booking tables, the Brand's Memberstack fields and TalkJS
+user data). It affects:
 
 - **The card's text**, the plain fallback TalkJS uses in notifications,
   emails and the inbox preview. Client mode writes the time in `brandTz`,
@@ -562,10 +566,9 @@ Memberstack fields and TalkJS user data). It affects:
 - **read-time**: the row sends the Starter's zone as `brand_tz`, so a
   Brand's "5pm" with no zone named is read in the Starter's zone.
 
-Today the row falls back to the zone read-time says the time was meant in,
-then the open card's `brandTz`, then the Starter's own. In server mode JP's
-`send` may take the Brand's zone from its own records. One option: store the
-Brand's browser timezone, for example at sign-in. Details:
+Until it is saved, the row falls back to the zone read-time says the time was
+meant in, then the open card's `brandTz`, then the Starter's own. In server
+mode JP's `send` may take the Brand's zone from its own records. Details:
 [Data sources](#data-sources-the-brands-timezone-and-the-call-types).
 
 ## Testing on staging
@@ -656,12 +659,12 @@ and the shared conversation needs an open card from that Starter whose
 booking closes at least 10 minutes ahead. The checker never sends one; one
 owner-approved `--send-test-card` run makes one (it starts three days ahead).
 
-Today neither account qualifies. The test Starter has no published profile.
-JP's test Starter, `jp-dionisio`, has both call types off. (Both as checked
-before this guide was written; not re-checked here.) Fix one of them, then
-point the checker at it with `--forget-sessions starter` and
-`--sign-in starter`. Not confirmed: whether `jp-dionisio` has a test calendar
-connected.
+Use the staging Starter "JP Staging Test" (`/hire/jp-s-1468`). JP reported on
+2026-12-22 that it has a calendar connected and Free and Paid Call bookable.
+Point the checker at it with `--forget-sessions starter` and
+`--sign-in starter`; the checker has not run with it yet. The other two do
+not qualify: the checker's first test Starter has no published profile, and
+`jp-dionisio` needs a fresh calendar connect.
 
 The Brand side needs the existing test Brand: a paid Brand with a finished
 brand profile.
@@ -684,7 +687,7 @@ staging.
       Send it here and the brand can book it from the chat." Brands are told
       nothing, though their messages are read too. The owner decides the
       wording and where it shows.
-- [ ] **Booking notice rule (JP).** Decided and built in `send` and
+- [ ] **Booking notice rule (JP).** The 24-hour rule built in `send` and
       `change`: it sets `closesUtc` and `too_soon`.
 - [ ] **Cost cap.** Confirm the numbers for production volume: the $25 a
       month budget on the OpenAI project whose key Xano holds, and the Xano
@@ -941,6 +944,7 @@ not allowed (never a value), and never forwards them. See
 | `--read-time` | The full check, then, in the Starter's page with its own Xano bearer, calls the US-003 read-time endpoint for the shared conversation twice and for a made-up conversation id once. Sends no message. The first call may make one OpenAI call on Xano and add one `call_time_read` row. See [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time). | All of the full check, plus `starter: read-time answers 200 with a valid status for the shared conversation`, `starter: read-time answers again from the cache` (same status and start time), `starter: read-time refuses a made-up conversation with 403`. |
 | `--read-time --expect-thursday-5pm` | `--read-time`, plus: before the calls, reads when the Starter's Thursday seed message was sent; the two shared-conversation calls send the page's timezone as both `starter_tz` and `brand_tz`; and the first answer must be `agreed` for the coming Thursday 17:00. Sends no message. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of `--read-time`, plus `starter: the Thursday seed messages are in the conversation` and `starter: read-time answers agreed for the coming Thursday 5pm`. |
 | `--seed-thursday-5pm` | Owner-approved, once. The full check, then sends two chat messages: the test Starter's question, then the test Brand's reply, each read back. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of the full check, plus `starter: Thursday seed message sent`, `starter: Thursday seed message shows in the conversation`, `brand: the Starter's Thursday seed message shows for the Brand`, `brand: Thursday seed message sent`, `brand: Thursday seed message shows in the conversation`. |
+| `--seed-thursday-5pm --reseed` | Owner's go only, once per go. Sends the same two messages again, but first, in the Starter's page, reads the seed pair and the conversation's cards and sends nothing unless the conversation already has the pair, the newest pair's Thursday 17:00 (in the page's timezone) has passed, and with a fresh pair the row check would expect the next Thursday's suggestion. Each page's send guard then lets the earlier pair through and still refuses any newer seed message. See [Re-seed](#re-seed-owner-approved-once-per-go). | All of `--seed-thursday-5pm`, plus first `starter: re-seed allowed: the newest seed's Thursday 5pm has passed and the row would suggest the next one`. |
 | `--local-code` | Goes with the full check, `--call-request-row`, `--send-suggested-request` or `--card-buttons`. In the checker's own Chrome only, DevTools Fetch interception serves this checkout's `v3/messages.js`, `messages-calls.js`, `messages-call-request.js`, `call-request-adapter.js` and `call-request-card-actions.js` in place of `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/<file>` (any query). Only those five URLs are paused; nothing else is intercepted or changed. | `setup: local code files`, and per role `<role>: this checkout's Messages code served` (the Starter's page loads all five; the Brand's page the two Messages files, the adapter and the card buttons, never the row). |
 | `--call-request-row` | US-004 e2e 1, 2 and 4. The full check, then on the Starter's page: the row, whether both row files carried the page tag's query, the one state the conversation's cards call for (the suggestion with its timing and the picker, opened through the row's own button and then closed; or Request sent for the agreed time with Change and Cancel), and the read-time count from DevTools Network events; on the Brand's page, after 10 s: no row and no read-time call. Sends nothing; the first read-time call may make one OpenAI call on Xano. See [Staging check of the row](#staging-check-of-the-row). | All of the full check, plus `starter: the Thursday seed messages are in the conversation`, `starter: call request row shows`, `starter: the row files carry the page tag's query`, `starter: expected row state: <state>`, then for the suggestion `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send`, or for an open request `starter: call request row shows Request sent for the agreed Thursday 5pm`, `starter: the row offers Change and Cancel, and no suggestion showed`, `starter: Request sent for shows within 5 s of the inbox mount`; then `starter: read-time called once on open, then not again without a new message`, `brand: no call request row`, `brand: no read-time call`. |
 | `--send-suggested-request` | Owner's go only. US-004 e2e 3. `--call-request-row`, then sends the suggested time once through the picker's own Send button. See [Suggested send check](#suggested-send-check-owner-go-needed). | All of `--call-request-row`, plus `starter: suggested request sent through the row`, `starter: the row shows Request sent for the suggested time`, `starter: the sent card is the newest open card at the suggested time`. |
@@ -1167,6 +1171,21 @@ PostHog; nothing booked, paid, sent or declined):
 | `--local-code --call-request-row` | 26 passed, 6 failed. `starter: expected row state: not decided: the agreed Thursday 5pm has passed`, so the suggestion, its timing, the read-time count, `starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys only` and the picker printed `not run`. The seeded time (Thu 17 Dec) is over; a fresh agreed time needs a new owner-approved seed before the row check can decide again. Row files served with the tag's query, no row and no read-time call for the Brand. |
 | US-007 review: `--local-code --card-buttons` (the recorder now checks values in the page) | 28 passed, 1 failed. `brand: one call_request_book_clicked recorded per Book this call press, allowed keys and values only` passed for 2 presses and `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys and values only` passed: role `brand`, `platform` `v3`, a known status and call type list, whole hours in range, and no other `call_request_*` event on the Brand's page. The 1 failure is the same known chooser test data. |
 
+US-007 live, 2026-12-21, 16:25 to 16:35 UTC (this branch; the owner approved
+exactly one re-seed, two chat messages, and one suggested call request card
+for this; the recorder kept every `call_request_*` capture in the checker's
+Chrome, so nothing reached PostHog; nothing booked, paid or declined):
+
+| Run | Result |
+| --- | --- |
+| `--local-code --call-request-row`, before sending | 26 passed, 6 failed: `not decided: the agreed Thursday 5pm has passed` (Thu 17 Dec), as above. Nothing sent. |
+| `--seed-thursday-5pm --reseed` (owner's go, once) | 24 passed, 0 failed, exit 0. `starter: re-seed allowed` passed: the Thu 17 Dec seed's time had passed, and with a fresh pair the row check would expect the suggestion (detail: the open request is at another time, older than the agreed time; the test Starter's Mon 21 Dec card was still open). The Starter's question and the Brand's reply were each sent once from their own page and show for both people. **2 chat messages sent.** |
+| `--read-time --expect-thursday-5pm` | 23 passed, 0 failed, exit 0. `agreed` for the coming Thursday 17:00 in the Starter's timezone (Thu 24 Dec), the same from the cache; made-up conversation 403. Nothing sent. |
+| `--local-code --call-request-row` | 32 passed, 0 failed, exit 0. Expected state the agreed Thursday 5pm suggestion; the row suggested it 4.7 s after the inbox mount; one read-time call on open and none after; picker ready (`free`). **`starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys and values only` passed live** (keys `hours_until_call, platform, role, source`). No row and no read-time call for the Brand. Nothing sent. |
+| `--local-code --send-suggested-request` (owner's go, once) | 36 passed, 0 failed, exit 0. Suggestion after 2.4 s, `call_request_suggestion_shown` passed again, then the row's own Send posted the card, the row showed Request sent for that time, and the sent card is the newest open card at it. **US-007 e2e 1 passed live: `starter: exactly one call_request_sent recorded for the send, allowed keys and values only`** (keys `call_types, hours_until_call, platform, role, source, status`). **1 call request card sent.** |
+| `--local-code --call-request-row`, after the send | 32 passed, 0 failed, exit 0. Expected state Request sent for the agreed Thursday 5pm; the row showed it with Change and Cancel and no suggestion, 0.8 s after the inbox mount; one read-time call on open and none after. **`starter: no call_request_* event recorded while the row shows Request sent` passed** (US-007 e2e 2). Nothing sent. |
+| `--local-code --card-buttons` | 28 passed, 1 failed. `call_request_book_clicked` (2 presses) and `call_request_decline_clicked` passed with keys `call_types, hours_until_call, platform, role, status`. The 1 failure is the known chooser test data (the test Starter's call availability could not be confirmed). Nothing sent, booked or declined. |
+
 ## Hand-off contract and adapter
 
 JP builds the booking backend against
@@ -1325,6 +1344,34 @@ never prints message text or ids. **TalkJS may email or notify either test
 member.** The messages stay in the conversation; this mode cannot delete them.
 If a send fails with a timeout, the message may still have been sent: look at
 the conversation before running again.
+
+#### Re-seed (owner-approved, once per go)
+
+An agreed Thursday that has passed cannot be checked: the row check stops at
+`not decided: the agreed Thursday 5pm has passed`. On 2026-12-21 the owner
+approved sending the same two messages once more. `--seed-thursday-5pm
+--reseed` does that, and only when all of these hold (`decideReseed`), read in
+the Starter's page before any send:
+
+1. The conversation has the pair: the Starter's question and the Brand's
+   reply after it.
+2. The coming Thursday 17:00 of the newest Starter question, in the page's
+   timezone, has passed. While it is ahead the run prints `not sent: the
+   newest seed's Thursday 5pm is still ahead` and sends nothing.
+3. With a fresh pair sent now, `expectedRowState` would expect the
+   suggestion for the next Thursday 17:00. An open request already at that
+   time (Request sent), a booked call at it, or a chat message newer than an
+   open request refuses with the reason.
+
+Then each page's send guard lets the earlier pair through (seed messages sent
+at or before the newest one when the re-seed was allowed) and still refuses
+any newer seed message, so a second `--reseed` run sends nothing until the new
+Thursday has passed. Everything else is as above: one send per page, never
+retried, the Brand only answers once it sees the new question. The checker
+reads the newest pair (`--expect-thursday-5pm` and the row check take the
+newest Starter question's time), and `expectedRowState` compares cards with
+the newest pair only, as the row pins its suggestion to the newest message
+holding the AI's quote.
 
 **`--read-time --expect-thursday-5pm`** runs `--read-time` with three more
 rules:
@@ -1634,7 +1681,7 @@ open, because the row (Figma G) keeps it in view:
 
 | The conversation holds | Expected state | Checks |
 | --- | --- | --- |
-| No open, still-bookable card and no booked call that has not ended from this Starter; or the newest such card (an open one first) is at another time and older than both seed messages | The Thursday 5pm suggestion | `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send` |
+| No open, still-bookable card and no booked call that has not ended from this Starter; or the newest such card (an open one first) is at another time and older than both messages of the newest seed pair (a re-seed leaves the earlier pair behind) | The Thursday 5pm suggestion | `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send` |
 | This Starter's newest open, still-bookable card is at the agreed Thursday 5pm, and no chat message newer than it except the seed messages | Request sent for the agreed Thursday 5pm | `starter: call request row shows Request sent for the agreed Thursday 5pm` (on the panel or overlay, and in the row's own state, exactly that time), `starter: the row offers Change and Cancel, and no suggestion showed` (Change and Cancel there, no Send call request or dismiss, and no suggestion at any point in this page load), `starter: Request sent for shows within 5 s of the inbox mount` |
 | Anything else: a booked call at the agreed time (the row shows the booked call, which no check reads), a newer chat message that might settle another time, an open or booked card at another time newer than the agreed time, the agreed time already past, or a conversation that cannot be read | Not decided | `starter: expected row state: not decided` fails with the reason, and the three state checks print `not run` |
 
@@ -1895,12 +1942,27 @@ line).
 ### The Schedule a call chooser
 
 Book this call opens the chooser the page already has, through the
-controller `v3/messages-calls.js` returns (`open()`): the Webflow modal
+controller `v3/messages-calls.js` returns: the Webflow modal
 `popup-booking-main` with one row per bookable call type, or, with one call
 type, straight into that type's booking popup. Nothing in it is restyled or
 changed.
 
-**The card's time is not passed.** `open()` takes no time, and the Free and
+The card calls `openFor(conversationId)` with its own conversation. The
+page's own Schedule a call button still calls `open()`. `openFor()` answers:
+
+| Answer | When | What the Brand sees |
+| --- | --- | --- |
+| `opened` | The card's chat is the selected one and the Starter is bookable | The chooser |
+| `unavailable` | The Starter takes no calls, the availability read failed, or no answer came in 10 s | "Booking couldn’t open for this Starter right now." |
+| `other_chat` | Another chat is selected, or got selected during the wait | Nothing |
+| `busy` | The chooser is already opening | Nothing more |
+
+Right after a chat opens, its availability is still loading. `openFor()`
+waits for that answer, so an early press opens the chooser a moment later
+and no longer shows the "couldn’t open" note for a bookable Starter (JP's
+review of #1236, 2026-12-22).
+
+**The card's time is not passed.** `openFor()` takes no time, and the Free and
 Paid booking controllers it starts (`v3/free-call-booking.js`,
 `v3/paid-call-brand-payment.js`) pick a slot from the Starter's Nylas
 scheduler themselves. Passing the card's time would change how those live
