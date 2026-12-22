@@ -377,11 +377,13 @@
 
     // starter/get_by_memberstack/v3 gives the owner the open switch of the Starter
     // (open_calendar_switch), so a browser that never held the ID can continue it.
-    // to is null while the server has no new calendar for that switch yet.
+    // to is null while the server has no new calendar for that switch yet. A
+    // switch to the platform calendar (target) is not one that Google can finish.
     function serverSwitch(starter) {
       const open = starter && starter.open_calendar_switch
       const text = function (value) { return typeof value === 'string' && value.length > 0 }
       if (!open || typeof open !== 'object' || !text(open.transition_id) || !text(open.from)) return null
+      if (text(open.target) && open.target !== 'calendar') return null
       return { transitionId: open.transition_id, from: open.from, to: text(open.to) ? open.to : null }
     }
 
@@ -454,7 +456,7 @@
             retriedOpen = true
             continue
           }
-          const neverStarted = SWITCH_OFF.test(message) && !earlier.length
+          const neverStarted = SWITCH_OFF.test(message) && !earlier.length && !known
           if (!unknown && (neverStarted || await checkOpenSwitch(currentGrant) === 'clear')) {
             warn('calendar switch with calls kept was refused', message)
             forgetSwitches(id)

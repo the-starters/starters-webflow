@@ -18,11 +18,13 @@ an account of another Starter before a switch starts.
   read. The entries are removed only when a switch completes, when the server proves that no switch is open, or
   after a successful real delete.
 - `starter/get_by_memberstack/v3` can return `open_calendar_switch` for the owner:
-  `{transition_id, status, phase, from, to, updated_at}`, or `null` when no switch is open. `from` is the old grant
-  and `to` is the new grant (`null` while the server has none yet). When `from` is the current old grant and `to` is
+  `{transition_id, status, phase, from, to, target, updated_at}`, or `null` when no switch is open. `from` is the old
+  grant, `to` is the new grant (`null` while the server has none yet) and `target` is `calendar` or `platform`. When `from` is the current old grant and `to` is
   the returned account or `null`, the script sends that `transition_id`, before a kept ID for the same two calendars.
   So a browser that never held the ID (a second device, cleared storage) can continue the switch. A field with no
-  `transition_id` or no `from`, a switch to another account, or a server that does not send the field changes nothing.
+  `transition_id` or no `from`, a switch to another account or to the platform calendar, or a server that does not
+  send the field changes nothing. While the server reports its switch, a "not enabled" answer never leads to the
+  older way.
 - Proof: `grants/delete/v3` with `{in_grant_id: <current grant>, in_dry_run: true}` changes nothing. "Complete the
   calendar switch before disconnecting" = a switch is open. Status 200 or the active-calls refusal = none is open.
   Any other or missing answer = unclear.

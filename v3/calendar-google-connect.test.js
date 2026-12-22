@@ -1086,3 +1086,40 @@ for (const [name, value] of [['no ID', serverOpen('g-google', { transition_id: n
     assert.equal(backend.preserve[0].in_replace_grant_id, 'v-1')
   })
 }
+
+test('switch: a server switch to the platform calendar is not used for a Google return', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[400, 'Resolve the previous calendar switch first']], { starter: { ...V1, open_calendar_switch: serverOpen(null, { target: 'platform' }) } })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.notEqual(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.equal(realDeletes(backend), 0)
+})
+
+test('switch: a server switch with target calendar is used', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { starter: { ...V1, open_calendar_switch: serverOpen('g-google', { target: 'calendar' }) } })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(backend.preserve[0].in_transition_id, 't-server')
+})
+
+test('switch in a second browser: the setting is off while the server reports its switch: nothing is deleted', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[500, NOT_ENABLED]], { starter: { ...V1, open_calendar_switch: serverOpen() }, check: SWITCH_IS_OPEN })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.equal(realDeletes(backend), 0)
+  assert.deepEqual(keptIds(page), ['t-server'])
+})
+
+test('switch: the current account returns while the server switch has no new calendar, or starts from that account: the open switch is reported', async () => {
+  for (const open of [serverOpen(null), serverOpen('g-other', { from: 'g-google' })]) {
+    const page = makeWin({ intent: goodIntent() })
+    const backend = switchBackend(['ok'], { starter: { ...ON_GOOGLE, open_calendar_switch: open }, check: SWITCH_IS_OPEN })
+    assert.equal(await hostedReturn(page, backend), false)
+    assert.equal(page.messages[0].reason, 'switch-open')
+    assert.equal(backend.preserve.length, 0)
+    assert.equal(realDeletes(backend), 0)
+  }
+})
