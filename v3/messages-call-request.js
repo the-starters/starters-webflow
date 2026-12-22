@@ -898,8 +898,16 @@
 
     /* ---------- read-time ---------- */
 
+    // The page's shared helper is either the inline one,
+    // getXanoAuthToken(forceRefresh = false), or scheduling-auth's
+    // getXanoAuthToken(options). No argument reuses the saved token for both,
+    // and { forceRefresh: true } refreshes for both. { forceRefresh: false }
+    // is an object, so the inline helper would read it as "refresh" and trade
+    // the Memberstack cookie for a new token on every read; it is never passed.
+    const pageBearer = (opts) => win.getXanoAuthToken(opts && opts.forceRefresh === true ? { forceRefresh: true } : undefined)
+
     async function bearer(forceRefresh) {
-      const get = env.getBearer || (win && typeof win.getXanoAuthToken === 'function' ? (opts) => win.getXanoAuthToken(opts) : null)
+      const get = env.getBearer || (win && typeof win.getXanoAuthToken === 'function' ? pageBearer : null)
       if (!get) return ''
       try {
         const token = await get({ forceRefresh: Boolean(forceRefresh) })
