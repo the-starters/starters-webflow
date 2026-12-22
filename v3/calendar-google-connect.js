@@ -53,7 +53,8 @@
  *             nothing.
  *             Result: BroadcastChannel 'starters-calendar-connect-return'
  *             {type: 'calendar-connected' | 'calendar-connect-failed',
- *             memberId, reason?: 'taken' | 'active-calls' | 'paid-not-restored' | 'switch-open'}, then the popup closes (or says it can be closed).
+ *             memberId, reason?: 'taken' | 'active-calls' | 'paid-not-restored' | 'switch-open' | 'switch-refused',
+ *             detail?: server refusal text (switch-refused only)}, then the popup closes (or says it can be closed).
  */
 ;(function (global) {
   'use strict'
@@ -589,8 +590,9 @@
           }
         }
         const reason = error && error.switchRefused ? 'switch-refused' : isSwitchOpen(error) ? 'switch-open' : isTaken(error) ? 'taken' : hasActiveCalls(error) ? 'active-calls' : undefined
-        if (id) signal('calendar-connect-failed', id, reason)
-        showOverlay(reason || 'failed', reason === 'switch-refused' ? messageOf(error) : '')
+        const detail = reason === 'switch-refused' ? messageOf(error) : ''
+        if (id) signal('calendar-connect-failed', id, reason, detail)
+        showOverlay(reason || 'failed', detail)
         return false
       }
     }
@@ -603,11 +605,14 @@
       return true
     }
 
-    function signal(type, id, reason) {
+    // detail: the server's refusal text for 'switch-refused', so the first tab shows it too.
+    function signal(type, id, reason, detail) {
       if (typeof win.BroadcastChannel !== 'function') return
       try {
         const channel = new win.BroadcastChannel(RETURN_CHANNEL)
-        channel.postMessage(reason ? { type, memberId: id, reason } : { type, memberId: id })
+        const message = reason ? { type, memberId: id, reason } : { type, memberId: id }
+        if (reason && detail) message.detail = detail
+        channel.postMessage(message)
         channel.close()
       } catch (_error) { /* the first tab also re-reads on focus */ }
     }
