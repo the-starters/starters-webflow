@@ -124,6 +124,8 @@ import {
   LOCAL_CODE_BASE,
   LOCAL_CODE_DIR,
   LOCAL_CODE_FILES,
+  AVAILABILITY_READ_URL,
+  evaluateCardButtonsEarlyBook,
   PANEL_MARKER,
   PANEL_OPEN_PICKER_SOURCE,
   PANEL_READ_SOURCE,
@@ -3960,6 +3962,38 @@ test('e2e 1: the chooser opened, showed on the page and was closed again', () =>
     [{ shown: true, greyed: false }, said],
   ];
   for (const [schedule, reason] of why) assert.deepEqual(evaluateCardButtonsChooser({ ...shut, schedule }, closed), fail(name, reason), reason);
+});
+
+test('an early Book: nothing shows while availability loads, then the chooser opens and is closed again', () => {
+  const name = CHECKS.cardButtonsEarlyBook;
+  const loading = { shown: false, greyed: false };
+  const at = (book, overrides) => {
+    const value = buttonsValue(overrides);
+    return { ...value, schedule: loading, snapshot: { ...value.snapshot, counts: { ...value.snapshot.counts, book } } };
+  };
+  const before = at(0, {});
+  const waiting = at(1, {});
+  const opened = { last: { action: 'book', result: 'ok', handled: false, chooser: 'opened' }, chooser: { 'popup-booking-main': true } };
+  const closed = { ok: true, stillOpen: false };
+  assert.deepEqual(evaluateCardButtonsEarlyBook(before, waiting, at(1, opened), closed), pass(name));
+  const note = 'Booking couldn’t open for this Starter right now.';
+  const cases = [
+    [null, waiting, at(1, opened), closed, 'not decided: availability had already loaded before the press'],
+    [{ ...before, schedule: { shown: true, greyed: false } }, waiting, at(1, opened), closed, 'not decided: availability had already loaded before the press'],
+    [before, null, at(1, opened), closed, 'the press did not reach the card buttons'],
+    [before, at(0, {}), at(1, opened), closed, 'the press did not reach the card buttons'],
+    // What JP saw: the note at once, for a Starter who is bookable.
+    [before, at(1, { note }), at(1, opened), closed, `a note showed while availability was still loading: ${note}`],
+    [before, at(1, { chooser: { 'popup-booking': true } }), at(1, opened), closed, 'the chooser opened before availability had loaded'],
+    [before, waiting, at(1, { ...opened, chooser: {} }), closed, 'the module says it opened, but no booking modal is open on the page'],
+    [before, waiting, at(1, opened), { ok: true, stillOpen: true }, 'the chooser is still open after closing it'],
+  ];
+  for (const [b, w, a, c, reason] of cases) assert.deepEqual(evaluateCardButtonsEarlyBook(b, w, a, c), fail(name, reason), reason);
+});
+
+test('the early Book check holds the same availability read messages-calls.js makes', () => {
+  const source = readFileSync(new URL('../v3/messages-calls.js', import.meta.url), 'utf8');
+  assert.ok(source.includes(`const PUBLIC_CALLS = '${AVAILABILITY_READ_URL}'`));
 });
 
 test('e2e 2: Decline asks first, then calls adapter.decline once; client mode shows the goes-live note', () => {
