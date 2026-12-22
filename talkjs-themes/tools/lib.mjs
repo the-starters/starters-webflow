@@ -6,11 +6,16 @@
 // and is never logged, written to disk, or embedded in anything this module
 // produces.
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, statSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { join, dirname, resolve, basename, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
-export const APP_ID = 'LmYV8DIA';
+// The LIVE TalkJS app. Every member's chat renders from its themes.
+export const LIVE_APP_ID = 'LmYV8DIA';
+// Kept under its old name for anything that imported it. Requests do not use
+// it directly any more: they go to target().appId, which is this id unless
+// the test target is chosen explicitly (see "Target" below).
+export const APP_ID = LIVE_APP_ID;
 
 // Paths are derived from this file's own location so a fresh clone works
 // anywhere, and each one has an environment override for odd layouts.
@@ -37,32 +42,210 @@ function workspaceRoot() {
   }
   return dirname(dirname(REPO_THEMES_DIR));
 }
-export const SNAPSHOT_DIR = process.env.TALKJS_SNAPSHOT_DIR
-  ? resolve(process.env.TALKJS_SNAPSHOT_DIR)
-  : join(workspaceRoot(), '.scratch', 'talkjs-chat-theme');
+const WORKSPACE_ROOT = workspaceRoot();
+
+// --- Target: which TalkJS app the tools talk to ------------------------------
+//
+// The default is unchanged: with TALKJS_TARGET unset every tool reads and
+// writes the LIVE app, LIVE_APP_ID, exactly as before.
+//
+// TALKJS_TARGET=test is the only way to reach the TalkJS TEST-mode app that
+// the staging site uses. It needs TALKJS_TEST_APP_ID (a test-mode app id,
+// which TalkJS starts with "t") and a TALKJS_SECRET_KEY that starts with
+// sk_test_. Under it, every request goes to that app and nowhere else, and
+// snapshots and evidence go to their own folder, talkjs-chat-theme-test-app/,
+// next to the live one, never into it.
+//
+// The guards refuse rather than guess. An unknown TALKJS_TARGET (a typo of
+// "test") does not fall back to live; TALKJS_TEST_APP_ID set without
+// TALKJS_TARGET=test, or a sk_test_ key with the live target, is refused,
+// because each means someone meant the test app and would have written live.
+
+export const TARGET_ENV = 'TALKJS_TARGET';
+export const TEST_APP_ID_ENV = 'TALKJS_TEST_APP_ID';
+export const TEST_SNAPSHOT_DIR_ENV = 'TALKJS_TEST_SNAPSHOT_DIR';
+const TEST_APP_ID_PATTERN = /^t[A-Za-z0-9]{1,63}$/;
+const TEST_KEY_PREFIX = 'sk_test_';
+// Test snapshots carry this in their file name, and every test snapshot
+// folder (the default and any TALKJS_TEST_SNAPSHOT_DIR) carries it in its
+// name, so a test snapshot or evidence file can never be restored to the live
+// app (or a live one to the test app) even when someone passes its path by
+// hand: the live target refuses any path with the marker in any part.
+export const TEST_SNAPSHOT_MARKER = '-test-app';
+const hasTestMarker = (p) => resolve(p).split(sep).some((part) => part.includes(TEST_SNAPSHOT_MARKER));
+
+export class TargetError extends Error {}
+
+const LIVE_SNAPSHOT_DEFAULT = (root) => join(root, '.scratch', 'talkjs-chat-theme');
+const TEST_SNAPSHOT_DEFAULT = (root) => join(root, '.scratch', 'talkjs-chat-theme-test-app');
+
+const inside = (child, parent) => {
+  const rel = relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+};
+
+/**
+ * The snapshot folder for the target named in `env`. Depends only on the
+ * TALKJS_TARGET string, so it is safe to compute at load; whether the rest of
+ * the test configuration is valid is resolveTarget's job.
+ */
+export function snapshotDirFor(env = process.env, root = WORKSPACE_ROOT) {
+  if (env[TARGET_ENV] === 'test') {
+    return env[TEST_SNAPSHOT_DIR_ENV] ? resolve(env[TEST_SNAPSHOT_DIR_ENV]) : TEST_SNAPSHOT_DEFAULT(root);
+  }
+  return env.TALKJS_SNAPSHOT_DIR ? resolve(env.TALKJS_SNAPSHOT_DIR) : LIVE_SNAPSHOT_DEFAULT(root);
+}
+
+/**
+ * Which app the tools target, from `env`. Throws TargetError, with a plain
+ * reason, for any configuration that is not clearly the default live target
+ * or a complete test target. Does not look at the key: that is checked when a
+ * request is made (requestTarget), so tools that make none still run.
+ *
+ * @returns {{ name: 'live'|'test', test: boolean, appId: string, label: string, snapshotDir: string }}
+ */
+export function resolveTarget(env = process.env, root = WORKSPACE_ROOT) {
+  const raw = env[TARGET_ENV];
+  const testAppId = env[TEST_APP_ID_ENV];
+  if (raw === undefined || raw === '') {
+    if (testAppId) {
+      throw new TargetError(
+        `${TEST_APP_ID_ENV} is set but ${TARGET_ENV} is not "test", so this would target the LIVE app.\n` +
+          `  For the test app: ${TARGET_ENV}=test. For the live app: unset ${TEST_APP_ID_ENV}.`
+      );
+    }
+    const snapshotDir = snapshotDirFor(env, root);
+    if (inside(snapshotDir, TEST_SNAPSHOT_DEFAULT(root)) || hasTestMarker(snapshotDir)) {
+      throw new TargetError('TALKJS_SNAPSHOT_DIR points into a TEST app snapshot folder, but the target is the LIVE app.');
+    }
+    return Object.freeze({ name: 'live', test: false, appId: LIVE_APP_ID, label: `LIVE app ${LIVE_APP_ID}`, snapshotDir });
+  }
+  // The value is not echoed: something typed by mistake may be a secret.
+  if (raw !== 'test') {
+    throw new TargetError(`${TARGET_ENV} must be "test" or unset (unset means the live app). Refusing an unknown value.`);
+  }
+  if (!testAppId) throw new TargetError(`${TARGET_ENV}=test needs ${TEST_APP_ID_ENV}, the TalkJS test-mode app id.`);
+  if (!TEST_APP_ID_PATTERN.test(testAppId) || testAppId === LIVE_APP_ID) {
+    throw new TargetError(`${TEST_APP_ID_ENV} is not a TalkJS test-mode app id (those start with "t"). Refusing.`);
+  }
+  if (env.TALKJS_SNAPSHOT_DIR) {
+    throw new TargetError(
+      `TALKJS_SNAPSHOT_DIR moves the LIVE snapshot folder and is refused under ${TARGET_ENV}=test.\n` +
+        `  Use ${TEST_SNAPSHOT_DIR_ENV} for the test snapshot folder.`
+    );
+  }
+  const snapshotDir = snapshotDirFor(env, root);
+  if (!basename(snapshotDir).includes(TEST_SNAPSHOT_MARKER)) {
+    throw new TargetError(`${TEST_SNAPSHOT_DIR_ENV} must name a folder with "${TEST_SNAPSHOT_MARKER}" in its name.`);
+  }
+  if (inside(snapshotDir, LIVE_SNAPSHOT_DEFAULT(root)) || inside(LIVE_SNAPSHOT_DEFAULT(root), snapshotDir)) {
+    throw new TargetError(`${TEST_SNAPSHOT_DIR_ENV} must not be inside, or contain, the live snapshot folder.`);
+  }
+  return Object.freeze({ name: 'test', test: true, appId: testAppId, label: `TEST app ${testAppId}`, snapshotDir });
+}
+
+/**
+ * resolveTarget plus the key check, for a request about to be made. The key
+ * must start with sk_test_ for the test target and must not for the live one.
+ * Never prints or returns the key.
+ */
+export function requestTarget(env = process.env, root = WORKSPACE_ROOT) {
+  const target = resolveTarget(env, root);
+  const k = env.TALKJS_SECRET_KEY;
+  if (!k) throw new TargetError('Missing TALKJS_SECRET_KEY (run with: node --env-file=.env …, or hq secrets exec)');
+  if (target.test && !k.startsWith(TEST_KEY_PREFIX)) {
+    throw new TargetError(`${TARGET_ENV}=test needs a TalkJS test secret key (sk_test_…) in TALKJS_SECRET_KEY. Refusing.`);
+  }
+  if (!target.test && k.startsWith(TEST_KEY_PREFIX)) {
+    throw new TargetError(
+      `TALKJS_SECRET_KEY is a test key but the target is the LIVE app. For the test app set ${TARGET_ENV}=test and ${TEST_APP_ID_ENV}.`
+    );
+  }
+  return target;
+}
+
+/** One line naming the target, printed before the first request. */
+export function describeTarget(target) {
+  return target.test
+    ? `talkjs target: ${target.label} (${TARGET_ENV}=test; snapshots in ${target.snapshotDir})`
+    : `talkjs target: ${target.label} (default)`;
+}
+
+/**
+ * For a tool's first line: resolve the target, print it, and exit 1 (aborted
+ * before any request or write) with the reason when the configuration is
+ * refused. With `request`, the key is checked too (requestTarget), for tools
+ * whose every run talks to TalkJS.
+ */
+export function mustTarget({ request = false, env = process.env, log = console.error, exit = process.exit } = {}) {
+  let target;
+  try {
+    target = resolveTarget(env);
+    announce(target, log);
+    if (request) requestTarget(env);
+    return target;
+  } catch (e) {
+    if (!(e instanceof TargetError)) throw e;
+    log(`ABORT — ${e.message}`);
+    return exit(1);
+  }
+}
+
+/** A path the target may use for snapshots it reads or evidence it writes. */
+export function assertPathForTarget(path, target, what, root = WORKSPACE_ROOT) {
+  const p = resolve(path);
+  const live = LIVE_SNAPSHOT_DEFAULT(root);
+  const test = target.test ? target.snapshotDir : TEST_SNAPSHOT_DEFAULT(root);
+  if (target.test && !inside(p, target.snapshotDir)) {
+    throw new TargetError(`under ${TARGET_ENV}=test the ${what} must be inside ${target.snapshotDir}; refusing ${p}`);
+  }
+  if (!target.test && (inside(p, test) || hasTestMarker(p))) {
+    throw new TargetError(`the ${what} ${p} belongs to the TEST app and the target is the LIVE app; refusing`);
+  }
+  if (target.test && inside(p, live)) {
+    throw new TargetError(`the ${what} ${p} is in the LIVE snapshot folder; refusing under ${TARGET_ENV}=test`);
+  }
+  return p;
+}
+
+export const SNAPSHOT_DIR = snapshotDirFor(process.env);
 
 export const SNAPSHOT_GLOB_PREFIX = 'full-themes-backup-';
 
-function key() {
-  const k = process.env.TALKJS_SECRET_KEY;
-  if (!k) throw new Error('Missing TALKJS_SECRET_KEY (run with: node --env-file=.env …)');
-  return k;
+// Each output (log function) is told the target once, however many requests
+// follow.
+const announced = new WeakMap();
+function announce(target, log) {
+  const line = describeTarget(target);
+  if (!announced.has(log)) announced.set(log, new Set());
+  const seen = announced.get(log);
+  if (seen.has(line)) return;
+  seen.add(line);
+  log(line);
 }
 
-export async function getThemes() {
-  const res = await fetch(`https://api.talkjs.com/v1/${APP_ID}/themes`, {
-    headers: { Authorization: `Bearer ${key()}` },
+const API = 'https://api.talkjs.com/v1';
+
+// `options` exist for the unit tests (an env, a fetch that never touches the
+// network, a log); the tools call these with none.
+export async function getThemes({ env = process.env, fetch: doFetch = globalThis.fetch, log = console.error } = {}) {
+  const target = requestTarget(env);
+  announce(target, log);
+  const res = await doFetch(`${API}/${target.appId}/themes`, {
+    headers: { Authorization: `Bearer ${env.TALKJS_SECRET_KEY}` },
   });
   const text = await res.text();
   if (!res.ok) throw new Error(`GET themes failed: HTTP ${res.status} ${text.slice(0, 300)}`);
   return { text, json: JSON.parse(text) };
 }
 
-export async function putThemes(payload) {
-  const res = await fetch(`https://api.talkjs.com/v1/${APP_ID}/themes`, {
+export async function putThemes(payload, { env = process.env, fetch: doFetch = globalThis.fetch, log = console.error } = {}) {
+  const target = requestTarget(env);
+  announce(target, log);
+  const res = await doFetch(`${API}/${target.appId}/themes`, {
     method: 'PUT',
     headers: {
-      Authorization: `Bearer ${key()}`,
+      Authorization: `Bearer ${env.TALKJS_SECRET_KEY}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(payload),
@@ -236,6 +419,9 @@ export function loadBackup(explicit) {
     );
   }
   if (!existsSync(path)) throw new Error(`No snapshot at ${path}`);
+  // A test-app snapshot is never restored or exported for the live app, and
+  // a live one never for the test app.
+  assertPathForTarget(path, resolveTarget(), 'snapshot');
   const json = JSON.parse(readFileSync(path, 'utf8'));
   console.error(`snapshot: ${path} (${Object.keys(json).length} themes)`);
   return json;
@@ -255,10 +441,10 @@ export function mustLoadBackup(explicit) {
 }
 
 /** Write a snapshot into the snapshot directory and return its path. */
-export function writeSnapshot(json, { suffix = '', dir = SNAPSHOT_DIR } = {}) {
+export function writeSnapshot(json, { suffix = '', dir = SNAPSHOT_DIR, test = process.env[TARGET_ENV] === 'test' } = {}) {
   mkdirSync(dir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const path = join(dir, `${SNAPSHOT_GLOB_PREFIX}${stamp}${suffix}.json`);
+  const path = join(dir, `${SNAPSHOT_GLOB_PREFIX}${stamp}${test ? TEST_SNAPSHOT_MARKER : ''}${suffix}.json`);
   writeFileSync(path, JSON.stringify(json, null, 2) + '\n');
   return path;
 }

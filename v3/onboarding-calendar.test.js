@@ -319,6 +319,26 @@ test('the return signal is ignored unless it names this Starter', async () => {
   assert.equal(channel.closed, true)
 })
 
+test('a focus before the connected signal keeps the watcher, so a Paid call problem still shows', async () => {
+  const page = makePage({ starter: { availability: { manager: 'calendar', items: {} }, nylas_grant_id: 'g-1', nylas_grant_email: 'me@gmail.example' } })
+  let focus = null
+  const add = page.win.addEventListener
+  page.win.addEventListener = (type, fn) => { if (type === 'focus') focus = fn; return add && add.call(page.win, type, fn) }
+  createController(page.win).mount()
+  await settle()
+  page.connect.click()
+  await settle()
+  const channel = page.channels.find((c) => c.name === 'starters-calendar-connect-return')
+  focus()
+  await settle()
+  assert.equal(channel.closed, false)
+  page.storage.set('starters-paid-call-keep:mem_onb03', JSON.stringify({ v: 1, at: Date.now() - 1000, intent: { title: 'Growth audit', price_cents: 25000, duration_minutes: 60 } }))
+  channel.onmessage({ data: { type: 'calendar-connected', memberId: 'mem_onb03', reason: 'paid-not-restored' } })
+  await settle()
+  assert.equal(channel.closed, true)
+  assert.match(page.error.textContent, /couldn’t turn your paid call back on/)
+})
+
 test('a failed-connection signal for this Starter shows the Google error and stops watching', async () => {
   const page = makePage()
   createController(page.win).mount()
@@ -974,10 +994,12 @@ test('Build Profile Connect Google also sends the Free call description with its
 
 // Build Profile Switch calendar + Disconnect (Kaeser 2026-12-03: both buttons
 // did nothing; their switch-google / disconnect-google attributes had no script).
+const PAID_GET = XANO + '/api:tCpV3oqd/starter/paid-call-settings/get/v3'
+const PAID_UPSERT = XANO + '/api:tCpV3oqd/starter/paid-call-settings/upsert/v3'
 const DELETE = XANO + '/api:tCpV3oqd/grants/delete/v3'
 const GOOGLE_STARTER = { availability: { manager: 'calendar', items: {} }, nylas_grant_id: 'g-google', nylas_grant_email: 'kaeservs@gmail.com' }
 
-function makeCalendarCardPage({ confirm = true, deleteStatus = 200, deleteBody = { connected: false }, ensureFails = 0, starter = GOOGLE_STARTER, hours, freeDescription } = {}) {
+function makeCalendarCardPage({ confirm = true, deleteStatus = 200, deleteBody = { connected: false }, ensureFails = 0, starter = GOOGLE_STARTER, hours, freeDescription, paidServices = [], paidFails = false } = {}) {
   const page = makeBuildPage({ hours, freeDescription })
   const switchNative = new Node({ tag: 'button' })
   const disconnectNative = new Node({ tag: 'button' })
@@ -999,8 +1021,20 @@ function makeCalendarCardPage({ confirm = true, deleteStatus = 200, deleteBody =
     if (url === DELETE) {
       page.calls.push({ url, body: JSON.parse(options.body) })
       loading.push(disconnectBtn.getAttribute('data-opp-loading'), String(disconnectNative.disabled))
+      if (deleteStatus === 200) paidServices = []
       if (deleteStatus === 200) current = { availability: { manager: 'platform', items: {} }, nylas_grant_id: 'v-2' }
       return Promise.resolve(response(deleteStatus, deleteBody))
+    }
+    if (url === PAID_GET) {
+      page.calls.push({ url })
+      return Promise.resolve(response(200, { services: paidServices, readiness: {} }))
+    }
+    if (url === PAID_UPSERT) {
+      const body = JSON.parse(options.body)
+      page.calls.push({ url, body })
+      if (paidFails) return Promise.resolve(response(500, { message: 'boom' }))
+      paidServices = [{ title: body.title, price_cents: body.price_cents, duration: body.duration_minutes, active: true }]
+      return Promise.resolve(response(200, {}))
     }
     if (url === ENSURE && ensureLeft > 0) {
       ensureLeft--
@@ -1037,16 +1071,44 @@ test('Build Profile Disconnect removes the Google grant, saves the platform cale
   page.disconnectBtn.click()
   await settle()
   const after = page.calls.slice(before).filter((c) => !c.url.includes('trade-token'))
-  assert.deepEqual(after.map((c) => c.url), [STARTER, DELETE, ENSURE, STARTER])
-  assert.deepEqual(after[1].body, { in_grant_id: 'g-google' })
-  assert.equal(after[2].body.offer_intro_call, true)
-  assert.equal(after[2].body.free_description, 'Quick intro')
+  assert.deepEqual(after.map((c) => c.url), [STARTER, PAID_GET, DELETE, ENSURE, STARTER])
+  assert.deepEqual(after[2].body, { in_grant_id: 'g-google' })
+  assert.equal(after[3].body.offer_intro_call, true)
+  assert.equal(after[3].body.free_description, 'Quick intro')
   assert.equal(page.confirms.length, 1)
   assert.deepEqual(page.loading, ['true', 'true'])
   assert.equal(page.disconnectBtn.getAttribute('data-opp-loading'), 'false')
   assert.equal(page.disconnectNative.disabled, false)
   assert.deepEqual(page.statuses.at(-1), { calendar: 'disconnected', email: '' })
   assert.equal(calendarError(page), '')
+})
+
+const PAID_CALL = { title: 'Growth audit', price_cents: 25000, duration: 60, active: true }
+
+test('Build Profile Disconnect creates the Paid call again on the platform calendar', async () => {
+  const page = makeCalendarCardPage({ paidServices: [PAID_CALL] })
+  createController(page.win).mount()
+  await settle()
+  page.disconnectBtn.click()
+  await settle()
+  const upserts = page.calls.filter((c) => c.url === PAID_UPSERT)
+  assert.equal(upserts.length, 1)
+  assert.equal(upserts[0].body.price_cents, 25000)
+  assert.ok(page.calls.findIndex((c) => c.url === ENSURE) < page.calls.findIndex((c) => c.url === PAID_UPSERT))
+  assert.equal(calendarError(page), '')
+})
+
+test('Build Profile Disconnect says so when the Paid call is not put back', async () => {
+  for (const options of [{ paidFails: true }, { ensureFails: 2 }]) {
+    const page = makeCalendarCardPage({ paidServices: [PAID_CALL], ...options })
+    createController(page.win).mount()
+    await settle()
+    page.disconnectBtn.click()
+    await settle()
+    assert.match(calendarError(page), /couldn’t turn your paid call back on/)
+    assert.equal(/availability/.test(calendarError(page)), Boolean(options.ensureFails))
+    assert.equal(page.disconnectBtn.getAttribute('data-opp-loading'), 'false')
+  }
 })
 
 test('Build Profile Disconnect does nothing when the Starter cancels the confirm', async () => {
@@ -1120,4 +1182,166 @@ test('a disconnectSelector of null leaves disconnect buttons to the page (Edit P
   await settle()
   assert.equal(event.defaultPrevented, false)
   assert.equal(page.confirms.length, 0)
+})
+
+// Hours edited while a calendar switch is open. The live hours endpoint refuses
+// them, and #12047 answers only "step_failed: update_availability".
+const GRANT_DELETE = XANO + '/api:tCpV3oqd/grants/delete/v3'
+function makeOpenSwitchPage({ dryRun = [400, 'Complete the calendar switch before disconnecting'], ...options } = {}) {
+  const page = makeHoursPage({ starter: { ...savedStarter(), nylas_grant_id: 'v-1' }, ...options })
+  const server = { open: true, hoursStatus: null, dryRun }
+  const fetch = page.win.fetch
+  page.win.fetch = (url, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : null
+    if (url === GRANT_DELETE) {
+      page.calls.push({ url, body })
+      if (server.dryRun === 'lost') return Promise.reject(new Error('network'))
+      return Promise.resolve(server.open ? response(server.dryRun[0], { message: server.dryRun[1] }) : response(200, {}))
+    }
+    if (url === ENSURE && (server.open || server.hoursStatus)) {
+      page.calls.push({ url, body })
+      return Promise.resolve(response(server.hoursStatus || 500, { message: 'step_failed: update_availability' }))
+    }
+    return fetch(url, init)
+  }
+  const signal = (data) => page.channels.filter((c) => c.name === 'starters-calendar-connect-return' && c.onmessage).at(-1).onmessage({ data: { memberId: 'mem_onb03', ...data } })
+  const message = () => { const line = page.body.querySelector('[data-calls-step-output="calendar-error"]'); return (line && line.textContent) || page.error.textContent }
+  const saves = () => page.calls.filter((c) => c.url === ENSURE)
+  const realDeletes = () => page.calls.filter((c) => c.url === GRANT_DELETE && c.body.in_dry_run !== true)
+  return { ...page, server, signal, message, saves, realDeletes }
+}
+async function editAndConnect(page) {
+  createController(page.win).mount()
+  await settle()
+  page.edit(EDITED)
+  await settle()
+  page.connect.click()
+  await settle()
+}
+const SWITCH_OPEN_TEXT = /Your calls are safe\. Connect the Google account you chose for the switch again/
+
+test('open switch: edited hours do not stop Connect Google, and they are saved after the switch finishes', async () => {
+  const page = makeOpenSwitchPage()
+  await editAndConnect(page)
+  assert.equal(page.tab.url, GOOGLE_URL)
+  assert.equal(page.tab.closed, false)
+  assert.equal(page.message(), '')
+  assert.ok(page.storage.has(DRAFT_KEY), 'the edit is not saved yet, so its draft stays')
+  page.error.textContent = 'We couldn’t save your availability. Please try again.'
+  page.server.open = false
+  page.signal({ type: 'calendar-connected' })
+  await settle()
+  assert.equal(page.error.textContent, '', 'the message of the refused save is gone')
+  assert.equal(page.saves().length, 2)
+  assert.deepEqual(page.saves()[1].body.availability.items.general, { days: [5], start: '13:00', end: '15:00', defaultDays: [5] })
+  assert.equal(page.storage.has(DRAFT_KEY), false)
+  assert.equal(page.message(), '')
+  assert.deepEqual(page.realDeletes(), [])
+})
+
+test('open switch: hours that still fail after the switch finishes say so and keep the draft', async () => {
+  const page = makeOpenSwitchPage()
+  await editAndConnect(page)
+  page.server.open = false
+  page.server.hoursStatus = 500
+  page.signal({ type: 'calendar-connected' })
+  await settle()
+  assert.equal(page.message(), 'We couldn’t save your availability. Please try again.')
+  assert.ok(page.storage.has(DRAFT_KEY))
+})
+
+test('open switch: the pop-up ends with the switch still open, the hours stay a draft and the next try finishes', async () => {
+  const page = makeOpenSwitchPage()
+  await editAndConnect(page)
+  page.signal({ type: 'calendar-connect-failed', reason: 'switch-open' })
+  await settle()
+  assert.match(page.message(), SWITCH_OPEN_TEXT)
+  assert.ok(page.storage.has(DRAFT_KEY))
+  page.tab.url = null
+  page.connect.click()
+  await settle()
+  assert.equal(page.tab.url, GOOGLE_URL)
+  page.server.open = false
+  page.signal({ type: 'calendar-connected' })
+  await settle()
+  assert.equal(page.storage.has(DRAFT_KEY), false)
+})
+
+test('open switch: the pop-up closes without an answer, so the page says the switch is open', async () => {
+  const page = makeOpenSwitchPage()
+  const ticks = []
+  page.win.setInterval = (fn) => ticks.push(fn)
+  await editAndConnect(page)
+  page.tab.closed = true
+  ticks.at(-1)()
+  await settle()
+  assert.match(page.message(), SWITCH_OPEN_TEXT)
+  assert.ok(page.storage.has(DRAFT_KEY))
+})
+
+for (const outcome of ['saved', 'refused']) {
+  test(`open switch: the connected signal and the closed pop-up share one hours save (${outcome})`, async () => {
+    const page = makeOpenSwitchPage()
+    const ticks = []
+    page.win.setInterval = (fn) => ticks.push(fn)
+    await editAndConnect(page)
+    page.server.open = false
+    if (outcome === 'refused') page.server.hoursStatus = 500
+    const before = page.saves().length
+    // Hold the first save open; the server refuses any save that overlaps it.
+    let release = null
+    const fetch = page.win.fetch
+    page.win.fetch = (url, init) => {
+      if (url !== ENSURE) return fetch(url, init)
+      const answer = fetch(url, init)
+      if (release) return Promise.resolve(response(500, { message: 'step_failed: update_availability' }))
+      return new Promise((resolve) => { release = () => resolve(answer) })
+    }
+    page.signal({ type: 'calendar-connected' })
+    page.tab.closed = true
+    ticks.at(-1)()
+    await settle()
+    assert.equal(page.saves().length - before, 1)
+    assert.equal(page.message(), '')
+    assert.ok(page.storage.has(DRAFT_KEY), 'the draft stays until the save is answered')
+    release()
+    await settle()
+    assert.equal(page.saves().length - before, 1)
+    assert.equal(page.message(), outcome === 'saved' ? '' : 'We couldn’t save your availability. Please try again.')
+    assert.equal(page.storage.has(DRAFT_KEY), outcome === 'refused')
+  })
+}
+
+for (const [name, dryRun] of [['clear', [400, 'Resolve pending and upcoming calls first']], ['unclear', [500, 'Internal error']], ['lost', 'lost']]) {
+  test(`hours fail and the open-switch check is ${name}: Google does not open, as before`, async () => {
+    const page = makeOpenSwitchPage({ dryRun })
+    await editAndConnect(page)
+    assert.equal(page.tab.url, null)
+    assert.equal(page.tab.closed, true)
+    assert.equal(page.message(), 'We couldn’t save your availability. Please try again.')
+    assert.deepEqual(page.realDeletes(), [])
+  })
+}
+
+test('open switch: Next with edited hours names the switch and does not advance', async () => {
+  const page = makeOpenSwitchPage()
+  createController(page.win).mount()
+  await settle()
+  page.edit(EDITED)
+  await settle()
+  page.nextBtn.click()
+  await settle()
+  assert.match(page.error.textContent, SWITCH_OPEN_TEXT)
+  assert.equal(page.formClicks.includes('next'), false)
+  assert.ok(page.storage.has(DRAFT_KEY))
+})
+
+test('no open switch: Connect Google saves the hours once and asks nothing more', async () => {
+  const page = makeOpenSwitchPage()
+  page.server.open = false
+  await editAndConnect(page)
+  page.signal({ type: 'calendar-connected' })
+  await settle()
+  assert.equal(page.saves().length, 1)
+  assert.equal(page.calls.some((c) => c.url === GRANT_DELETE), false)
 })

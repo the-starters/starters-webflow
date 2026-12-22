@@ -45,6 +45,11 @@
  *   Other [data-setup-step] screens (calendar, done) stay hidden.
  *   Legacy list markup still works: [data-setup-missing="..."] items and
  *   a[data-setup-action="go"] (href = Edit Profile v2 > Calls).
+ * Events (PostHog, 2026-12-16): v3_setup_popup_opened, v3_setup_popup_clicked
+ * and v3_setup_popup_closed, each with the step name. The properties hold no
+ * name, email or member ID, but the events are not anonymous: PostHog links them
+ * to the signed-in member ID (utils/posthog-identity.js). A missing or failing
+ * PostHog never affects the dialog.
  * Wiring: v3/SETUP-GATE-WIRING.md.
  */
 ;(function (global) {
@@ -194,6 +199,53 @@
       return true
     }
 
+    // For events sent as this page is left or hidden: do not wait for a batch.
+    const SEND_NOW = { send_instantly: true, transport: 'sendBeacon' }
+
+    // Analytics must never affect the dialog.
+    function track(name, properties, options) {
+      try {
+        const posthog = win.posthog
+        if (posthog && typeof posthog.capture === 'function') {
+          // "platform" as in StartersTrack.track, which takes no capture options.
+          posthog.capture('v3_setup_popup_' + name, Object.assign({ platform: 'v3' }, properties), options)
+        }
+      } catch (_e) {}
+    }
+
+    // What the dashboard Stripe card shows: 'start' | 'loading' | 'no_start' | 'no_card'.
+    function stripeCardState() {
+      const card = Array.prototype.find.call(win.document.querySelectorAll(STRIPE_CARD), visible)
+      if (!card) return 'no_card'
+      if (Array.prototype.some.call(card.querySelectorAll(STRIPE_START), visible)) return 'start'
+      return Array.prototype.some.call(card.querySelectorAll(STRIPE_LOADING), visible) ? 'loading' : 'no_start'
+    }
+
+    // The first opening per page load: one "opened", then at most one "closed".
+    let visit = null
+    function trackOpened(dialog, missing) {
+      visit = { step: missing[0] }
+      track('opened', { step: visit.step })
+      // The close control, Escape and the backdrop.
+      visit.onClose = function (event) {
+        if (event && event.detail && event.detail.modal === dialog) trackClosed('dismissed')
+      }
+      win.addEventListener('modal-close', visit.onClose)
+    }
+
+    function trackClosed(reason) {
+      if (!visit) return
+      const ended = visit
+      visit = null
+      win.removeEventListener('modal-close', ended.onClose)
+      track('closed', { step: ended.step, close_reason: reason }, reason === 'button' ? SEND_NOW : undefined)
+    }
+
+    function trackClicked(action, properties) {
+      if (!visit) return
+      track('clicked', Object.assign({ step: visit.step, action }, properties), SEND_NOW)
+    }
+
     function close(system) {
       const entry = system.list && system.list[MODAL_ID]
       if (entry && typeof entry.close === 'function') entry.close()
@@ -234,12 +286,19 @@
           // (still loading, in review, or an error).
           const card = Array.prototype.find.call(win.document.querySelectorAll(STRIPE_CARD), visible)
           const start = card ? Array.prototype.find.call(card.querySelectorAll(STRIPE_START), visible) : null
-          if (start && typeof start.click === 'function') {
-            start.click()
+          const canStart = Boolean(start) && typeof start.click === 'function'
+          trackClicked(name, { scroll_only: !canStart, stripe_card_state: stripeCardState() })
+          if (canStart) start.click()
+          // Not from "modal-close": the Stripe tab hides this page and pauses the
+          // fade-out, so that event waits until the Starter comes back.
+          trackClosed('button')
+          if (canStart) {
             close(system)
           } else {
             closeThenScroll(dialog, system)
           }
+        } else if (name === 'go' || name === 'go-calendar') {
+          trackClicked(name)
         } else if (name === 'skip') {
           // Kaeser 2026-12-01: Skip is removed; a stale visible control does nothing.
           event.preventDefault()
@@ -306,6 +365,7 @@
       fill(dialog, missing)
       bind(dialog, system)
       system.open(MODAL_ID)
+      trackOpened(dialog, missing)
       return 'opened'
     }
 

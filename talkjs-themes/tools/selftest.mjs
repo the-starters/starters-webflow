@@ -23,7 +23,11 @@ import { cpSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, r
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { getThemes, putThemes, diffThemes, readThemeFromDisk, listSnapshots, REPO_THEMES_DIR, SNAPSHOT_DIR } from './lib.mjs';
+import { getThemes, putThemes, diffThemes, readThemeFromDisk, listSnapshots, mustTarget, REPO_THEMES_DIR, SNAPSHOT_DIR } from './lib.mjs';
+
+// The live app by default; TALKJS_TARGET=test runs the whole self-test on the
+// TalkJS TEST app instead (its child runs inherit the same target).
+const target = mustTarget({ request: true });
 
 const THEME = 'zz-selftest-promote';
 const REAL_THEMES = ['the-starters-3-0', 'the-starters-3-0-profile'];
@@ -44,13 +48,17 @@ function check(name, ok, detail = '') {
 
 const tmp = mkdtempSync(join(tmpdir(), 'talkjs-selftest-'));
 const themesDir = join(tmp, 'themes');
-const snapDir = join(tmp, 'snapshots');
-const evidenceDir = join(tmp, 'evidence');
+// The test target only accepts a snapshot folder with "-test-app" in its name,
+// and evidence inside it; the same layout works for the live target.
+const snapDir = join(tmp, target.test ? 'snapshots-test-app' : 'snapshots');
+const evidenceDir = join(snapDir, 'evidence');
 cpSync(join(REPO_THEMES_DIR, SOURCE_THEME), join(themesDir, THEME), { recursive: true });
 rmSync(join(themesDir, THEME, '.DS_Store'), { force: true });
 
 // Every child run is redirected away from the real snapshot namespace.
-const env = { ...process.env, TALKJS_SNAPSHOT_DIR: snapDir };
+const env = target.test
+  ? { ...process.env, TALKJS_TEST_SNAPSHOT_DIR: snapDir }
+  : { ...process.env, TALKJS_SNAPSHOT_DIR: snapDir };
 const run = (...args) => {
   const r = spawnSync(process.execPath, [PROMOTE, '--themes', THEME, '--dir', themesDir, ...args], {
     env,
@@ -136,7 +144,9 @@ try {
     check('the report names a snapshot that exists on disk', existsSync(report.snapshotPath), report.snapshotPath);
     check(
       'B1/W5: the restore command is runnable as printed, and scoped to the targets',
-      /^node --env-file=\.env \//.test(report.restoreCommand) &&
+      (target.test
+        ? /^TALKJS_TARGET=test TALKJS_TEST_APP_ID=t[A-Za-z0-9]+ node \//.test(report.restoreCommand)
+        : /^node --env-file=\.env \//.test(report.restoreCommand)) &&
         report.restoreCommand.includes(`tools/restore.mjs ${THEME} `) &&
         /--snapshot \//.test(report.restoreCommand) &&
         /--confirm$/.test(report.restoreCommand) &&

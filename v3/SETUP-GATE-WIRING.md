@@ -27,6 +27,49 @@ screen per missing item, availability first, then Stripe:
 - **Dialog:** `dialog.modal_dialog[data-modal-target="starter-setup-required"][data-setup-gate]` on the dashboard,
   opened with `lumos.modal.open('starter-setup-required')` (`global-embeds/modal/modal.js`, live on all pages).
 
+### Events (PostHog, 2026-12-16)
+
+| Event | When | Properties |
+| --- | --- | --- |
+| `v3_setup_popup_opened` | The dialog opens | `step` (`availability` or `stripe`) |
+| `v3_setup_popup_clicked` | The main button is clicked | `step`, `action` (`go-calendar`, `go-stripe` or legacy `go`); for `go-stripe` also `scroll_only` and `stripe_card_state` |
+| `v3_setup_popup_closed` | Connect Stripe closes the dialog, or the shared modal fires `modal-close` | `step`, `close_reason` (`button` for Connect Stripe, else `dismissed`) |
+
+Each event also has `platform: v3`. Only the first opening per page load is tracked, with at most one `closed`.
+
+- `scroll_only: true` means the click did not start Stripe; it only closed the dialog and scrolled to the card.
+  `stripe_card_state` gives the cause: `loading`, `no_start` (for example in error) or `no_card` (for example in
+  review, when the dashboard hides the card).
+- A Starter who follows the Calls link, reloads or closes the tab leaves the page, so no `closed` event is sent.
+  After a Calls link opened in a new tab, or the browser Back button, the dialog can still be open; closing it then
+  sends `dismissed`.
+- `scroll_only: false` means the card's start control was clicked. It does not prove that Stripe opened: the browser
+  can block the tab and the start request can fail. Compare with the Stripe connect attempts in Xano.
+- Without PostHog the dialog works the same.
+
+**Privacy.** The module puts no name, email or member ID in the event properties, but the events are not anonymous:
+PostHog links each event to the signed-in member ID (`utils/posthog-identity.js`) and adds its standard context, for
+example page URL, browser and session ID.
+
+**Staging checks before release (open).** The staging page also loads the released tag. Test this file before the tag
+with a browser override (DevTools > Sources > Overrides) of the pinned `starter-setup-gate.js` on the staging
+dashboard, in the tester's browser only. This needs no pin change and no publish. Use a staging test Starter.
+PostHog marks staging events `environment: staging`, and the project's internal-traffic filter hides `webflow.io`, so
+turn that filter off to see them. `posthog.capture` can also be watched in the browser console.
+1. Availability missing: `opened` has `step: availability`. "Set your hours" sends `clicked` and the page still opens
+   Edit Profile.
+2. Only Stripe missing: "Connect Stripe" sends `clicked` with `scroll_only: false`, opens the Stripe tab and sends one
+   `closed` with `close_reason: button` at once, before the tester returns to the dashboard.
+3. Stripe card still loading, or with no start control: `clicked` has `scroll_only: true` and the correct
+   `stripe_card_state`, and the page scrolls to the card.
+4. The close control, Escape and the backdrop each send one `closed` with `close_reason: dismissed`.
+5. With PostHog blocked, steps 1 to 4 work the same for the Starter and the console shows no error from this module.
+6. A Starter with nothing missing sees no dialog and sends no event.
+
+**Release and rollback.** The dashboard head pins this file by tag (`v1.59.775` on 2026-12-17). Release: merge, tag,
+change only that pin, publish. Rollback: set the pin back to `v1.59.775` and publish. No data or settings change, so
+nothing else needs to be undone. Each publish covers the whole site, so check for other pending changes first.
+
 ### Release marker (go-live)
 
 `<meta name="starters-calls-release" content="live">` in the page head is the go-live switch (JP 2026-12-07).

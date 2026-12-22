@@ -14,6 +14,17 @@ never need a code release. Jira: INITIATIVE-125.
   automatic or query-string start. It then confirms the first step still
   exists, so pages whose hydration removes the tour markup skip the tour
   without an error.
+- Never overlaps a shared modal (`.modal_dialog`, `global-embeds/modal/modal.js`).
+  driver.js turns off pointer events on the whole page and an open modal makes
+  the tour popover inert, so with both open neither could be clicked:
+  - An automatic or `?tour=` start waits until no modal is open. The keyboard
+    shortcut and `data-tour-start` do nothing while a modal is open.
+  - After a button of the setup dialog (`[data-setup-action]`,
+    `v3/SETUP-GATE-WIRING.md`) is used, the tour does not start on that visit
+    and stays unseen, so it does not cover the Stripe card.
+  - A modal that opens during a tour closes the tour. On the first step, the
+    tour becomes unseen again and restarts after the modal closes. On a later
+    step it counts as seen.
 - Passes step selectors to driver.js instead of captured element nodes, letting
   each step resolve against the live DOM after Webflow or `wf-xano` hydration.
   An optional highlight target can redirect a page-scoped step to another

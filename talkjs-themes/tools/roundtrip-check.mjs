@@ -7,7 +7,12 @@
 //
 // Without --live it compares against the newest snapshot instead of the API,
 // which needs no network but only proves the export, not the account.
-import { readThemeFromDisk, mustLoadBackup, diffThemes, getThemes, snapshotArg, REPO_THEMES_DIR } from './lib.mjs';
+//
+// TALKJS_TARGET=test compares against the TEST app (or its snapshot) instead.
+import { readThemeFromDisk, mustLoadBackup, diffThemes, getThemes, snapshotArg, mustTarget, REPO_THEMES_DIR } from './lib.mjs';
+
+// Only --live talks to TalkJS, so only --live needs the key.
+mustTarget({ request: process.argv.includes('--live') });
 
 const args = process.argv.slice(2);
 const positional = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--snapshot');

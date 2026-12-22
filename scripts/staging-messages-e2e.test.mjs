@@ -3,7 +3,7 @@
 // network, no Chrome. Session tests use fresh folders in the OS temp folder.
 //   node --test scripts/staging-messages-e2e.test.mjs
 import assert from 'node:assert/strict';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -144,6 +144,7 @@ import {
   evaluateRowSent,
   evaluateRowSentControls,
   expectedRowState,
+  BOOKED_CALL_MINUTES,
   messagesScriptOf,
   pageRowConversation,
   rowShowsSent,
@@ -165,6 +166,17 @@ import {
   rowShowsSuggestion,
   rowStateNote,
   suggestedSendSettled,
+  MESSAGES_THEME_LINE,
+  SCREENSHOT_HEIGHT_RANGE,
+  pageStretchChatPane,
+  screenshotViewport,
+  checkScreenshotDir,
+  evaluateLocalCodeTheme,
+  evaluateScreenshot,
+  pageChatPaneBox,
+  screenshotClip,
+  screenshotFileName,
+  withThemeName,
 } from './staging-messages-e2e.mjs';
 import { createRequire } from 'node:module';
 
@@ -2943,6 +2955,9 @@ const AGREED = '2026-12-17T16:00:00.000Z';
 const OTHER_TIME = '2026-12-18T09:00:00.000Z';
 const ROW_NOW = Date.parse('2026-12-15T20:00:00.000Z');
 const minutes = (iso, delta) => new Date(Date.parse(iso) + delta * 60000).toISOString();
+// A call that started 40 minutes before ROW_NOW: over for a Free Call (30
+// minutes), still on for a Paid Call (60).
+const ENDED_FREE = minutes(new Date(ROW_NOW).toISOString(), -40);
 
 // A conversation as TalkJS lists it, newest first, built from steps in time
 // order: the seed question and reply, other chat messages, and call request
@@ -2965,7 +2980,7 @@ function rowConversation(steps) {
         plaintext: 'Call request',
         custom: step.broken ? { type: 'call_request', status: 'open' } : adapterModule.toCustomData({
           requestId: `req_${index + 1}`, status: step.status || 'open', startUtc: step.card, closesUtc,
-          starterTz: ROW_TZ, brandTz: ROW_TZ, callTypes: ['free'],
+          starterTz: ROW_TZ, brandTz: ROW_TZ, callTypes: ['free'], callType: step.callType,
         }),
       });
     }
@@ -3009,14 +3024,15 @@ function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, a
 }
 
 // What the row itself shows for `list` with the agreed time as its
-// suggestion, using its own readMessages, openRequest and rowView. The
-// suggestion's message is the seed reply (the AI quotes it) or, failing a
-// quote match, the newest chat message.
+// suggestion, using its own readMessages, openRequest, bookedCall and rowView
+// (as its controller's viewFor does). The suggestion's message is the seed
+// reply (the AI quotes it) or, failing a quote match, the newest chat message.
 function rowOwnView(list, sourceAt) {
   const { cards } = rowModule.readMessages(list, STARTER_ID, adapterModule.parseCard);
   const open = rowModule.openRequest(cards, ROW_NOW, null, null);
+  const booked = rowModule.bookedCall(cards, ROW_NOW);
   const suggestion = { at: new Date(AGREED), sourceAt, status: 'agreed' };
-  return rowModule.rowView({ now: ROW_NOW, suggestion, dismissed: new Set(), open, starterTz: ROW_TZ });
+  return rowModule.rowView({ now: ROW_NOW, suggestion, dismissed: new Set(), open, booked, starterTz: ROW_TZ });
 }
 
 test('the expected row state: one state from the conversation\'s cards, agreeing with the row\'s own rules', async () => {
@@ -3032,6 +3048,10 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
     ['a card the adapter cannot read is skipped', ['ask', 'reply', { card: AGREED, broken: true }], 'suggest', 'no open request'],
     ['an older open request at another time', [{ card: OTHER_TIME }, 'ask', 'reply'], 'suggest', 'the open request is at another time, older than the agreed time'],
     ['the newest open request wins', ['ask', 'reply', { card: OTHER_TIME }, { card: AGREED }], 'sent', 'open request at the agreed time'],
+    // Figma G: a booked call that has not ended is the row's anchor when no request is open.
+    ['an older booked call at another time', [{ card: OTHER_TIME, status: 'booked' }, 'ask', 'reply'], 'suggest', 'the booked call is at another time, older than the agreed time'],
+    ['an open request comes before a booked call', ['ask', 'reply', { card: OTHER_TIME, status: 'booked' }, { card: AGREED }], 'sent', 'open request at the agreed time'],
+    ['a booked Free Call that has ended', ['ask', 'reply', { card: ENDED_FREE, status: 'booked', callType: 'free' }], 'suggest', 'no open request'],
   ];
   for (const [label, steps, state, detail] of cases) {
     const list = rowConversation(steps);
@@ -3056,6 +3076,11 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
     ['a newer chat message may settle another time', ['ask', 'reply', { card: AGREED }, { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the open request may settle another time'],
     ['an open request at another time is newer than the agreed time', ['ask', 'reply', { card: OTHER_TIME }], 'an open request at another time is newer than the agreed time'],
     ['an open request at another time between the seed messages', ['ask', { card: OTHER_TIME }, 'reply'], 'an open request at another time is newer than the agreed time'],
+    ['a booked call at the agreed time', ['ask', 'reply', { card: AGREED, status: 'booked' }], 'the Starter has a booked call at the agreed time'],
+    ['a booked call at the agreed time, an older open request at another time', [{ card: OTHER_TIME }, 'ask', 'reply', { card: AGREED, status: 'booked' }], 'the Starter has a booked call at the agreed time'],
+    ['a booked call at another time is newer than the agreed time', ['ask', 'reply', { card: OTHER_TIME, status: 'booked' }], 'a booked call at another time is newer than the agreed time'],
+    ['a newer chat message after a booked call', [{ card: OTHER_TIME, status: 'booked' }, 'ask', 'reply', { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the booked call may settle another time'],
+    ['a booked Paid Call started 40 minutes ago has not ended', ['ask', 'reply', { card: ENDED_FREE, status: 'booked', callType: 'paid' }], 'a booked call at another time is newer than the agreed time'],
   ];
   for (const [label, steps, reason] of undecided) {
     const read = await rowConversationPage(rowConversation(steps)).run();
@@ -3064,6 +3089,15 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
   // The row itself would show Request sent for the other time there.
   const otherNewer = rowConversation(['ask', 'reply', { card: OTHER_TIME }]);
   assert.deepEqual([rowOwnView(otherNewer, otherNewer[1].createdAt).mode, rowOwnView(otherNewer, otherNewer[1].createdAt).label], ['sent', rowLabel(OTHER_TIME, ROW_TZ)]);
+  // A booked call at the agreed time: the row shows the booked call (no check
+  // reads G), or the open request at another time, never the suggestion.
+  for (const list of [rowConversation(['ask', 'reply', { card: AGREED, status: 'booked' }]), rowConversation([{ card: OTHER_TIME }, 'ask', 'reply', { card: AGREED, status: 'booked' }])]) {
+    const seedTimes = list.filter((message) => [SEED_MESSAGES.starter, SEED_MESSAGES.brand].includes(message.plaintext)).map((message) => message.createdAt);
+    for (const sourceAt of seedTimes) assert.notEqual(rowOwnView(list, sourceAt).mode, 'suggest');
+  }
+  assert.equal(rowOwnView(rowConversation(['ask', 'reply', { card: AGREED, status: 'booked' }]), ROW_NOW).mode, 'booked');
+  // The checker's call lengths are the row's.
+  assert.deepEqual(BOOKED_CALL_MINUTES, rowModule.CALL_MINUTES);
 
   const read = await rowConversationPage(rowConversation(['ask', 'reply'])).run();
   assert.deepEqual(expectedRowState(read, null), { state: null, reason: 'no send time for the Starter\'s seed message' });
@@ -3085,7 +3119,7 @@ test('pageRowConversation reads only on staging, in the top frame, with the page
   assert.deepEqual(read, {
     ok: true,
     now: ROW_NOW,
-    cards: [{ status: 'open', startUtc: AGREED, closesUtc: minutes(AGREED, -120), createdAt: list[0].createdAt }],
+    cards: [{ status: 'open', startUtc: AGREED, closesUtc: minutes(AGREED, -120), callType: '', createdAt: list[0].createdAt }],
     chat: [{ createdAt: list[1].createdAt, seed: true }, { createdAt: list[2].createdAt, seed: true }],
   });
 });
@@ -3124,6 +3158,14 @@ test('expected Request sent for: exactly the agreed time, on the surface and in 
   ];
   for (const [visible, value, reason] of cases) assert.deepEqual(evaluateRowSent(visible, value, label), { ...fail(CHECKS.rowSentShows, reason), ...slot }, reason);
   assert.equal(evaluateRowSent(shown, sentRow, '').reason, 'not run: no send time for the Starter\'s seed message');
+
+  // The Figma row (US-004 restyle): "Request sent" over the time.
+  const figma = { mode: 'sent', text: `Request sent${label}ChangeCancel`, controls: ['change', 'cancel'] };
+  assert.equal(rowShowsSent(figma, label), true);
+  assert.equal(rowShowsSent({ ...figma, text: 'Request sentFri, 18 Dec · 10:00 AMChangeCancel' }, label), false);
+  assert.deepEqual(evaluateRowSent(figma, sentRow, label), { ...pass(CHECKS.rowSentShows), ...slot });
+  assert.deepEqual(evaluateSuggestedShows(figma, label), pass(CHECKS.suggestedShows));
+  assert.equal(evaluateRowSent({ ...figma, text: 'Request sentFri, 18 Dec · 10:00 AMChangeCancel' }, sentRow, label).reason, 'the row shows Request sent for another time');
 });
 
 test('expected Request sent for: Change and Cancel offered, nothing of a suggestion, never a suggestion this load', () => {
@@ -3167,4 +3209,203 @@ test('main --call-request-row, --send-suggested-request and --local-code stop at
     assert.deepEqual(lines, expected, argv.join(' '));
     assert.deepEqual(await readdir(sessionDir), []);
   }
+});
+
+// --- Call request card (--theme, --screenshot), US-005 ------------------------
+
+test('parseArgs: --theme goes with --local-code only, once, and takes a theme name', () => {
+  assert.deepEqual(parseArgs(['--local-code', '--theme', 'the-starters-3-0-qa']), { mode: 'full', localCode: true, theme: 'the-starters-3-0-qa' });
+  assert.deepEqual(parseArgs(['--theme=the-starters-3-0-qa', '--local-code', '--call-request-row']), { mode: 'call-request-row', localCode: true, theme: 'the-starters-3-0-qa' });
+  assert.deepEqual(parseArgs(['--local-code', '--send-suggested-request', '--theme', 'the-starters-3-0-qa']), { mode: 'send-suggested-request', localCode: true, theme: 'the-starters-3-0-qa' });
+  assert.throws(() => parseArgs(['--theme', 'the-starters-3-0-qa']), /use --theme only with --local-code/);
+  assert.throws(() => parseArgs(['--local-code', '--theme']), /--theme needs a value/);
+  assert.throws(() => parseArgs(['--local-code', '--theme', '--call-request-row']), /--theme needs a value/);
+  assert.throws(() => parseArgs(['--local-code', '--theme=']), /--theme needs a value/);
+  assert.throws(() => parseArgs(['--local-code', '--theme', 'a', '--theme', 'b']), /use --theme once/);
+  // Never echoed, and nothing but a plain theme name gets into served code.
+  for (const bad of ["x'; alert(1); '", 'The-Starters', 'a b', '../x', 'x'.repeat(64)]) {
+    assert.throws(() => parseArgs(['--local-code', '--theme', bad]), (error) => error.message === '--theme takes a TalkJS theme name, for example the-starters-3-0-qa', bad);
+  }
+});
+
+test('parseArgs: --screenshot goes with the full check and the row check only, once', () => {
+  assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots' });
+  assert.deepEqual(parseArgs(['--local-code', '--theme', 'the-starters-3-0-qa', '--screenshot=~/shots']), { mode: 'full', localCode: true, theme: 'the-starters-3-0-qa', screenshotDir: '~/shots' });
+  assert.deepEqual(parseArgs(['--call-request-row', '--screenshot', '/tmp/shots']), { mode: 'call-request-row', screenshotDir: '/tmp/shots' });
+  for (const other of ['--send-test-card', '--seed-thursday-5pm', '--send-suggested-request', '--read-time', '--smoke', '--canary-only']) {
+    assert.throws(() => parseArgs([other, '--screenshot', '/tmp/shots']), /use --screenshot only with the full check or --call-request-row/, other);
+  }
+  assert.throws(() => parseArgs(['--screenshot']), /--screenshot needs a value/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot', '/b']), /use --screenshot once/);
+  // The plain run is unchanged.
+  assert.deepEqual(parseArgs([]), { mode: 'full' });
+  assert.deepEqual(parseArgs(['--local-code']), { mode: 'full', localCode: true });
+});
+
+test('--theme swaps exactly the one TALKJS_THEME line of this checkout\'s messages.js, in the served copy only', () => {
+  const path = join(LOCAL_CODE_DIR, 'messages.js');
+  const source = readFileSync(path, 'utf8');
+  assert.equal(source.split(MESSAGES_THEME_LINE).length, 2, 'v3/messages.js holds exactly one theme line');
+  const swapped = withThemeName(source, 'the-starters-3-0-qa');
+  assert.equal(swapped.split("const TALKJS_THEME = 'the-starters-3-0-qa'").length, 2);
+  assert.equal(swapped.includes(MESSAGES_THEME_LINE), false);
+  assert.equal(swapped.length, source.length + '-qa'.length);
+  assert.equal(swapped.replace("const TALKJS_THEME = 'the-starters-3-0-qa'", MESSAGES_THEME_LINE), source);
+  assert.equal(readFileSync(path, 'utf8'), source, 'the checkout is unchanged');
+  assert.deepEqual(evaluateLocalCodeTheme('the-starters-3-0-qa', swapped), pass(CHECKS.localCodeTheme('the-starters-3-0-qa')));
+
+  // No line, two lines, or a bad name: no swap, and setup fails.
+  assert.equal(withThemeName('console.log(1)', 'the-starters-3-0-qa'), null);
+  assert.equal(withThemeName(`${MESSAGES_THEME_LINE}\n${MESSAGES_THEME_LINE}`, 'the-starters-3-0-qa'), null);
+  assert.equal(withThemeName(source, "x'+alert(1)+'"), null);
+  assert.equal(withThemeName(null, 'the-starters-3-0-qa'), null);
+  assert.deepEqual(evaluateLocalCodeTheme('the-starters-3-0-qa', null), fail(CHECKS.localCodeTheme('the-starters-3-0-qa'), 'v3/messages.js does not hold exactly one TALKJS_THEME line to swap', { setup: true }));
+});
+
+test('--screenshot names files by role and UTC time, and prints the file name only', () => {
+  const when = new Date('2026-12-16T10:15:07.123Z');
+  assert.equal(screenshotFileName('starter', when), 'starter-chat.20261216-101507.png');
+  assert.equal(screenshotFileName('brand', when), 'brand-chat.20261216-101507.png');
+  assert.throws(() => screenshotFileName('admin', when), /unknown role/);
+  const saved = evaluateScreenshot('brand', { file: 'brand-chat.20261216-101507.png' });
+  assert.deepEqual(saved, { ...pass(CHECKS.screenshot('brand')), detail: 'brand-chat.20261216-101507.png' });
+  // The name survives the output redaction as it is.
+  assert.equal(formatLine(saved), 'PASS brand: chat pane screenshot saved (brand-chat.20261216-101507.png)');
+  assert.equal(formatLine(evaluateScreenshot('starter', { reason: 'the chat pane was not found on the page' })), 'FAIL starter: chat pane screenshot saved: the chat pane was not found on the page');
+  assert.equal(evaluateScreenshot('starter', null).reason, 'no screenshot was taken');
+});
+
+test('--screenshot clips to the chat pane box, and refuses an empty or missing one', () => {
+  assert.deepEqual(screenshotClip({ x: 0, y: 84.5, width: 1279.6, height: 815.2 }), { x: 0, y: 84, width: 1280, height: 816, scale: 1 });
+  for (const box of [null, undefined, {}, { x: 0, y: 0, width: 0, height: 500 }, { x: 0, y: 0, width: 500, height: 0.5 }, { x: -1, y: 0, width: 5, height: 5 }, { x: 0, y: 0, width: NaN, height: 5 }, 'box']) {
+    assert.equal(screenshotClip(box), null, JSON.stringify(box));
+  }
+});
+
+test('--screenshot refuses a folder inside a git work tree without printing it, and expands ~', async (t) => {
+  const outside = await tempDir(t);
+  const ok = checkScreenshotDir(join(outside, 'shots'));
+  assert.deepEqual(ok.result, pass(CHECKS.screenshotDir));
+  assert.equal(ok.dir, join(outside, 'shots'));
+  assert.equal(checkScreenshotDir('~/x', { home: outside }).dir, join(outside, 'x'));
+  assert.equal(checkScreenshotDir('shots', { cwd: outside }).dir, join(outside, 'shots'));
+
+  const insideGit = checkScreenshotDir(join(LOCAL_CODE_DIR, 'shots'));
+  assert.deepEqual(insideGit.result, fail(CHECKS.screenshotDir, 'the folder is inside a git work tree; pick one outside git', { setup: true }));
+  assert.equal(formatLine(insideGit.result).includes(LOCAL_CODE_DIR), false);
+  assert.equal(checkScreenshotDir('  ').result.reason, 'no folder given');
+});
+
+test('the chat pane box is read from the staging top frame only', () => {
+  const run = (origin, isTop, pane) => {
+    const window = { location: { origin }, scrollX: 0, scrollY: 40 };
+    window.top = isTop ? window : {};
+    const document = { querySelector: (selector) => (selector === '#talkjs-container' ? pane : null) };
+    return vm.runInNewContext(`(${pageChatPaneBox.toString()})(origin, '#talkjs-container')`, { window, document, origin: 'https://the-starters-3-0.webflow.io' });
+  };
+  const pane = { getBoundingClientRect: () => ({ left: 300, top: 84, width: 980, height: 816 }) };
+  // Copied out of the vm realm, as CDP's returnByValue would.
+  assert.deepEqual({ ...run('https://the-starters-3-0.webflow.io', true, pane) }, { x: 300, y: 124, width: 980, height: 816 });
+  assert.equal(run('https://evil.example', true, pane), null);
+  assert.equal(run('https://the-starters-3-0.webflow.io', false, pane), null);
+  assert.equal(run('https://the-starters-3-0.webflow.io', true, null), null);
+});
+
+test('main --local-code --theme --screenshot checks both at setup and stops there without sessions', async (t) => {
+  const sessionDir = await tempDir(t);
+  const shots = join(await tempDir(t), 'shots');
+  const { code, lines } = await runMain(['--local-code', '--theme', 'the-starters-3-0-qa', '--screenshot', shots], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.deepEqual(lines, [
+    'PASS setup: session folder',
+    'FAIL setup: starter session: not signed in yet (run --sign-in starter)',
+    'FAIL setup: brand session: not signed in yet (run --sign-in brand)',
+    'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
+    'PASS setup: local code files',
+    'PASS setup: served messages.js uses theme the-starters-3-0-qa',
+    'PASS setup: screenshot folder',
+    'SUMMARY 4 passed, 3 failed',
+  ]);
+  // Nothing is made before the run gets that far, and no path is printed.
+  assert.equal(existsSync(shots), false);
+  assert.equal(lines.some((line) => line.includes(shots)), false);
+
+  const inGit = await runMain(['--screenshot', join(LOCAL_CODE_DIR, 'shots')], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(inGit.code, EXIT_CODES.setup);
+  assert.ok(inGit.lines.includes('FAIL setup: screenshot folder: the folder is inside a git work tree; pick one outside git'));
+  assert.equal(existsSync(join(LOCAL_CODE_DIR, 'shots')), false);
+});
+
+test('parseArgs: --screenshot-height goes with --screenshot only, once, a whole number from 600 to 2400', () => {
+  assert.deepEqual(SCREENSHOT_HEIGHT_RANGE, { min: 600, max: 2400 });
+  assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots', '--screenshot-height', '1400']), { mode: 'full', screenshotDir: '/tmp/shots', screenshotHeight: 1400 });
+  assert.deepEqual(parseArgs(['--local-code', '--call-request-row', '--screenshot=/tmp/shots', '--screenshot-height=600']), { mode: 'call-request-row', localCode: true, screenshotDir: '/tmp/shots', screenshotHeight: 600 });
+  assert.deepEqual(parseArgs(['--screenshot-height', '2400', '--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots', screenshotHeight: 2400 });
+  // Absent: exactly the old result, so the old 1280 x 900 capture.
+  assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots' });
+
+  assert.throws(() => parseArgs(['--screenshot-height', '1400']), /use --screenshot-height only with --screenshot/);
+  assert.throws(() => parseArgs(['--local-code', '--screenshot-height', '1400']), /use --screenshot-height only with --screenshot/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', '1400', '--screenshot-height', '1500']), /use --screenshot-height once/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height']), /--screenshot-height needs a value/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', '-900']), /--screenshot-height needs a value/);
+  const range = '--screenshot-height takes a whole number of pixels from 600 to 2400';
+  for (const bad of ['599', '2401', '0', '1400.5', '1e3', '1400px', ' 1400', 'tall', '00000600000']) {
+    assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', bad]), (error) => error.message === range, bad);
+  }
+  // A height never selects a sending mode, and the send modes still refuse --screenshot.
+  assert.throws(() => parseArgs(['--send-suggested-request', '--screenshot', '/a', '--screenshot-height', '1400']), /use --screenshot only with/);
+});
+
+test('--screenshot-height sets the tab height; without it the tab stays 1280 x 900', () => {
+  assert.deepEqual(screenshotViewport(), { width: 1280, height: 900 });
+  assert.deepEqual(screenshotViewport(null), { width: 1280, height: 900 });
+  assert.deepEqual(screenshotViewport(1400), { width: 1280, height: 1400 });
+});
+
+test('--screenshot-height stretches the fixed-height chat pane to the bottom of the tab, in the staging top frame only', () => {
+  // The Messages page sizes #talkjs-container at a fixed 45rem (720 px), so a
+  // taller tab alone gives TalkJS no more room; the checker sets its height.
+  const run = ({ origin = 'https://the-starters-3-0.webflow.io', isTop = true, top = 96, height = 720, viewport = 1400, missing = false } = {}) => {
+    const set = {};
+    let scrolledTo = null;
+    const pane = {
+      style: { setProperty: (name, value, priority) => { set[name] = [value, priority]; } },
+      getBoundingClientRect: () => ({ left: 0, top, width: 1280, height: set.height ? Number.parseInt(set.height[0], 10) : height }),
+    };
+    const window = { location: { origin }, scrollX: 0, scrollY: 0, scrollTo: (x, y) => { scrolledTo = [x, y]; } };
+    window.top = isTop ? window : {};
+    const document = { querySelector: (selector) => (selector === '#talkjs-container' && !missing ? pane : null) };
+    const result = vm.runInNewContext(`(${pageStretchChatPane.toString()})(origin, '#talkjs-container', viewport)`, { window, document, origin: 'https://the-starters-3-0.webflow.io', viewport });
+    return { result, set, scrolledTo };
+  };
+  const stretched = run();
+  assert.equal(stretched.result, 1304);
+  assert.deepEqual(stretched.set.height, ['1304px', 'important']);
+  assert.deepEqual(stretched.scrolledTo, [0, 0]);
+  // Never shorter than it already is.
+  assert.equal(run({ viewport: 700 }).result, 720);
+  // Refused off staging, in a frame, with no pane, or with no height.
+  for (const options of [{ origin: 'https://evil.example' }, { isTop: false }, { missing: true }, { viewport: 0 }]) {
+    const refused = run(options);
+    assert.equal(refused.result, null, JSON.stringify(options));
+    assert.deepEqual(refused.set, {});
+  }
+});
+
+test('the screenshot line names the stretched pane height only when the pane was stretched', () => {
+  assert.equal(formatLine(evaluateScreenshot('brand', { file: 'brand-chat.20261218-101507.png', paneHeight: 1304 })), 'PASS brand: chat pane screenshot saved (brand-chat.20261218-101507.png, pane 1304 px)');
+  assert.equal(formatLine(evaluateScreenshot('brand', { file: 'brand-chat.20261218-101507.png' })), 'PASS brand: chat pane screenshot saved (brand-chat.20261218-101507.png)');
+});
+
+test('main --screenshot --screenshot-height checks the folder at setup and stops there without sessions', async (t) => {
+  const sessionDir = await tempDir(t);
+  const shots = join(await tempDir(t), 'shots');
+  const { code, lines } = await runMain(['--screenshot', shots, '--screenshot-height', '1400'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.ok(lines.includes('PASS setup: screenshot folder'));
+  assert.equal(existsSync(shots), false);
+  const bad = await runMain(['--screenshot', shots, '--screenshot-height', '5000'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(bad.code, EXIT_CODES.setup);
+  assert.equal(bad.lines[0], 'FAIL arguments: --screenshot-height takes a whole number of pixels from 600 to 2400');
 });
