@@ -689,6 +689,23 @@ test('Starter Accept alert shows server text only for server answers', async () 
   const scenarios = [
     { name: 'server message', respond: async () => ({ ok: false, json: async () => ({ error: 'Controlled server error' }) }), alert: 'Controlled server error' },
     { name: 'no server text', respond: async () => ({ ok: false, json: async () => ({}) }), alert: 'The call could not be confirmed. Please try again.' },
+    {
+      name: 'Nylas confirm outcome unknown',
+      respond: async () => ({ ok: false, status: 500, json: async () => ({ code: 'ERROR_FATAL', message: 'Provider confirmation outcome is unknown; reconciliation is required' }) }),
+      alert: 'Confirming is taking longer than usual. Wait a minute, then press Confirm again. The call will not be booked twice.',
+      keepsKey: true,
+    },
+    {
+      name: 'earlier confirm still settling',
+      respond: async () => ({ ok: false, status: 500, json: async () => ({ message: 'Another booking action requires completion or reconciliation' }) }),
+      alert: 'Confirming is taking longer than usual. Wait a minute, then press Confirm again. The call will not be booked twice.',
+      keepsKey: true,
+    },
+    {
+      name: 'manual reconciliation keeps server text',
+      respond: async () => ({ ok: false, status: 500, json: async () => ({ message: 'Provider read did not prove a recoverable booking state; manual reconciliation is required' }) }),
+      alert: 'Provider read did not prove a recoverable booking state; manual reconciliation is required',
+    },
     { name: 'unreadable body', respond: async () => ({ ok: true, json: async () => { throw new Error('bad json') } }), alert: 'The call could not be confirmed. Please try again.' },
     { name: 'transport error', respond: async () => { throw new Error('Internal transport detail') }, alert: 'The call could not be confirmed. Please try again.' },
     {
@@ -766,6 +783,10 @@ test('Starter Accept alert shows server text only for server answers', async () 
         assert.doesNotMatch(notes[0].textContent, /Canonical/)
       }
       assert.equal(label.textContent, 'Accept', scenario.name + ': label restored')
+      if (scenario.keepsKey) {
+        // The retry must reuse the same attempt key, so it cannot book twice.
+        assert.match(String(await api.storedConfirmAttemptKey(booking)), /^dashboard-confirm:/, scenario.name + ': attempt key kept for the retry')
+      }
     }
     // The technical text still reaches the console.
     assert.ok(logged.some((line) => line.includes('Internal transport detail')))

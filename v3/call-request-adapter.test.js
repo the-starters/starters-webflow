@@ -112,6 +112,7 @@ function setup(options = {}) {
     }),
   }
   if (options.getSession === null) delete adapterOptions.getSession
+  if (options.getBearer === null) delete adapterOptions.getBearer
   const adapter = create(adapterOptions, {
     window,
     fetch: http.fetch,
@@ -443,6 +444,51 @@ test('server mode retries one 401 with a fresh bearer, then answers auth', async
   const noBearer = setup({ mode: 'server', getBearer: async () => '' })
   assert.equal((await noBearer.adapter.send(SEND_INPUT)).reason, 'auth')
   assert.equal(noBearer.http.calls.length, 0)
+})
+
+// The two shapes of window.getXanoAuthToken a Messages page can carry. Each
+// keeps one saved token and trades the Memberstack cookie for a new one only
+// when it has none or is told to refresh. The inline helper on the page reads
+// one value, getXanoAuthToken(forceRefresh = false), so any object counts as
+// "refresh"; scheduling-auth.js and scheduling-bridge.js read
+// getXanoAuthToken(options) and look at options.forceRefresh.
+function tokenHelper(shape) {
+  const helper = { trades: 0, args: [] }
+  let saved = null
+  helper.getXanoAuthToken = async function (value) {
+    helper.args.push(value)
+    const refresh = shape === 'inline' ? Boolean(value) : Boolean(value && value.forceRefresh)
+    if (refresh) saved = null
+    if (saved) return saved
+    helper.trades += 1
+    saved = 'xano-' + helper.trades
+    return saved
+  }
+  return helper
+}
+
+test('server mode reuses the page helper\'s saved Xano token and refreshes it only after a 401', async () => {
+  for (const shape of ['inline', 'options']) {
+    const helper = tokenHelper(shape)
+    const window = new EventTarget()
+    window.getXanoAuthToken = helper.getXanoAuthToken
+    const first = setup({
+      mode: 'server',
+      getBearer: null,
+      window,
+      responses: [{ status: 401, body: {} }, { status: 200, body: { request: serverRequest() } }],
+    })
+    assert.equal((await first.adapter.send(SEND_INPUT)).ok, true, shape)
+    assert.equal(first.http.calls[0].init.headers.Authorization, 'Bearer xano-1', shape)
+    assert.equal(first.http.calls[1].init.headers.Authorization, 'Bearer xano-2', shape)
+    // A later call on the same page reuses the saved token: no new trade.
+    const later = setup({ mode: 'server', getBearer: null, window, responses: [{ status: 200, body: { request: serverRequest() } }] })
+    assert.equal((await later.adapter.send(SEND_INPUT)).ok, true, shape)
+    assert.equal(later.http.calls[0].init.headers.Authorization, 'Bearer xano-2', shape)
+    // Never { forceRefresh: false }: the inline helper would read that object as "refresh".
+    assert.deepEqual(helper.args, [undefined, { forceRefresh: true }, undefined], shape)
+    assert.equal(helper.trades, 2, shape)
+  }
 })
 
 test('server mode reads the error reasons the UI shows', async () => {
