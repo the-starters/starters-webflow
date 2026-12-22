@@ -799,6 +799,7 @@
     })()
     const adapter = adapterApi && typeof adapterApi.create === 'function' ? adapterApi.create({ role: 'starter' }) : null
     const reasons = (adapterApi && adapterApi.REASONS) || {}
+    const closeHours = (adapterApi && adapterApi.CLIENT_CLOSE_HOURS) || 0
     const parseCard = adapterApi && typeof adapterApi.parseCard === 'function' ? adapterApi.parseCard : null
     const nonce = env.nonce || randomNonce(win)
     const tipKey = TIP_KEY_PREFIX + myId
@@ -1512,14 +1513,14 @@
       }
 
       // Who books what (11180:1854): from the Starter's call types, and the
-      // closing rule only where this page sets it (client mode closes booking
-      // 2 hours before the call; JP's backend owns the rule otherwise).
+      // closing rule only where this page sets it (client mode, from the
+      // adapter's own number; JP's backend owns the rule otherwise).
       function setHelp(callTypes) {
         const types = (callTypes || []).filter((type) => CALL_TYPE_NAMES[type])
         let line = ''
         if (types.length > 1) line = shownName + ' picks Free Call or Paid Call when booking.'
         else if (types.length === 1) line = shownName + ' books a ' + CALL_TYPE_NAMES[types[0]] + '.'
-        if (line && adapter && adapter.mode === 'client') line += ' Booking closes 2 hours before the call.'
+        if (line && closeHours && adapter && adapter.mode === 'client') line += ' Booking closes ' + closeHours + ' hours before the call.'
         help.textContent = line
         show(help, Boolean(line))
       }

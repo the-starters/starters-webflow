@@ -227,7 +227,7 @@ function cardMessage(id, startUtc, createdAt, extra) {
     requestId: 'req_' + id,
     status: 'open',
     startUtc,
-    closesUtc: new Date(Date.parse(startUtc) - 2 * 3600 * 1000).toISOString(),
+    closesUtc: new Date(Date.parse(startUtc) - 24 * 3600 * 1000).toISOString(),
     starterTz: TZ,
     brandTz: TZ,
     callTypes: 'free',
@@ -343,6 +343,7 @@ function page(options = {}) {
       Object.assign({}, adapterEnv, options.serverFetch ? { fetch: options.serverFetch } : {})),
     parseCard: adapterApi.parseCard,
     REASONS: adapterApi.REASONS,
+    CLIENT_CLOSE_HOURS: adapterApi.CLIENT_CLOSE_HOURS,
   }, options.trackAction === null ? {} : { trackAction: options.trackAction || adapterApi.trackAction })
   const env = {
     window: win,
@@ -547,14 +548,14 @@ test('call types come from the Starter\'s own settings: bookable means offered',
 
 test('the open request is the newest open, still bookable card, or the one just sent', () => {
   const read = readMessages([
-    cardMessage('c3', '2026-12-15T23:30:00.000Z', NOW - 1000),
+    cardMessage('c3', '2026-12-16T21:30:00.000Z', NOW - 1000),
     cardMessage('c2', THURSDAY_5PM, NOW - 2000, { status: 'declined' }),
     cardMessage('c1', '2026-12-18T09:00:00.000Z', NOW - 3000),
   ], ME, adapterApi.parseCard)
-  // c3 closed 2 hours before its 23:30 UTC start, which is already past; c2 is declined.
+  // c3 closed 24 hours before its start, 15 minutes ago; c2 is declined.
   assert.equal(openRequest(read.cards, NOW, null, new Set()).requestId, 'req_c1')
   assert.equal(openRequest(read.cards, NOW, null, new Set(['req_c1'])), null)
-  const sent = { requestId: 'req-new', startUtc: THURSDAY_5PM, closesUtc: '2026-12-17T14:00:00.000Z', createdAt: NOW }
+  const sent = { requestId: 'req-new', startUtc: THURSDAY_5PM, closesUtc: '2026-12-16T16:00:00.000Z', createdAt: NOW }
   assert.equal(openRequest(read.cards, NOW, sent, new Set()).requestId, 'req-new')
 })
 
@@ -994,8 +995,8 @@ test('e2e 3: the picker opens with the suggested time and sends it through the a
   assert.deepEqual({ date: snapshot.picker.date, time: snapshot.picker.time }, { date: '2026-12-17', time: '17:00' })
   assert.equal(snapshot.picker.sendEnabled, true)
   assert.deepEqual(snapshot.callTypes, ['free'])
-  // Who books what, from the Starter's call types; client mode closes booking 2 hours before.
-  assert.equal(snapshot.picker.help, 'Brandy books a Free Call. Booking closes 2 hours before the call.')
+  // Who books what, from the Starter's call types; client mode closes booking 24 hours before.
+  assert.equal(snapshot.picker.help, 'Brandy books a Free Call. Booking closes 24 hours before the call.')
   assert.equal(snapshot.picker.calendarLink, false)
   // Same timezone for both: no "sees" line.
   assert.equal(p.container.querySelector('[data-starters-call-request-tz]').hasAttribute('hidden'), true)
@@ -1062,19 +1063,25 @@ test('an error reason from the adapter (calendar clash, too soon) shows in the p
   }
 })
 
-test('the client-mode too-soon rule shows inline for a time under 2 hours away', async () => {
+test('the client-mode too-soon rule shows inline for a time under 24 hours away', async () => {
   const p = await overlayPage()
   rowButton(p, 'open-picker').click()
   await settle()
   const date = p.container.querySelector('[data-starters-call-request-date]')
   const time = p.container.querySelector('[data-starters-call-request-time]')
-  date.value = '2026-12-15'
-  time.value = '23:30'
+  // The page's clock is Tue, 15 Dec 10:45 PM: 10:30 PM the next day is 15 minutes short.
+  date.value = '2026-12-16'
+  time.value = '22:30'
   time.dispatch('input')
   p.container.querySelector('[data-starters-call-request-send]').click()
   await settle()
   assert.equal(p.controller.snapshot().picker.note, adapterApi.REASONS.too_soon)
   assert.equal(p.calls.sends.length, 0)
+  time.value = '23:00'
+  time.dispatch('input')
+  p.container.querySelector('[data-starters-call-request-send]').click()
+  await settle()
+  assert.equal(p.calls.sends.length, 1)
 })
 
 test('the picker explains, and will not send, when the Starter offers no call type or the settings cannot be read', async () => {

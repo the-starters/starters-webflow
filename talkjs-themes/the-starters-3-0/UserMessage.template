@@ -131,15 +131,15 @@ Renders a message sent by a user.
             <t:set crClosesTime="{{ crClosesHour | append: ':' | append: crClosesMinute }}"/>
             <t:set crClosesDayTime="{{ crClosesWeekday | append: ', ' | append: crClosesDate | append: ' ' | append: crClosesMonth | append: ' · ' | append: crClosesTime }}"/>
             <t:set crBookBy="{{ crClosesDay == crStartDay | then: crClosesTime | else: crClosesDayTime }}"/>
-            <!-- The Closed copy says "2 hours before the call" only when that
-                 is what the card holds: closesUtc's hour plus 2 is startUtc's
-                 hour, with the same minutes. JP's notice rule may differ, and
-                 then the copy leaves the number out. Same proven filters. -->
-            <t:set crStartHour24="{{ custom.startUtc | date: '%H' | plus: 0 }}"/>
-            <t:set crClosesHourPlus2="{{ custom.closesUtc | date: '%H' | plus: 2 | modulo: 24 }}"/>
-            <t:set crStartMinuteOnly="{{ custom.startUtc | date: '%M' }}"/>
-            <t:set crClosesMinuteOnly="{{ custom.closesUtc | date: '%M' }}"/>
-            <t:set crTwoHours="{{ crClosesHourPlus2 == crStartHour24 and crClosesMinuteOnly == crStartMinuteOnly }}"/>
+            <!-- The Closed copy says "24 hours before the call" (JP's notice
+                 rule, 2026-12-22) only when that is what the card holds:
+                 closesUtc is on the weekday before startUtc's, at the same
+                 clock time. Weekdays, because the day number starts over at a
+                 month's end. Any other card, or a clock change in between,
+                 leaves the number out. Same proven filters. -->
+            <t:set crClosesToStart="{{ crClosesWeekday | append: crStartWeekday }}"/>
+            <t:set crDayBefore="{{ crClosesToStart == 'SunMon' or crClosesToStart == 'MonTue' or crClosesToStart == 'TueWed' or crClosesToStart == 'WedThu' or crClosesToStart == 'ThuFri' or crClosesToStart == 'FriSat' or crClosesToStart == 'SatSun' }}"/>
+            <t:set crFullDay="{{ crDayBefore and crClosesTime == crTimeLine }}"/>
             <!-- The other person's name: the sender for the Brand, the one
                  other participant for the Starter. -->
             <t:set t:if="{{ sender.isMe == false }}" crOtherName="{{ sender.name }}"/>
@@ -197,9 +197,9 @@ Renders a message sent by a user.
             <span t:else-if="{{ crStatus == 'cancelled' }}" class="call-note">{{ crName }} cancelled this request.</span>
             <span t:else-if="{{ crStatus == 'declined' and sender.isMe }}" class="call-note">{{ crName }} declined this time.</span>
             <span t:else-if="{{ crStatus == 'declined' }}" class="call-note">You declined this time.</span>
-            <span t:else-if="{{ crStatus == 'expired' and sender.isMe and crTwoHours }}" class="call-note small">Booking closed 2 hours before the call. {{ crName }} didn't book.</span>
+            <span t:else-if="{{ crStatus == 'expired' and sender.isMe and crFullDay }}" class="call-note small">Booking closed 24 hours before the call. {{ crName }} didn't book.</span>
             <span t:else-if="{{ crStatus == 'expired' and sender.isMe }}" class="call-note small">Booking closed before the call. {{ crName }} didn't book.</span>
-            <span t:else-if="{{ crStatus == 'expired' and crTwoHours }}" class="call-note small">Booking closed 2 hours before the call. Ask {{ crName }} for a new time.</span>
+            <span t:else-if="{{ crStatus == 'expired' and crFullDay }}" class="call-note small">Booking closed 24 hours before the call. Ask {{ crName }} for a new time.</span>
             <span t:else-if="{{ crStatus == 'expired' }}" class="call-note small">Booking closed before the call. Ask {{ crName }} for a new time.</span>
         </div>
         <div t:else class="message {{ body.hasThumbnail | then: 'has-thumbnail' }}  {{ showAuthor | then: 'has-author' }} {{hasLinkPreviews | then: 'has-link-previews'}}">

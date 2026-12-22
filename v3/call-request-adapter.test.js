@@ -8,7 +8,7 @@ const { create, parseCard, toCustomData, cardText, fromMessageAction, EVENTS, EN
 
 const NOW = Date.parse('2026-12-15T12:00:00.000Z')
 const START = '2026-12-18T09:00:00.000Z'
-const CLOSES = '2026-12-18T07:00:00.000Z'
+const CLOSES = '2026-12-17T09:00:00.000Z'
 const CONVERSATION = 'conv_a1b2c3'
 const STAGING = 'the-starters-3-0.webflow.io'
 const BASE = 'https://x08a-5ko8-jj1r.n7c.xano.io/api:tCpV3oqd'
@@ -320,15 +320,21 @@ test('client mode is refused off the staging site and localhost, even with START
   }
 })
 
-test('client mode answers too_soon when booking would already be closed', async () => {
+test('client mode answers too_soon when booking would already be closed: under 24 hours\' notice', async () => {
   const { adapter, talk } = setup()
-  const inside = new Date(NOW + 119 * 60 * 1000).toISOString()
+  assert.equal(api.CLIENT_CLOSE_HOURS, 24)
+  const day = 24 * 60 * 60 * 1000
+  const inside = new Date(NOW + day - 60 * 1000).toISOString()
+  const exactly = new Date(NOW + day).toISOString()
   const past = new Date(NOW - 1000).toISOString()
   assert.equal((await adapter.send({ ...SEND_INPUT, startUtc: inside })).reason, 'too_soon')
+  assert.equal((await adapter.send({ ...SEND_INPUT, startUtc: exactly })).reason, 'too_soon')
   assert.equal((await adapter.send({ ...SEND_INPUT, startUtc: past })).reason, 'too_soon')
   assert.equal(talk.calls.sends.length, 0)
-  const justOutside = new Date(NOW + 121 * 60 * 1000).toISOString()
-  assert.equal((await adapter.send({ ...SEND_INPUT, startUtc: justOutside })).ok, true)
+  const justOutside = new Date(NOW + day + 60 * 1000).toISOString()
+  const sent = await adapter.send({ ...SEND_INPUT, startUtc: justOutside })
+  assert.equal(sent.ok, true)
+  assert.equal(sent.request.closesUtc, new Date(NOW + 60 * 1000).toISOString())
 })
 
 test('client mode writes nothing for change and cancel', async () => {

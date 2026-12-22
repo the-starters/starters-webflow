@@ -29,12 +29,16 @@ Read with it:
   client mode (US-002), the read-time endpoint docs and checks (US-003), the
   Starter's row (US-004) and the card in the theme (US-005). PRs #1217,
   #1218, #1219, #1220, #1221, #1231 and #1232, all merged.
-- Not merged, both draft PRs and stacked:
+- Not merged, and stacked:
   - US-006, the Brand's card buttons: PR #1236, branch
     `feature/messages-call-request`, into `main`.
   - US-007, the PostHog events: PR #1237, branch
     `feature/messages-call-request-posthog`, on top of #1236. See
     [PostHog events](#posthog-events).
+  - The 24-hour booking notice rule in the front end: branch
+    `feature/messages-call-request-24h-notice`, on top of this guide's
+    PR #1238. Until it merges, staging closes booking 2 hours before the
+    call.
 - Until #1236 merges and `@main` is purged, Book this call and Decline do
   nothing on a normal staging visit: TalkJS drops a card action that no
   script handles. The staging checker runs them with `--local-code`.
@@ -347,7 +351,7 @@ const CALL_REQUEST_MODE = 'client'
 
 | Action | Who | Client mode (today) | Server mode |
 | --- | --- | --- | --- |
-| `send` | Starter | Posts an open card as the Starter through TalkJS, `closesUtc` = start minus 2 hours. Staging hosts only. | `POST talkjs/call-request/send/v3` |
+| `send` | Starter | Posts an open card as the Starter through TalkJS, `closesUtc` = start minus 24 hours. Staging hosts only. | `POST talkjs/call-request/send/v3` |
 | `change` | Starter | Answers `backend_not_connected`, writes nothing | `POST talkjs/call-request/change/v3` |
 | `cancel` | Starter | Answers `backend_not_connected`, writes nothing | `POST talkjs/call-request/cancel/v3` |
 | `decline` | Brand | Raises the decline event, then answers `backend_not_connected` | Raises the decline event, then `POST talkjs/call-request/decline/v3` unless a listener took it |
@@ -453,8 +457,9 @@ The card buttons add their own notes:
 | Decline pressed | Dialog "Decline this call request?", "This tells the Starter this time doesn’t work for you.", with Keep it and Decline |
 
 Notes show for 12 seconds near the top of the chat, with an OK button. In
-the Starter's picker, the line "Booking closes 2 hours before the call." shows
-only in client mode, where the page sets that rule.
+the Starter's picker, the line "Booking closes 24 hours before the call." shows
+only in client mode, where the page sets that rule (`CLIENT_CLOSE_HOURS` in the
+adapter).
 
 ### What JP builds on the server
 
@@ -524,10 +529,9 @@ From the [contract](MESSAGES-CALL-REQUEST-CONTRACT.md):
 - [ ] **Booking notice rule: 24 hours, decided by JP on 2026-12-22.** The
       platform rule, so the card never offers a time that `send` then
       refuses. In server mode `closesUtc` is `startUtc` minus 24 hours, and a
-      start less than 24 hours away answers `too_soon`. Still to do: build it
-      in `send` and `change`, and move the front end off its 2 hours (client
-      mode, the picker's line, and the closed card's text, which says "2
-      hours" only when `closesUtc` is exactly 2 hours before `startUtc`).
+      start less than 24 hours away answers `too_soon`. The front end follows
+      it: client mode, the picker's line and the closed card's text. Still to
+      do: build it in `send` and `change`.
 - [ ] **Slot already taken.** When the requested time is no longer free at
       booking. No status or flag exists for it. Figma draws "This time is no
       longer free". It needs a contract addition and a theme state.
@@ -1521,7 +1525,7 @@ Send call request, then Send to the Brand.
   sees **9:00 AM** in New York" with the globe when the Brand's timezone
   differs (with the date too when it is another day there), the help line
   "`<Brand>` picks Free Call or Paid Call when booking." (or "books a Free
-  Call." for one type; "Booking closes 2 hours before the call." is added
+  Call." for one type; "Booking closes 24 hours before the call." is added
   only in client mode, where this page sets that rule), and **SEND TO
   `<BRAND>`** (black, uppercase; grey while off). Send calls `adapter.send`
   (Change calls `adapter.change`, Cancel asks first, then calls
@@ -1597,7 +1601,8 @@ members' own messages: system messages and `call_request` cards do not count.
   suggests the newest date and time in the last 6 chat messages, each read in
   its sender's timezone. The chat is never blocked or told about it.
 - The time shows in the Starter's timezone. It is not shown when it is past,
-  dismissed, or the open request's own time.
+  dismissed, or the open request's own time. A time less than 24 hours away
+  still shows; sending it answers `too_soon` in the picker.
 - **Open request.** The newest card this Starter sent that is `open` and
   still bookable (`closesUtc` ahead), or the request just sent from this page.
   The row shows Request sent for it (E), unless the chat moved on: when the
@@ -1718,9 +1723,9 @@ Starter's timezone), with the call types the Starter offers. **TalkJS may
 email or notify the test Brand.** Client mode cannot edit or delete it
 afterwards.
 
-**When.** Before 15:00 on Thursday 17 December 2026 in the Starter's
-timezone: client mode closes a request 2 hours before it starts, and after
-Thursday 17:00 the agreed time has passed and the row stops suggesting it.
+**When.** Before 17:00 on the Wednesday before the agreed Thursday, in the
+Starter's timezone: client mode closes a request 24 hours before it starts, and
+after Thursday 17:00 the agreed time has passed and the row stops suggesting it.
 
 **How it runs.** All of `--call-request-row`. Then, only if the row suggests
 exactly the expected Thursday 17:00 and the picker is set to it with Send on,
@@ -1765,12 +1770,13 @@ The Starter sends the card, so the theme knows the viewer from `sender.isMe`.
 | `replaced` | Replaced `11183:1932` | "Call request · Replaced", struck-through date, "{name} sent a new time below." | "You sent a new time below." |
 | `cancelled` | Starter cancelled `11183:1901` | "Call request · Cancelled", "{name} cancelled this request." | "You cancelled this request." |
 | `declined` | Brand declined `11183:1913` | "Call request · Declined", "You declined this time." | "{name} declined this time." |
-| `expired` | Closed: Brand `11183:1960`, Starter F `11182:1971` | "Call request · Closed", "Booking closed 2 hours before the call. Ask {name} for a new time." | "Booking closed 2 hours before the call. {name} didn't book." |
+| `expired` | Closed: Brand `11183:1960`, Starter F `11182:1971` | "Call request · Closed", "Booking closed 24 hours before the call. Ask {name} for a new time." | "Booking closed 24 hours before the call. {name} didn't book." |
 
-Closed cards strike through the date and fade the date and time. "2 hours"
-appears only when the card's `closesUtc` is exactly 2 hours before
-`startUtc`; otherwise the copy says "Booking closed before the call", since
-JP's notice rule may differ. Any other status, a card without `startUtc`,
+Closed cards strike through the date and fade the date and time. "24 hours"
+(JP's notice rule; Figma draws "2 hours") appears only when the card's
+`closesUtc` is at the same clock time on the weekday before `startUtc`;
+otherwise the copy says "Booking closed before the call", as on a card sent
+under the old 2 hours. Any other status, a card without `startUtc`,
 `starterTz` or `brandTz`, or a message without `type` `call_request`, stays a
 normal bubble with the message text. JP's status edits need no theme change.
 
@@ -1815,7 +1821,8 @@ Starter's are 272px, as in Starter frames E `11182:1926` and F `11182:1971`
   card builds the day and hour from `%d` and `%H` with number filters; see the
   themes README, "Date directives".
 - **Book by / Closes:** `closesUtc` in the viewer's zone too, with the day
-  added when it is not the call's day.
+  added when it is not the call's day. With 24 hours' notice it never is, so
+  the line reads "Book by Wed, 16 Dec · 5:00 PM".
 - **Call length:** fixed per call type, Free Call 30 min and Paid Call 60 min
   (`v3/free-call-settings.js`, `v3/paid-call-settings.js`, decision Q4). Only
   a booked card shows it, from `callType`; the open card says "Video call ·

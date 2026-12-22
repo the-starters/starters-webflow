@@ -1949,7 +1949,7 @@ test('test card: the local adapter loads under a private key and sends exactly o
     requestId: sent.requestId,
     status: 'open',
     startUtc: input.startUtc,
-    closesUtc: new Date(Date.parse(input.startUtc) - 2 * 3600 * 1000).toISOString(),
+    closesUtc: new Date(Date.parse(input.startUtc) - 24 * 3600 * 1000).toISOString(),
     starterTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
     brandTz: 'America/New_York',
     callTypes: 'free',
