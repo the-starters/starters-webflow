@@ -662,9 +662,14 @@ owner-approved `--send-test-card` run makes one (it starts three days ahead).
 Use the staging Starter "JP Staging Test" (`/hire/jp-s-1468`). JP reported on
 2026-12-22 that it has a calendar connected and Free and Paid Call bookable.
 Point the checker at it with `--forget-sessions starter` and
-`--sign-in starter`; the checker has not run with it yet. The other two do
-not qualify: the checker's first test Starter has no published profile, and
-`jp-dionisio` needs a fresh calendar connect.
+`--sign-in starter`. The other two do not qualify: the checker's first test
+Starter has no published profile, and `jp-dionisio` needs a fresh calendar
+connect.
+
+Proven on 2026-12-22 with JP's bookable staging Starter signed in (shown as
+"JP" in the chat): Book opened the chooser, also when pressed while the
+chat's availability was still loading. The results are in the
+[Verification log](#verification-log).
 
 The Brand side needs the existing test Brand: a paid Brand with a finished
 brand profile.
@@ -1160,6 +1165,8 @@ declined):
 | Same, final | 24 passed, 4 failed. **e2e 3 passed live:** Book this call on the Thu 17 Dec card (status open, close time passed) showed "This call request is no longer open." and raised no event, opened no chooser and no dialog. e2e 1 and 2: `not decided`, no open card from the test Starter (the Fri 18 Dec card is declined), so the book, chooser and decline checks did not run. |
 | Orchestrator re-check: `--local-code --card-buttons`, no `--theme` | 23 passed, 4 failed (one line fewer: no theme setup line). Staging's default `the-starters-3-0` theme is byte-identical to `main` and draws the card. e2e 3 passed; the 4 failures are only the missing open card and the three e2e 1 and 2 lines that need it. |
 | US-006 review: `--canary-only`, then `--local-code --card-buttons` (review fixes: conversation ids that disagree are refused, the decline dialog takes the focus, the decline-listener guard) | 3 passed; then 23 passed, 4 failed, the same 4 lines. e2e 3 passed live with the review's `fromMessageAction`, so TalkJS's real event names one conversation. Nothing booked, paid, sent or declined. |
+| 2026-12-22, one owner-approved `--send-test-card` from JP's bookable staging Starter, then `--local-code --card-buttons` with that Starter's session | 27 passed, 1 failed. **e2e 1 passed live:** Book opened the chooser, which was closed again with nothing booked. **Early Book passed live.** e2e 2 passed. The one failure is e2e 3, `not decided`: this new chat has no closed card. It passed the same day with the first test Starter's chat. |
+| Control for early Book: the same checker on the code before the fix (`10b4c8c2`) | Early Book failed with "Booking couldn’t open for this Starter right now." while availability was still loading, the bug JP reported. |
 
 US-007, 2026-12-21 (this branch, `--local-code`; the checker's recorder
 kept every `call_request_*` capture in its own Chrome, so nothing reached
@@ -2029,7 +2036,7 @@ the inbox mounts:
    card's `requestId`, a start time and call types; the module says the
    chooser opened and a booking modal is open on the page. The checker then
    closes the booking modals the way `messages-calls.js` does, without
-   pressing anything inside them.
+   pressing anything inside them, and waits for their closing animation.
 6. **e2e 2**, client mode only: clicks Decline, checks the dialog asked
    before any event, presses the dialog's Decline once, then checks one
    decline event for the card, `backend_not_connected` and the goes-live
@@ -2039,6 +2046,11 @@ the inbox mounts:
    listener on the page (read through DevTools, failing closed): a listener
    that takes the event over, such as JP's flow once it lands, could decline
    for real even in client mode. A decline taken over by a listener fails.
+7. **Early Book** (JP's review of #1236): opens the chat again and holds the
+   page's availability read (`profile/starter/calls/v3`, a GET) through
+   DevTools, clicks Book this call, and checks that no note or chooser shows
+   yet. Then it lets the read through, checks the chooser opens, and closes
+   it.
 
 **The card it needs.** e2e 1 and 2 need one open call request card from the
 test Starter in the shared test conversation, with `closesUtc` at least 10
