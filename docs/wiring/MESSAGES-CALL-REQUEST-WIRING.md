@@ -1262,12 +1262,27 @@ line).
 ### The Schedule a call chooser
 
 Book this call opens the chooser the page already has, through the
-controller `v3/messages-calls.js` returns (`open()`): the Webflow modal
+controller `v3/messages-calls.js` returns: the Webflow modal
 `popup-booking-main` with one row per bookable call type, or, with one call
 type, straight into that type's booking popup. Nothing in it is restyled or
 changed.
 
-**The card's time is not passed.** `open()` takes no time, and the Free and
+The card calls `openFor(conversationId)` with its own conversation. The
+page's own Schedule a call button still calls `open()`. `openFor()` answers:
+
+| Answer | When | What the Brand sees |
+| --- | --- | --- |
+| `opened` | The card's chat is the selected one and the Starter is bookable | The chooser |
+| `unavailable` | The Starter takes no calls, the availability read failed, or no answer came in 10 s | "Booking couldn’t open for this Starter right now." |
+| `other_chat` | Another chat is selected, or got selected during the wait | Nothing |
+| `busy` | The chooser is already opening | Nothing more |
+
+Right after a chat opens, its availability is still loading. `openFor()`
+waits for that answer, so an early press opens the chooser a moment later
+and no longer shows the "couldn’t open" note for a bookable Starter (JP's
+review of #1236, 2026-12-22).
+
+**The card's time is not passed.** `openFor()` takes no time, and the Free and
 Paid booking controllers it starts (`v3/free-call-booking.js`,
 `v3/paid-call-brand-payment.js`) pick a slot from the Starter's Nylas
 scheduler themselves. Passing the card's time would change how those live

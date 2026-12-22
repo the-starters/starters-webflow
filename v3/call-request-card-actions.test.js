@@ -4,6 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const actions = require('./call-request-card-actions')
 const adapterApi = require('./call-request-adapter')
+const { createController: createScheduleController } = require('./messages-calls')
 
 const { createController, install, hostAllowed, ACTIONS, TEXT, X_ICON, NOTE_ATTRIBUTE, DIALOG_ATTRIBUTE, CONFIRM_ATTRIBUTE, LAYER_ATTRIBUTE, NOTE_MS, NOTE_TOP_PX } = actions
 
@@ -205,7 +206,7 @@ function page(options = {}) {
   const doc = fakeDocument()
   const container = new Node(doc, 'div')
   container.clientWidth = options.width || 1000
-  const calls = { actions: new Map(), events: [], chooserOpens: 0, sessions: 0, fetches: [], warnings: [], timers: [] }
+  const calls = { actions: new Map(), events: [], chooserOpens: 0, chooserChats: [], sessions: 0, fetches: [], warnings: [], timers: [] }
   const windowListeners = new Map()
   const win = {
     location: { hostname: options.hostname || STAGING },
@@ -232,11 +233,13 @@ function page(options = {}) {
       return { unsubscribe() { calls.actions.delete(action) } }
     },
   }
-  const chooser = options.chooser === null ? null : {
-    async open() {
+  const chooser = options.calls ? options.calls : options.chooser === null ? null : {
+    async openFor(conversationId) {
       calls.chooserOpens += 1
+      calls.chooserChats.push(conversationId)
       if (options.chooserGate) await options.chooserGate
-      return options.chooser === false ? false : true
+      if (options.chooser === false) return 'unavailable'
+      return options.chooser === undefined ? 'opened' : options.chooser
     },
   }
   const adapter = {
@@ -351,6 +354,85 @@ test('e2e 3: Book this call on an expired card, or an open one past its close ti
     assert.equal(p.dialog(), null)
     assert.equal(p.controller.snapshot().last.result, 'not_open')
   }
+})
+
+test('Book hands the chooser the card\'s own conversation', async () => {
+  const p = page()
+  await p.press('book', card())
+  assert.deepEqual(p.calls.chooserChats, [CONVERSATION])
+})
+
+test('Book on a card whose chat is no longer selected, or while the chooser is already opening, opens nothing and shows no note', async () => {
+  for (const chooser of ['other_chat', 'busy']) {
+    const p = page({ chooser })
+    await p.press('book', card())
+    assert.equal(p.calls.events.length, 1)
+    assert.equal(p.note(), '', chooser)
+    assert.equal(p.controller.snapshot().last.chooser, chooser)
+    assert.ok(p.calls.warnings.some((line) => line.includes('chooser not opened (' + chooser + ')')))
+  }
+})
+
+test('an answer the card buttons do not know counts as unavailable', async () => {
+  for (const chooser of [true, null, 'something else']) {
+    const p = page({ calls: { openFor: async () => chooser } })
+    await p.press('book', card())
+    assert.equal(p.note(), TEXT.chooserUnavailable)
+    assert.equal(p.controller.snapshot().last.chooser, 'unavailable')
+  }
+})
+
+// The real Schedule a call controller, with the availability read held open.
+function scheduleCalls() {
+  const reads = []
+  const opened = []
+  const calls = createScheduleController({
+    member: { id: 'mem_brand', planConnections: [{ planId: 'pln_new-paid-plan-463h04ph', status: 'ACTIVE' }] },
+    clear() {},
+    show() {},
+    unavailable() {},
+    discover: (target) => new Promise((resolve) => reads.push({ target, resolve })),
+    open: async (target) => {
+      opened.push(target.conversationId)
+      return true
+    },
+  })
+  return { calls, reads, opened }
+}
+
+const opensChat = (id, memberId) => ({ conversation: { id }, others: [{ id: memberId }] })
+const BOOKABLE = { configs: [{ is_paid: false }] }
+
+test('Book pressed right after the chat opens waits for the Starter\'s availability, then opens the chooser, with no false note', async () => {
+  const schedule = scheduleCalls()
+  const p = page({ calls: schedule.calls })
+  schedule.calls.select(opensChat(CONVERSATION, 'mem_starter'))
+  const pressed = p.calls.actions.get(ACTIONS.book)(actionEvent(ACTIONS.book, card()))
+  await settle()
+  assert.equal(p.note(), '')
+  assert.deepEqual(schedule.opened, [])
+  schedule.reads[0].resolve(BOOKABLE)
+  await settle()
+  schedule.reads[1].resolve(BOOKABLE)
+  await pressed
+  assert.deepEqual(schedule.opened, [CONVERSATION])
+  assert.equal(p.note(), '')
+  assert.equal(p.controller.snapshot().last.chooser, 'opened')
+})
+
+test('Book never opens the chooser for another chat: the Brand switched chats while it was waiting', async () => {
+  const schedule = scheduleCalls()
+  const p = page({ calls: schedule.calls })
+  schedule.calls.select(opensChat(CONVERSATION, 'mem_starter'))
+  const pressed = p.calls.actions.get(ACTIONS.book)(actionEvent(ACTIONS.book, card()))
+  await settle()
+  schedule.calls.select(opensChat('dm_other', 'mem_other'))
+  await pressed
+  for (const read of schedule.reads) read.resolve(BOOKABLE)
+  await settle()
+  assert.deepEqual(schedule.opened, [])
+  assert.equal(p.note(), '')
+  assert.equal(p.controller.snapshot().last.chooser, 'other_chat')
 })
 
 test('a second Book press while the chooser is still opening does nothing', async () => {
