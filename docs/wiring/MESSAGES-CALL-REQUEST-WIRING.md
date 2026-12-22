@@ -1197,6 +1197,20 @@ Chrome, so nothing reached PostHog; nothing booked, paid or declined):
 | `--local-code --call-request-row`, after the send | 32 passed, 0 failed, exit 0. Expected state Request sent for the agreed Thursday 5pm; the row showed it with Change and Cancel and no suggestion, 0.8 s after the inbox mount; one read-time call on open and none after. **`starter: no call_request_* event recorded while the row shows Request sent` passed** (US-007 e2e 2). Nothing sent. |
 | `--local-code --card-buttons` | 28 passed, 1 failed. `call_request_book_clicked` (2 presses) and `call_request_decline_clicked` passed with keys `call_types, hours_until_call, platform, role, status`. The 1 failure is the known chooser test data (the test Starter's call availability could not be confirmed). Nothing sent, booked or declined. |
 
+24-hour booking notice, 2026-12-22 (branch
+`feature/messages-call-request-24h-notice`, `--local-code`, JP's bookable
+staging Starter; nothing booked, paid, sent or declined):
+
+| Run | Result |
+| --- | --- |
+| A throwaway copy of the checker with one more Starter step (not in the repository) | On the staging page, with a stand-in chat session so no card could be posted: a start 23.9 hours away answered `too_soon`, one 24.1 hours away was accepted with `closesUtc` 24 hours before it. The row's Change opened the real picker, which said "Booking closes 24 hours before the call." |
+| `--local-code --card-buttons` | 29 passed, 1 failed: the known `not decided`, because this chat has no closed card. The same as before the change. |
+
+Not checked live: the new "Closed" text on the card. No card can turn
+`expired` until JP's `expire` endpoint exists, and the theme with the new text
+is not on the TalkJS test app yet. `talkjs-themes/tools/call-card.test.mjs`
+checks its rule on every day of a year.
+
 ## Hand-off contract and adapter
 
 JP builds the booking backend against
