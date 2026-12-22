@@ -205,6 +205,14 @@ export const CARD_BUTTONS_LEAD_MS = 10 * 60 * 1000;
 export const DECLINE_CONFIRM_KEY = '__startersCardDeclineConfirmed';
 export const CHOOSER_MODALS = Object.freeze(['popup-booking-main', 'popup-booking', 'popup-stripe-card']);
 const CARD_BUTTONS_WAIT_MS = 20000;
+// The booking modals close with an animation: how long the checker waits for
+// it, and how many times it asks.
+const CHOOSER_CLOSE_WAIT_MS = 1500;
+const CHOOSER_CLOSE_TRIES = 4;
+// The early Book check holds this availability read (a GET that
+// v3/messages-calls.js makes for the selected chat) until after the press.
+export const AVAILABILITY_READ_URL = 'https://x08a-5ko8-jj1r.n7c.xano.io/api:KZf7nFnk/profile/starter/calls/v3';
+const EARLY_BOOK_WAIT_MS = 1500;
 const CARD_BUTTONS_EXTRA_MS = 2 * 60 * 1000;
 
 // --theme <name> (with --local-code, US-005): the served v3/messages.js gets
@@ -329,6 +337,7 @@ export const CHECKS = Object.freeze({
   cardButtonsOpenCard: (found) => `brand: an open, bookable card from the Starter: ${found ? 'found' : 'not decided'}`,
   cardButtonsBookEvent: 'brand: Book this call raises the book event with the card\'s requestId',
   cardButtonsChooser: 'brand: Book this call opens the Schedule a call chooser (closed again, nothing booked)',
+  cardButtonsEarlyBook: 'brand: Book this call pressed while availability is still loading waits, then opens the chooser (closed again, nothing booked)',
   cardButtonsDecline: 'brand: Decline asks first, then calls adapter.decline (client mode writes nothing)',
   run: 'run',
 });
@@ -1852,6 +1861,19 @@ export function evaluateCardButtonsChooser(after, closed) {
   if (!closed || closed.ok !== true) return fail(name, 'the chooser could not be closed again');
   if (closed.stillOpen) return fail(name, 'the chooser is still open after closing it');
   return pass(name);
+}
+
+// Book pressed while the chat's availability was still loading (JP's review
+// of #1236): no note while it waits, then the chooser opens. `before` is read
+// just before the press and `waiting` while the read is still held.
+export function evaluateCardButtonsEarlyBook(before, waiting, after, closed) {
+  const name = CHECKS.cardButtonsEarlyBook;
+  if (!before || !before.snapshot || !before.schedule || before.schedule.shown) return fail(name, 'not decided: availability had already loaded before the press');
+  if (!waiting || !waiting.snapshot || !(waiting.snapshot.counts && waiting.snapshot.counts.book > before.snapshot.counts.book)) return fail(name, 'the press did not reach the card buttons');
+  if (waiting.snapshot.note) return fail(name, `a note showed while availability was still loading: ${waiting.snapshot.note}`);
+  if (chooserOpenIn(waiting)) return fail(name, 'the chooser opened before availability had loaded');
+  const opened = evaluateCardButtonsChooser(after, closed);
+  return opened.ok ? pass(name) : fail(name, opened.reason);
 }
 
 // e2e 2 in client mode: the dialog asked first, the confirm reached the
@@ -3613,15 +3635,21 @@ async function instrumentPage(cdp, page, { localCode = null, network = false, fr
     // { file, query } (messagesScriptOf). Never printed.
     scriptRequests: [],
     frameSessions: new Set(),
+    localCode: Boolean(localCode),
+    // Set by holdAvailability: the paused availability reads' request ids.
+    held: null,
     stop: () => {},
   };
   const owned = (sessionId) => sessionId === page.sessionId || state.frameSessions.has(sessionId);
   state.stop = cdp.onEvent((message) => {
     const params = message.params || {};
-    if (message.method === 'Fetch.requestPaused' && localCode && message.sessionId === page.sessionId) {
-      const file = localCodeFileFor(params.request && params.request.url);
+    if (message.method === 'Fetch.requestPaused' && message.sessionId === page.sessionId) {
+      const url = String((params.request && params.request.url) || '');
+      const file = localCode ? localCodeFileFor(url) : null;
       const source = file ? localCode.sources[file] : null;
-      if (source) {
+      if (state.held && url.startsWith(AVAILABILITY_READ_URL)) {
+        state.held.push(params.requestId);
+      } else if (source) {
         state.served[file] = (state.served[file] || 0) + 1;
         cdp.send('Fetch.fulfillRequest', {
           requestId: params.requestId,
@@ -3655,6 +3683,26 @@ async function instrumentPage(cdp, page, { localCode = null, network = false, fr
   if (network) await cdp.send('Network.enable', {}, page.sessionId);
   if (frames) await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, page.sessionId);
   return state;
+}
+
+// Pauses the page's availability reads until the returned release() runs.
+// Reads only are held, and release() lets each one through unchanged.
+async function holdAvailability(cdp, page, instrumentation) {
+  const base = instrumentation.localCode ? localCodePatterns() : [];
+  const held = [];
+  instrumentation.held = held;
+  await cdp.send('Fetch.enable', { patterns: [...base, { urlPattern: `${AVAILABILITY_READ_URL}*`, requestStage: 'Request' }] }, page.sessionId);
+  let released = false;
+  return {
+    held,
+    async release() {
+      if (released) return;
+      released = true;
+      instrumentation.held = null;
+      for (const requestId of held) await cdp.send('Fetch.continueRequest', { requestId }, page.sessionId).catch(() => {});
+      await cdp.send(base.length ? 'Fetch.enable' : 'Fetch.disable', base.length ? { patterns: base } : {}, page.sessionId).catch(() => {});
+    },
+  };
 }
 
 function findFrame(tree, test) {
@@ -4034,6 +4082,20 @@ const CARD_BUTTONS_CHECKS = Object.freeze([
   CHECKS.cardButtonsBookEvent, CHECKS.cardButtonsChooser, CHECKS.cardButtonsDecline,
 ]);
 
+// Closes whatever booking modal is open and waits for its closing animation.
+// Still fails (stillOpen) when a modal stays open.
+async function closeChooser(cdp, page) {
+  let closed = null;
+  for (let i = 0; i < CHOOSER_CLOSE_TRIES; i += 1) {
+    closed = await callInPage(cdp, page, pageCloseChooser, [STAGING_ORIGIN, CHOOSER_MODALS]).catch(() => null);
+    if (!closed || closed.ok !== true || !closed.stillOpen) return closed;
+    const shut = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+      (value) => Boolean(value && value.chooser && !chooserOpenIn(value)), { timeoutMs: CHOOSER_CLOSE_WAIT_MS, pollMs: 200 });
+    if (!shut.timedOut) return { ok: true, stillOpen: false };
+  }
+  return closed;
+}
+
 const readCardButtons = (cdp, page) => callInPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS]).catch(() => null);
 
 // How many `type` listeners the page's window holds, through DevTools
@@ -4127,7 +4189,7 @@ async function runCardButtons(cdp, page, selectedId, instrumentation, report, sh
     const bookNote = Boolean(afterBook.value && afterBook.value.snapshot && afterBook.value.snapshot.note && !chooserOpenIn(afterBook.value));
     await shoot('book-note', bookNote);
     // Close whatever opened, before anything else, and never press inside it.
-    const closed = await callInPage(cdp, page, pageCloseChooser, [STAGING_ORIGIN, CHOOSER_MODALS]).catch(() => null);
+    const closed = await closeChooser(cdp, page);
     say(withWait(evaluateCardButtonsChooser(afterBook.value, closed), afterBook.timedOut));
   }
 
@@ -4157,6 +4219,42 @@ async function runCardButtons(cdp, page, selectedId, instrumentation, report, sh
   return undefined;
 }
 
+// Opens the chat again with its availability read held, presses Book on the
+// open card, checks nothing shows yet, lets the read through, and checks the
+// chooser opens. Closes the chooser; never presses anything inside it.
+async function runEarlyBook(cdp, page, target, selectedId, instrumentation, report) {
+  const name = CHECKS.cardButtonsEarlyBook;
+  const hold = await holdAvailability(cdp, page, instrumentation);
+  try {
+    await navigate(cdp, page, messagesUrlFor(target));
+    const selected = await pollPage(cdp, page, pageMessagesState, [STAGING_ORIGIN, PROBE_KEY],
+      (state) => Boolean(state && state.probe && state.probe.selectedId === selectedId));
+    if (selected.timedOut) return report(fail(name, 'not run: the shared conversation was not selected again'));
+    const installed = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+      (value) => cardButtonsSettled(value) && hold.held.length > 0, { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 200 });
+    if (installed.timedOut) return report(fail(name, 'not decided: the page made no availability read to hold'));
+    const conversation = await callInPage(cdp, page, pageRowConversation, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, {
+      conversationId: selectedId, seedTexts: [], timeoutMs: SEED_READ_TIMEOUT_MS, from: 'other',
+    }]).catch(() => null);
+    const chat = await pollTalkJsChat(cdp, instrumentation);
+    const decision = decideCardButtons(conversation, chat.cards);
+    if (decision.problem || !decision.bookable) return report(fail(name, 'not run: no open card to press'));
+    const before = await readCardButtons(cdp, page);
+    const press = await pressCard(cdp, chat, 'book', decision.bookable.domIndex);
+    if (!press || press.ok !== true) return report(fail(name, 'the card\'s Book this call could not be pressed'));
+    await sleep(EARLY_BOOK_WAIT_MS);
+    const waiting = await readCardButtons(cdp, page);
+    await hold.release();
+    const after = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+      (value) => Boolean(value && value.snapshot && value.snapshot.last && value.snapshot.last.action === 'book' && value.snapshot.last.chooser),
+      { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 200 });
+    const closed = await closeChooser(cdp, page);
+    return report(withWait(evaluateCardButtonsEarlyBook(before, waiting, after.value, closed), after.timedOut));
+  } finally {
+    await hold.release();
+  }
+}
+
 // One headless Chrome per role, each on that role's saved profile (`profiles`),
 // and only one open at a time: with two open at once, Chrome's crash handler
 // stayed running after the run. Each role's Chrome opens twice, once to check
@@ -4181,7 +4279,7 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       pending.add(CHECKS.brandNoRow);
       pending.add(CHECKS.brandNoReadTime);
     }
-    if (buttons && role === 'brand') for (const name of CARD_BUTTONS_CHECKS) pending.add(name);
+    if (buttons && role === 'brand') for (const name of [...CARD_BUTTONS_CHECKS, CHECKS.cardButtonsEarlyBook]) pending.add(name);
     if (card && role === 'starter') pending.add(CHECKS.testCardSent);
     if (card) pending.add(CHECKS.testCardShows(role));
     if (readTime && role === 'starter') {
@@ -4272,7 +4370,10 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       }
       if (buttons && role === 'brand' && !outcome.skipped) {
         if (!outcome.selectedId) failRest(role, 'not run: the shared conversation was not selected');
-        else await runCardButtons(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role), screenshot);
+        else {
+          await runCardButtons(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role), screenshot);
+          await runEarlyBook(browser.cdp, page, target, outcome.selectedId, instrumentation, reportFor(role));
+        }
       }
       // Last, after every check for this role, so the capture cannot disturb one.
       if (screenshot && !outcome.skipped) {
