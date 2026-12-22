@@ -17,6 +17,12 @@ an account of another Starter before a switch starts.
   ID. A switch to another account adds an entry and keeps the earlier ones. An old v1 entry (one switch) is still
   read. The entries are removed only when a switch completes, when the server proves that no switch is open, or
   after a successful real delete.
+- `starter/get_by_memberstack/v3` can return `open_calendar_switch` for the owner:
+  `{transition_id, status, phase, from, to, updated_at}`, or `null` when no switch is open. `from` is the old grant
+  and `to` is the new grant (`null` while the server has none yet). When `from` is the current old grant and `to` is
+  the returned account or `null`, the script sends that `transition_id`, before a kept ID for the same two calendars.
+  So a browser that never held the ID (a second device, cleared storage) can continue the switch. A field with no
+  `transition_id` or no `from`, a switch to another account, or a server that does not send the field changes nothing.
 - Proof: `grants/delete/v3` with `{in_grant_id: <current grant>, in_dry_run: true}` changes nothing. "Complete the
   calendar switch before disconnecting" = a switch is open. Status 200 or the active-calls refusal = none is open.
   Any other or missing answer = unclear.
@@ -30,7 +36,8 @@ an account of another Starter before a switch starts.
   answer in this try was lost or unclear.
 - Otherwise nothing is deleted, the IDs stay, and the signal is `reason: 'switch-open'`: the Starter connects the
   same account again to finish.
-- A return of the current grant first finishes its kept switch. Without a kept ID (for example a second browser), the
+- A return of the current grant first finishes its switch: the one in `open_calendar_switch` whose `to` is that grant,
+  else its kept ID. Without both (for example a second browser and a server that does not send the field), the
   dry run stops it with `switch-open` when a switch is open; an unclear answer then continues as a normal reconnect.
 - While a switch is open the server refuses changed hours, and #12047 answers only `step_failed:
   update_availability`. After a refused save, Connect Google runs the same dry run. If it says a switch is open,

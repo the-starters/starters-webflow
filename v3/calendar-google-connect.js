@@ -375,6 +375,16 @@
       try { win.localStorage.setItem(SWITCH_KEY + id, JSON.stringify({ v: 2, switches: rest })) } catch (_error) { /* storage unavailable */ }
     }
 
+    // starter/get_by_memberstack/v3 gives the owner the open switch of the Starter
+    // (open_calendar_switch), so a browser that never held the ID can continue it.
+    // to is null while the server has no new calendar for that switch yet.
+    function serverSwitch(starter) {
+      const open = starter && starter.open_calendar_switch
+      const text = function (value) { return typeof value === 'string' && value.length > 0 }
+      if (!open || typeof open !== 'object' || !text(open.transition_id) || !text(open.from)) return null
+      return { transitionId: open.transition_id, from: open.from, to: text(open.to) ? open.to : null }
+    }
+
     // 'open', 'clear' or 'unclear'. The dry run changes nothing.
     async function checkOpenSwitch(currentGrant) {
       try {
@@ -398,11 +408,16 @@
 
     // Switches with every call kept. true = done. false = no switch started and
     // none is open, so the older way can run. Anything less certain throws.
-    async function switchKeepingCalls(id, from, currentGrant, payload) {
+    // server: the open switch from the server, or null. Only one switch can be
+    // open, so its ID is used before a kept ID for the same two calendars.
+    async function switchKeepingCalls(id, from, currentGrant, payload, server) {
       const to = payload.in_grant_id
       const earlier = readSwitches(id)
-      const current = earlier.find(function (entry) { return entry.from === from && entry.to === to }) || { transitionId: newId(), from, to }
-      const switches = earlier.filter(function (entry) { return entry !== current }).concat(current)
+      const known = server && server.from === from && (server.to === to || server.to === null) ? { transitionId: server.transitionId, from, to } : null
+      const current = known || earlier.find(function (entry) { return entry.from === from && entry.to === to }) || { transitionId: newId(), from, to }
+      const switches = earlier.filter(function (entry) {
+        return entry !== current && entry.transitionId !== current.transitionId && !(known && entry.from === from && entry.to === to)
+      }).concat(current)
       win.localStorage.setItem(SWITCH_KEY + id, JSON.stringify({ v: 2, switches }))
       const body = Object.assign({}, payload, {
         in_preserve_bookings: true,
@@ -512,9 +527,10 @@
         if (!callback.code && starter && starter.nylas_grant_id === callback.grantId) {
           // A switch can stop after the new calendar is selected: finish it first.
           const kept = readSwitches(id)
-          const open = kept.filter(function (entry) { return entry.to === callback.grantId }).pop()
+          const server = serverSwitch(starter)
+          const open = server && server.to === callback.grantId ? server : kept.filter(function (entry) { return entry.to === callback.grantId }).pop()
           if (open) {
-            if (await switchKeepingCalls(id, open.from, callback.grantId, grantPayload)) return finishConnected()
+            if (await switchKeepingCalls(id, open.from, callback.grantId, grantPayload, server)) return finishConnected()
           } else {
             const state = await checkOpenSwitch(callback.grantId)
             if (state === 'open' || (kept.length && state !== 'clear')) {
@@ -559,7 +575,7 @@
             })
           } catch (error) {
             if (!REPLACE_REFUSAL.test(messageOf(error))) throw error
-            if (await switchKeepingCalls(id, starter.nylas_grant_id, starter.nylas_grant_id, grantPayload)) return finishConnected()
+            if (await switchKeepingCalls(id, starter.nylas_grant_id, starter.nylas_grant_id, grantPayload, serverSwitch(starter))) return finishConnected()
             await removeCurrent()
             grant = await post('/grants/add/v3', grantPayload)
           }
