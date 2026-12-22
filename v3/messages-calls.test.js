@@ -201,3 +201,91 @@ test('selection keeps the selected Starter name across participant representatio
   ]) assert.deepEqual(selection(data, brand.id), { conversationId: 'a', memberId: 'mem_a', starterName: 'Alex Chen' })
   assert.deepEqual(selection({ ...event(), others: [{ id: 'mem_a', name: ' ' }] }, brand.id), { conversationId: 'a', memberId: 'mem_a' })
 })
+
+/* ---------- openFor: a call request card's Book (US-006) ---------- */
+
+test('openFor waits for the first availability answer, then opens that chat', async () => {
+  const first = deferred()
+  let reads = 0
+  const { controller, calls } = setup({ discover: () => ++reads === 1 ? first.promise : Promise.resolve(result(['free'])) })
+  const selecting = controller.select(event('a'))
+  assert.equal(await controller.open(), false)
+  const opening = controller.openFor('a')
+  first.resolve(result(['free']))
+  assert.equal(await opening, 'opened')
+  await selecting
+  assert.deepEqual(calls.opened.map(r => r.conversationId), ['a'])
+})
+
+test('openFor refuses any chat but the selected one, before and after its answer', async () => {
+  const first = deferred()
+  const { controller, calls } = setup({ discover: () => first.promise })
+  assert.equal(await controller.openFor('a'), 'other_chat')
+  const selecting = controller.select(event('a'))
+  assert.equal(await controller.openFor('b'), 'other_chat')
+  first.resolve(result(['free']))
+  await selecting
+  for (const id of ['b', '', null, undefined]) assert.equal(await controller.openFor(id), 'other_chat')
+  assert.equal(calls.opened.length, 0)
+})
+
+test('openFor stops waiting as soon as another chat is selected', async () => {
+  const { controller, calls } = setup({ discover: t => t.memberId === 'mem_a' ? new Promise(() => {}) : Promise.resolve(result(['free'])) })
+  controller.select(event('a'))
+  const opening = controller.openFor('a')
+  await controller.select(event('b'))
+  assert.equal(await opening, 'other_chat')
+  assert.equal(calls.opened.length, 0)
+})
+
+test('openFor keeps waiting when TalkJS selects the same chat again', async () => {
+  const second = deferred()
+  let reads = 0
+  const { controller, calls } = setup({ discover: () => ++reads === 1 ? new Promise(() => {}) : reads === 2 ? second.promise : Promise.resolve(result(['paid'])) })
+  controller.select(event('a'))
+  const opening = controller.openFor('a')
+  controller.select(event('a'))
+  second.resolve(result(['paid']))
+  assert.equal(await opening, 'opened')
+  assert.equal(calls.opened.length, 1)
+})
+
+test('openFor answers unavailable when the Starter takes no calls, the read fails, or it finds nothing', async () => {
+  for (const discover of [async () => result([]), async () => { throw Error('offline') }, async () => null]) {
+    const { controller, calls } = setup({ discover })
+    controller.select(event('a'))
+    assert.equal(await controller.openFor('a'), 'unavailable')
+    assert.equal(calls.opened.length, 0)
+  }
+})
+
+test('openFor gives up on an answer that never comes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { controller, calls } = setup({ discover: () => new Promise(() => {}) })
+  controller.select(event('a'))
+  const opening = controller.openFor('a')
+  t.mock.timers.tick(10000)
+  assert.equal(await opening, 'unavailable')
+  assert.equal(calls.opened.length, 0)
+})
+
+test('openFor says busy while Schedule a call is already opening, and other_chat when the chat changes during the recheck', async () => {
+  const recheck = deferred()
+  let reads = 0
+  const { controller, calls } = setup({ discover: () => ++reads === 2 ? recheck.promise : Promise.resolve(result(['free'])) })
+  await controller.select(event('a'))
+  const opening = controller.openFor('a')
+  await new Promise(r => setImmediate(r))
+  assert.equal(await controller.openFor('a'), 'busy')
+  await controller.select(event('b'))
+  recheck.resolve(result(['free']))
+  assert.equal(await opening, 'other_chat')
+  assert.equal(calls.opened.length, 0)
+})
+
+test('openFor never opens for a Starter', async () => {
+  const { controller, calls } = setup({ member: starter })
+  await controller.select(event('a'))
+  assert.equal(await controller.openFor('a'), 'unavailable')
+  assert.equal(calls.opened.length, 0)
+})

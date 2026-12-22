@@ -2116,7 +2116,7 @@ test('unmapped and conflicting plans never request the call request files', asyn
 
 /* ------------------------- card buttons (US-006) ------------------------- */
 
-const SCHEDULE_CONTROLLER = { select() {}, open: async () => true }
+const SCHEDULE_CONTROLLER = { select() {}, open: async () => true, openFor: async () => 'opened' }
 
 // The page's messages-calls.js: install() returns the Schedule a call controller.
 function withScheduleCalls(loaded) {

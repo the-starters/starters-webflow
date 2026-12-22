@@ -12,7 +12,9 @@
  *   starters:call-request-book event (requestId, start time, call types).
  *   When JP's booking flow takes it (event.preventDefault()), nothing else
  *   happens. Until then the existing Schedule a call chooser from
- *   v3/messages-calls.js opens through its controller's open(), unchanged.
+ *   v3/messages-calls.js opens through its controller's openFor(), which
+ *   gets the card's own conversation: it waits while that chat's
+ *   availability is still loading, and refuses when another chat is selected.
  * - Decline: asks first, then adapter.decline(), which raises
  *   starters:call-request-decline; client mode answers backend_not_connected
  *   and this shows its note.
@@ -55,6 +57,9 @@
   // Reasons that mean "this click was not for this viewer, or not a card":
   // nothing is shown.
   const SILENT_REASONS = Object.freeze(['not_allowed', 'invalid'])
+  // What openFor() can answer. After other_chat (the Brand moved on) and busy
+  // (the chooser is already opening) a note would be wrong, so none shows.
+  const CHOOSER_RESULTS = Object.freeze(['opened', 'unavailable', 'other_chat', 'busy'])
   const TEXT = Object.freeze({
     chooserUnavailable: 'Booking couldn’t open for this Starter right now.',
     declineTitle: 'Decline this call request?',
@@ -116,7 +121,7 @@
   /**
    * Wire the two card buttons for one mounted inbox.
    * @param {object} options { inbox, role: 'brand'|'starter', container, calls?, isCurrent? }
-   *   calls is the v3/messages-calls.js controller ({ open }), or null.
+   *   calls is the v3/messages-calls.js controller ({ openFor }), or null.
    * @param {object} [env] test seams: window, document, adapter (the
    *   StartersCallRequestAdapter API), now, setTimeout, clearTimeout
    */
@@ -131,7 +136,7 @@
     const api = env.adapter || (win && win.StartersCallRequestAdapter)
     const { inbox, container } = options
     const role = ROLES.includes(options.role) ? options.role : null
-    const calls = options.calls && typeof options.calls.open === 'function' ? options.calls : null
+    const calls = options.calls && typeof options.calls.openFor === 'function' ? options.calls : null
     const isCurrent = typeof options.isCurrent === 'function' ? options.isCurrent : () => true
     const adapter = api && typeof api.create === 'function' && role ? api.create({ role }) : null
     const reasons = (api && api.REASONS) || {}
@@ -308,16 +313,17 @@
           return showNote((result && result.message) || reasonText(reason))
         }
         if (result.handled) return remember('book', result, { chooser: 'not-needed' })
-        // No booking flow took the event: the existing Schedule a call chooser.
-        let opened = false
+        // No booking flow took the event: the existing Schedule a call
+        // chooser, for this card's chat only.
+        let chooser = 'unavailable'
         try {
-          opened = calls ? (await calls.open()) === true : false
-        } catch (error) {
-          opened = false
-        }
+          const answer = calls ? await calls.openFor(input.conversationId) : chooser
+          if (CHOOSER_RESULTS.includes(answer)) chooser = answer
+        } catch (error) {}
         if (destroyed) return
-        remember('book', result, { chooser: opened ? 'opened' : 'unavailable' })
-        if (!opened) showNote(TEXT.chooserUnavailable)
+        remember('book', result, { chooser })
+        if (chooser === 'unavailable') showNote(TEXT.chooserUnavailable)
+        else if (chooser !== 'opened') warn('chooser not opened (' + chooser + ')')
       } finally {
         busy.book = false
       }

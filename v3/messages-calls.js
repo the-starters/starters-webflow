@@ -13,9 +13,18 @@
       ['pln_free-plan-f6kn0dxz', 'pln_new-paid-plan-463h04ph', 'pln_dorxata-test-brand-plan-777r02pa'].includes(id))
   }
 
-  function selection(event, myId) {
+  // How long a call request card's Book waits for the chat's availability.
+  const ANSWER_MS = 10000
+
+  function conversationIdOf(event) {
     const conversation = event && event.conversation
     const id = conversation && conversation.id || event && event.conversationId
+    return id ? String(id) : ''
+  }
+
+  function selection(event, myId) {
+    const conversation = event && event.conversation
+    const id = conversationIdOf(event)
     if (!id) return null
     const participants = conversation && conversation.participants
     const users = Array.isArray(event.others) ? event.others : Array.isArray(participants)
@@ -24,7 +33,7 @@
     if (others.length !== 1 || !MEMBER_ID.test(others[0])) return null
     const participant = users.find(user => user && user.id === others[0])
     const starterName = String(participant && participant.name || '').trim()
-    return { conversationId: String(id), memberId: others[0], ...(starterName ? { starterName } : {}) }
+    return { conversationId: id, memberId: others[0], ...(starterName ? { starterName } : {}) }
   }
 
   // Each selection owns its response. Clearing is synchronous, before any I/O.
@@ -32,14 +41,24 @@
     let generation = 0
     let current = null
     let opening = false
+    // The selected chat, and the wait for its availability answer. Only
+    // openFor() reads these; select() and open() decide nothing from them.
+    let selectedId = ''
+    let answering = null
+    let answered = () => {}
     async function select(event) {
       const own = ++generation
       current = null
       opening = false
+      selectedId = conversationIdOf(event)
+      // Whoever waited on the previous chat looks again.
+      answering = null
+      answered()
       options.clear()
       if (!isBrand(options.member)) return
       const target = selection(event, options.member.id)
       if (!target) return
+      answering = new Promise(resolve => { answered = resolve })
       try {
         const result = await options.discover(target)
         if (own !== generation || !result) return
@@ -51,6 +70,11 @@
         options.show(current)
       } catch (error) {
         if (own === generation && options.warn) options.warn(error)
+      } finally {
+        if (own === generation) {
+          answering = null
+          answered()
+        }
       }
     }
     async function open() {
@@ -81,7 +105,30 @@
         if (own === generation) opening = false
       }
     }
-    return { select, open }
+    // A call request card names its own chat. Right after a chat opens its
+    // availability is still loading, so this waits for that answer instead of
+    // failing, and opens only while the card's chat is the selected one.
+    // Answers 'opened', 'unavailable', 'other_chat' or 'busy' (already opening).
+    async function openFor(conversationId) {
+      const id = conversationId ? String(conversationId) : ''
+      let timer = null
+      let late = false
+      const deadline = new Promise(resolve => {
+        timer = global.setTimeout(() => { late = true; resolve() }, ANSWER_MS)
+      })
+      try {
+        while (id && selectedId === id && answering && !late) await Promise.race([answering, deadline])
+      } finally {
+        global.clearTimeout(timer)
+      }
+      if (!id || selectedId !== id) return 'other_chat'
+      if (opening) return 'busy'
+      if (!current) return 'unavailable'
+      const own = generation
+      if (await open() === true) return 'opened'
+      return own === generation ? 'unavailable' : 'other_chat'
+    }
+    return { select, open, openFor }
   }
 
   const loads = new Map()
