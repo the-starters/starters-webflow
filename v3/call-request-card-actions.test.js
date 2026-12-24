@@ -206,7 +206,7 @@ function page(options = {}) {
   const doc = fakeDocument()
   const container = new Node(doc, 'div')
   container.clientWidth = options.width || 1000
-  const calls = { actions: new Map(), events: [], chooserOpens: 0, chooserChats: [], sessions: 0, fetches: [], warnings: [], timers: [], cleared: [], tabs: [] }
+  const calls = { actions: new Map(), events: [], chooserOpens: 0, chooserChats: [], chooserArgs: [], sessions: 0, fetches: [], warnings: [], timers: [], cleared: [], tabs: [] }
   const windowListeners = new Map()
   const win = {
     location: { hostname: options.hostname || STAGING },
@@ -239,9 +239,10 @@ function page(options = {}) {
     },
   }
   const chooser = options.calls ? options.calls : options.chooser === null ? null : {
-    async openFor(conversationId) {
+    async openFor(...given) {
       calls.chooserOpens += 1
-      calls.chooserChats.push(conversationId)
+      calls.chooserChats.push(given[0])
+      calls.chooserArgs.push(given)
       if (options.chooserGate) await options.chooserGate
       if (options.chooser === false) return 'unavailable'
       return options.chooser === undefined ? 'opened' : options.chooser
@@ -646,9 +647,9 @@ test('in server mode a confirmed decline goes to JP\'s endpoint once, and a doub
   for (const handler of confirm.listeners.get('click')) handler({})
   for (const handler of confirm.listeners.get('click')) handler({})
   await settle()
-  assert.equal(p.calls.fetches.length, 1)
-  assert.ok(p.calls.fetches[0].url.endsWith('/talkjs/call-request/decline/v3'))
-  assert.deepEqual(p.calls.fetches[0].body, { request_id: 'req_c1', conversation_id: CONVERSATION })
+  // The timezone saved when Messages opened, then the one decline.
+  assert.deepEqual(p.calls.fetches.map((call) => call.url.split('/api:tCpV3oqd')[1]), ['/member/set_timezone/v3', '/talkjs/call-request/decline/v3'])
+  assert.deepEqual(p.calls.fetches[1].body, { request_id: 'req_c1', conversation_id: CONVERSATION })
   assert.equal(p.note(), '')
   assert.equal(p.controller.snapshot().last.result, 'ok')
 })
@@ -1023,4 +1024,115 @@ test('US-007: the events carry no ids, times, timezones or card text', async () 
   for (const value of ['req_c1', CONVERSATION, 'msg_card_1', START, '2026-12-17', '16:00', 'Europe/Berlin', 'America/New_York', 'Berlin']) {
     assert.ok(!text.includes(value), value)
   }
+})
+
+/* ------------------------------ server mode: JP's backend ------------------------------ */
+
+const CHECK = '/talkjs/call-request/check/v3'
+const SERVICES = [
+  { call_type: 'free', config_id: 'cfg-free', duration: 30, price_cents: 0, currency: 'USD' },
+  { call_type: 'paid', config_id: 'cfg-paid', duration: 60, price_cents: 10000, currency: 'USD' },
+]
+
+// JP's backend, answering `check` with each given request in turn (the last
+// one again after that). `null` fails the check.
+function backend(...requests) {
+  const answers = requests.slice()
+  return async (url) => {
+    if (!url.endsWith(CHECK)) return { status: 200, ok: true, json: async () => ({ timezone: 'UTC' }) }
+    const next = answers.length > 1 ? answers.shift() : answers[0]
+    if (!next) return { status: 500, ok: false, json: async () => ({}) }
+    const { services, ...request } = next
+    return { status: 200, ok: true, json: async () => ({
+      request: Object.assign({ request_id: 'req_c1', status: 'open', start_utc: START, closes_utc: card().closesUtc, starter_tz: 'Europe/Berlin', brand_tz: 'America/New_York', call_types: ['free', 'paid'] }, request),
+      services: services || [],
+    }) }
+  }
+}
+const server = (serverFetch, more) => page(Object.assign({ adapterOptions: { mode: 'server' }, serverFetch }, more))
+const checks = (p) => p.calls.fetches.filter((call) => call.url.endsWith(CHECK))
+
+test('server mode: opening Messages saves the browser\'s timezone once, for either person; client mode sends nothing', async () => {
+  for (const role of ['brand', 'starter']) {
+    const p = server(backend({}), { role })
+    await settle()
+    assert.deepEqual(p.calls.fetches.map((call) => call.url.split('/api:tCpV3oqd')[1]), ['/member/set_timezone/v3'])
+    assert.deepEqual(p.calls.fetches[0].body, { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })
+  }
+  const failed = server(async () => { throw new Error('offline') })
+  await settle()
+  assert.equal(failed.note(), '')
+  assert.ok(failed.calls.warnings.some((line) => /timezone not saved/.test(line)))
+  const client = page()
+  await client.press('book', card())
+  assert.equal(client.calls.fetches.length, 0)
+  // The switch is off: the chooser is asked for the chat alone, as before.
+  assert.deepEqual(client.calls.chooserArgs, [[CONVERSATION]])
+})
+
+test('server mode: Book asks the backend first, then opens booking for the backend\'s exact time only', async () => {
+  // A forged card: its time is not the one the backend holds.
+  const p = server(backend({ services: SERVICES }))
+  await p.press('book', card({ startUtc: '2026-12-18T09:00:00.000Z' }))
+  assert.deepEqual(checks(p).map((call) => call.body), [{ conversation_id: CONVERSATION, request_id: 'req_c1' }])
+  assert.equal(p.calls.chooserOpens, 1)
+  const [conversationId, exact] = p.calls.chooserArgs[0]
+  assert.equal(conversationId, CONVERSATION)
+  assert.equal(exact.startUtc, START)
+  assert.deepEqual(exact.services, [
+    { callType: 'free', configId: 'cfg-free', duration: 30 },
+    { callType: 'paid', configId: 'cfg-paid', duration: 60 },
+  ])
+  assert.equal(p.note(), '')
+  assert.deepEqual(p.controller.snapshot().last, { action: 'book', result: 'ok', handled: false, chooser: 'opened' })
+})
+
+test('server mode: once the call is booked the backend is asked one more time, so the card shows Booked at once', async () => {
+  const p = server(backend({ services: SERVICES }, { status: 'booked', call_type: 'free', booking_state: 'pending' }))
+  await p.press('book', card())
+  assert.equal(checks(p).length, 1)
+  const { onBooked } = p.calls.chooserArgs[0][1]
+  onBooked()
+  onBooked()
+  await settle()
+  assert.equal(checks(p).length, 2)
+  assert.equal(p.note(), '')
+})
+
+test('server mode: when the time cannot be booked any more, Book says why and opens nothing', async () => {
+  for (const [answer, note] of [
+    [{ status: 'slot_taken' }, 'This time is no longer free.'],
+    [{ status: 'booked', call_type: 'free' }, 'This call is already booked.'],
+    [{ status: 'expired' }, adapterApi.REASONS.not_open],
+    [{ status: 'cancelled' }, adapterApi.REASONS.not_open],
+    // Open, but the calendar did not answer.
+    [{ services: [] }, TEXT.chooserUnavailable],
+    [null, adapterApi.REASONS.unavailable],
+  ]) {
+    const p = server(backend(answer))
+    await p.press('book', card())
+    assert.equal(p.calls.chooserOpens, 0, note)
+    assert.equal(p.note(), note)
+    // Book works again.
+    await p.press('book', card())
+    assert.equal(checks(p).length, 2)
+  }
+})
+
+test('server mode: a note about this card never shows in another chat', async () => {
+  const opened = []
+  const calls = { openFor: async (id) => { opened.push(id); return 'opened' }, isSelected: (id) => id === 'another-chat' }
+  const p = server(backend({ status: 'slot_taken' }), { calls })
+  await p.press('book', card())
+  assert.deepEqual(opened, [])
+  assert.equal(p.note(), '')
+  assert.equal(p.controller.snapshot().last.chooser, 'other_chat')
+})
+
+test('server mode: a listener that takes the booking gets it before the backend is asked', async () => {
+  const p = server(backend({ services: SERVICES }))
+  p.on(adapterApi.EVENTS.book, (event) => event.preventDefault())
+  await p.press('book', card())
+  assert.equal(checks(p).length, 0)
+  assert.equal(p.calls.chooserOpens, 0)
 })

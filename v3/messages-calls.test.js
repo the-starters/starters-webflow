@@ -381,3 +381,133 @@ test('openFor never opens for a Starter', async () => {
   assert.equal(await controller.openFor('a'), 'unavailable')
   assert.equal(calls.opened.length, 0)
 })
+
+/* ---------- openFor with a card's exact time (US-008, server mode) ---------- */
+
+const EXACT_START = Date.parse('2026-12-28T13:00:00.000Z')
+const exactRequest = (ids, onBooked) => ({ startUtc: '2026-12-28T13:00:00.000Z', services: ids.map(id => ({ configId: id, duration: id === 'paid' ? 60 : 30 })), onBooked })
+const configsOf = types => ({ configs: types.map(type => ({ config_id: type, is_paid: type === 'paid' })) })
+
+test('openFor with an exact time opens only the services the backend named, at that time', async () => {
+  const seen = []
+  const { controller } = setup({ discover: async () => configsOf(['free', 'paid']), open: async (target, isCurrent, exact) => { seen.push([target.configs.map(c => c.config_id), exact]); return true } })
+  await controller.select(event('a'))
+  assert.equal(await controller.openFor('a', exactRequest(['paid'])), 'opened')
+  assert.deepEqual(seen[0][0], ['paid'])
+  assert.deepEqual([...seen[0][1].slots], [['paid', { start: EXACT_START, end: EXACT_START + 3600000 }]])
+  // The page's own button still offers everything, with no exact time.
+  await controller.open()
+  assert.deepEqual(seen[1], [['free', 'paid'], undefined])
+})
+
+test('openFor with an exact time nobody can book answers unavailable and leaves the page\'s own button alone', async () => {
+  const { controller, calls } = setup({ discover: async () => configsOf(['free']) })
+  await controller.select(event('a'))
+  const cleared = calls.clear
+  for (const request of [exactRequest(['other']), exactRequest([]), { startUtc: 'soon', services: [{ configId: 'free', duration: 30 }] }, { startUtc: '2026-12-28T13:00:00.000Z' }]) {
+    assert.equal(await controller.openFor('a', request), 'unavailable')
+  }
+  assert.equal(calls.clear, cleared)
+  assert.equal(await controller.open(), true)
+})
+
+test('isSelected follows the chat TalkJS has open', async () => {
+  const { controller } = setup()
+  assert.equal(controller.isSelected('a'), false)
+  await controller.select(event('a'))
+  assert.equal(controller.isSelected('a'), true)
+  assert.equal(controller.isSelected('b'), false)
+  await controller.select(event('b'))
+  assert.equal(controller.isSelected('a'), false)
+  assert.equal(controller.isSelected(''), false)
+})
+
+test('an exact time reaches the booking calendar as its only time, already picked, for Free and Paid', async () => {
+  const adapter = require('./messages-calls')
+  const names = ['document','location','addEventListener','lumos','__tsSchedulingAuthFetch','StartersPaidCallBrandPayment','StartersFreeCallBooking','StartersBookingSurfaceLifecycle','fetch']
+  const previous = Object.fromEntries(names.map(n => [n, global[n]]))
+  const node = (attrs = {}) => ({ attrs: { ...attrs }, style: {}, textContent: '', setAttribute(k, v) { this.attrs[k] = v }, removeAttribute(k) { delete this.attrs[k] }, getAttribute(k) { return this.attrs[k] ?? null }, addEventListener() {}, querySelector: () => null, appendChild() {}, contains: () => false, getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 0, width: 0, height: 0 }) })
+  const button = node(), trigger = node(), wrapper = node(), chooser = node(), popup = node(), success = node()
+  popup.querySelector = selector => (selector === '[schedule-step="success"]' ? success : null)
+  const nearest = {}
+  const rows = ['free', 'paid'].map(type => {
+    const row = node(), cta = node({ 'data-type': type })
+    nearest[type] = node()
+    row.querySelector = () => nearest[type]
+    cta.closest = () => row
+    cta.click = () => {}
+    return cta
+  })
+  wrapper.querySelector = () => trigger
+  trigger.querySelector = () => button
+  const mounts = [], installed = [], nearestReads = []
+  let selected
+  try {
+    global.addEventListener = () => {}
+    global.document = { createElement: () => node(), body: node(), documentElement: {}, addEventListener() {}, querySelector: s => ({ '[booking-button-wrapper]': wrapper, '[popup-booking-main]': chooser, '[popup-booking]': popup })[s] || null, querySelectorAll: () => rows }
+    global.location = { hostname: 'www.thestarters.com' }
+    global.lumos = { modal: { list: { 'popup-booking-main': { el: chooser, open() {}, close() {} } } } }
+    global.__tsSchedulingAuthFetch = () => {}
+    global.StartersBookingSurfaceLifecycle = { reset() {} }
+    const records = ['free', 'paid'].map(type => ({ config_id: type, is_paid: type === 'paid', active: true, data_environment: 'production', payment_environment: 'live', currency: 'USD', price_cents: type === 'paid' ? 10000 : 0, duration: type === 'paid' ? 60 : 30 }))
+    global.StartersFreeCallBooking = {
+      STARTER_PATH: '/starter', CONFIGS_PATH: '/configs',
+      authenticatedRequest: async path => (path === '/starter' ? { id: 1, nylas_grant_id: 'grant' } : records),
+      selectBookableConfigurations: list => selectBookableConfigurations(list, 'www.thestarters.com'),
+      installFreeBookingController(settings) { installed.push(['free', settings]); return true },
+      getNearestSlot: async (...args) => { nearestReads.push(args); return null },
+      nextSlotText: seconds => 'at ' + seconds,
+    }
+    global.StartersPaidCallBrandPayment = {
+      createBookingAttempt() {},
+      mountPaidCalendar: async settings => { mounts.push(settings); return { slots: settings.slots } },
+      installPaidBookingController(settings) { installed.push(['paid', settings]); return true },
+    }
+    global.fetch = async () => ({ ok: true, json: async () => ({ starter_id: 1, slug: 'starter', items: ['free', 'paid'].map(type => ({ type, public_available: true })) }) })
+    const controller = adapter.install({ inbox: { onConversationSelected(fn) { selected = fn } }, member: { ...brand, auth: { email: 'brand@example.com' } }, identity: { prefetch: async () => 'starter' } })
+    await selected(event('a'))
+    let booked = 0
+    assert.equal(await controller.openFor('a', exactRequest(['free', 'paid'], () => { booked += 1 })), 'opened')
+    assert.deepEqual(installed.map(([type]) => type), ['free', 'paid'])
+    // The chooser names the card's time instead of the nearest open one.
+    assert.deepEqual([nearest.free.textContent, nearest.paid.textContent], ['at ' + EXACT_START / 1000, 'at ' + EXACT_START / 1000])
+    assert.equal(nearestReads.length, 0)
+
+    const free = installed[0][1], paid = installed[1][1]
+    assert.equal(typeof free.bookingApi.createBookingAttempt, 'function')
+    assert.equal(paid.bookingApi, undefined)
+    for (const [mount, minutes] of [[free.bookingApi.mountPaidCalendar, 30], [paid.mountCalendar, 60]]) {
+      const clicked = []
+      const container = { querySelector: selector => ({ click: () => clicked.push(selector) }) }
+      let answer = 'booking'
+      await mount({ container, config: {}, confirmText: 'kept', onConfirm: async () => { if (answer instanceof Error) throw answer; return answer } })
+      const given = mounts.at(-1)
+      assert.deepEqual(given.slots, [{ start: EXACT_START, end: EXACT_START + minutes * 60000 }])
+      assert.equal(given.confirmText, 'kept')
+      assert.deepEqual(clicked, ['[data-paid-calendar-slot="' + EXACT_START + '"]'])
+      // Confirmed, but the flow went on to the payment step: not booked yet.
+      booked = 0
+      success.style.display = 'none'
+      assert.equal(await given.onConfirm({}), 'booking')
+      assert.equal(booked, 0)
+      answer = new Error('refused')
+      success.style.display = 'flex'
+      await assert.rejects(given.onConfirm({}), /refused/)
+      assert.equal(booked, 0)
+      answer = 'booking'
+      await given.onConfirm({})
+      assert.equal(booked, 1)
+    }
+
+    // Schedule a call afterwards is the ordinary flow again.
+    installed.length = 0
+    await controller.open()
+    for (const [, settings] of installed) {
+      assert.equal(settings.bookingApi, undefined)
+      assert.equal(settings.mountCalendar, undefined)
+    }
+    assert.equal(nearestReads.length, 2)
+  } finally {
+    for (const n of names) if (previous[n] === undefined) delete global[n]; else global[n] = previous[n]
+  }
+})

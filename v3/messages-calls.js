@@ -45,6 +45,41 @@
     return { conversationId: id, memberId: others[0], ...(starterName ? { starterName } : {}) }
   }
 
+  // A call request's exact time, one { start, end } (ms) per service that can
+  // be booked then: { startUtc, services: [{ configId, duration }] }.
+  function exactSlots(request) {
+    const slots = new Map()
+    const start = Date.parse(request && request.startUtc)
+    if (!Number.isFinite(start)) return slots
+    for (const service of Array.isArray(request.services) ? request.services : []) {
+      const minutes = Number(service && service.duration)
+      if (!service || !service.configId || !(minutes > 0)) continue
+      slots.set(String(service.configId), { start, end: start + minutes * 60000 })
+    }
+    return slots
+  }
+
+  // The booking calendar with one time in it, already picked. The booking
+  // controllers keep everything else: details, payment, the request itself.
+  // `booked` runs once their success step shows.
+  function exactCalendar(mount, slot, popup, booked) {
+    return async function (settings) {
+      const result = await mount({
+        ...settings,
+        slots: [slot],
+        async onConfirm(chosen) {
+          const answer = await settings.onConfirm(chosen)
+          const success = popup.querySelector('[schedule-step="success"]')
+          if (success && success.style.display === 'flex') booked()
+          return answer
+        },
+      })
+      const time = settings.container.querySelector('[data-paid-calendar-slot="' + slot.start + '"]')
+      if (time) time.click()
+      return result
+    }
+  }
+
   // Each selection owns its response. Clearing is synchronous, before any I/O.
   function createController(options) {
     let generation = 0
@@ -89,8 +124,9 @@
       }
     }
     // `limit` ends the recheck early: it resolves to LATE when the time is
-    // up. The page's own Schedule a call button passes none.
-    async function enter(limit) {
+    // up. `exact` ({ slots, booked }) books one time only. The page's own
+    // Schedule a call button passes neither.
+    async function enter(limit, exact) {
       if (!current || opening || !isBrand(options.member)) return false
       opening = true
       const own = generation
@@ -113,7 +149,10 @@
           return false
         }
         current = { ...target, ...result }
-        return await options.open(current, () => own === generation)
+        if (!exact) return await options.open(current, () => own === generation)
+        const configs = result.configs.filter(config => exact.slots.has(String(config.config_id)))
+        if (!configs.length) return false
+        return await options.open({ ...current, configs }, () => own === generation, exact)
       } catch (error) {
         if (own === generation) {
           current = null
@@ -131,8 +170,15 @@
     // TalkJS selects the same chat again on the way, it looks again. No wait
     // here is open-ended, so a hung request never leaves Book dead.
     // Answers 'opened', 'unavailable', 'other_chat' or 'busy' (already opening).
-    async function openFor(conversationId) {
+    // With `request` ({ startUtc, services, onBooked }, server mode) the Brand
+    // can book that exact time and nothing else.
+    async function openFor(conversationId, request) {
       const id = conversationId ? String(conversationId) : ''
+      let exact = null
+      if (request) {
+        exact = { slots: exactSlots(request), booked: typeof request.onBooked === 'function' ? request.onBooked : () => {} }
+        if (!exact.slots.size) return 'unavailable'
+      }
       const wait = timeLimit()
       try {
         while (id && selectedId === id) {
@@ -145,7 +191,7 @@
           const own = generation
           const recheck = timeLimit()
           try {
-            if (await enter(Promise.race([left, recheck.over])) === true) return 'opened'
+            if (await enter(Promise.race([left, recheck.over]), exact) === true) return 'opened'
           } finally {
             recheck.stop()
           }
@@ -156,7 +202,9 @@
         wait.stop()
       }
     }
-    return { select, open: () => enter(), openFor }
+    // Whether TalkJS still has this chat open.
+    const isSelected = conversationId => Boolean(conversationId) && selectedId === String(conversationId)
+    return { select, open: () => enter(), openFor, isSelected }
   }
 
   const loads = new Map()
@@ -317,7 +365,7 @@
         wrapper.removeAttribute('data-messages-call-hidden')
         wrapper.style.display = 'flex'
       },
-      async open(target, isCurrent) {
+      async open(target, isCurrent, exact) {
         if (!chooser || !popup || !registry() || !registry()['popup-booking-main']) return false
         const installed = []
         rows.forEach(cta => {
@@ -336,6 +384,13 @@
             starterEmail: target.starter.nylas_grant_email,
             starterName: target.starterName,
           }
+          const slot = exact ? exact.slots.get(String(config.config_id)) : null
+          if (slot) {
+            const payment = global.StartersPaidCallBrandPayment
+            const mount = exactCalendar(payment.mountPaidCalendar, slot, popup, exact.booked)
+            if (config.is_paid) settings.mountCalendar = mount
+            else settings.bookingApi = { ...payment, mountPaidCalendar: mount }
+          }
           const success = config.is_paid
             ? global.StartersPaidCallBrandPayment.installPaidBookingController(settings)
             : global.StartersFreeCallBooking.installFreeBookingController(settings)
@@ -344,7 +399,8 @@
             installed.push(type)
             const cta = rows.find(row => row.getAttribute('data-type') === type)
             const nearest = cta && cta.closest('[call-type-item]').querySelector('[next-available-slot]')
-            if (nearest) {
+            if (nearest && slot) nearest.textContent = global.StartersFreeCallBooking.nextSlotText(slot.start / 1000)
+            else if (nearest) {
               nearest.textContent = 'Loading...'
               global.StartersFreeCallBooking.getNearestSlot(settings.grantId, config.config_id).then(slot => {
                 if (isCurrent() && cta.getAttribute('data-config') === config.config_id) {

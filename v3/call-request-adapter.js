@@ -54,6 +54,8 @@
     change: '/talkjs/call-request/change/v3',
     cancel: '/talkjs/call-request/cancel/v3',
     decline: '/talkjs/call-request/decline/v3',
+    check: '/talkjs/call-request/check/v3',
+    set_timezone: '/member/set_timezone/v3',
   })
   const EVENTS = Object.freeze({
     book: 'starters:call-request-book',
@@ -96,6 +98,7 @@
   const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9_:.|~-]{1,1024}$/
   const MESSAGE_ID_PATTERN = /^[A-Za-z0-9_:.|~-]{1,1024}$/
   const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
+  const CONFIG_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
   const TIME_ZONE_PATTERN = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/
   // An instant needs its offset: '2026-12-18T09:00' alone would be read in
   // the browser's own timezone.
@@ -715,11 +718,13 @@
       return requestView(card, conversationIdOf(request.conversation_id), messageIdOf(request.message_id))
     }
 
-    async function post(action, body) {
-      if (typeof deps.fetch !== 'function') return failure('unavailable')
+    // One call to JP's backend as the signed-in member; a 401 gets one retry
+    // with a fresh bearer. Answers { data } or { error }.
+    async function exchange(action, body) {
+      if (typeof deps.fetch !== 'function') return { error: failure('unavailable') }
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const token = await bearer(attempt > 0)
-        if (!token) return failure('auth')
+        if (!token) return { error: failure('auth') }
         let response
         try {
           response = await timedFetch(apiBase + ENDPOINTS[action], {
@@ -733,22 +738,45 @@
           })
         } catch (error) {
           warn(action + '-network')
-          return failure('unavailable')
+          return { error: failure('unavailable') }
         }
         if (response.status === 401 && attempt === 0) continue
         if (!response.ok) {
           const reason = serverReason(response.status, response.data)
           warn(action + '-' + reason)
-          return failure(reason)
+          return { error: failure(reason) }
         }
-        const request = requestFromServer(response.data)
-        if (!request) {
-          warn(action + '-bad-response')
-          return failure('unavailable')
-        }
-        return { ok: true, mode, request }
+        return { data: response.data }
       }
-      return failure('auth')
+      return { error: failure('auth') }
+    }
+
+    async function post(action, body) {
+      const answer = await exchange(action, body)
+      if (answer.error) return answer.error
+      const request = requestFromServer(answer.data)
+      if (!request) {
+        warn(action + '-bad-response')
+        return failure('unavailable')
+      }
+      const result = { ok: true, mode, request }
+      if (action === 'check') result.services = servicesOf(answer.data)
+      return result
+    }
+
+    // What JP's check says can be booked at the card's exact start: one
+    // { callType, configId, duration (minutes) } per call type. The price
+    // stays with the booking flow, which reads it itself.
+    function servicesOf(data) {
+      const services = []
+      for (const item of data && Array.isArray(data.services) ? data.services : []) {
+        if (!item || !CALL_TYPES.includes(item.call_type)) continue
+        const configId = String(item.config_id || '')
+        const duration = Number(item.duration)
+        if (!CONFIG_ID_PATTERN.test(configId) || !Number.isInteger(duration) || duration < 1) continue
+        services.push({ callType: item.call_type, configId, duration })
+      }
+      return services
     }
 
     function proposalBody(target) {
@@ -843,6 +871,44 @@
     }
 
     /**
+     * Ask JP's backend to bring a request up to date: booked, moved,
+     * cancelled or closed. It edits the card itself. For the Brand on an
+     * open request it also checks that the exact time is still free (a
+     * taken one answers slot_taken) and `services` names what can be booked
+     * then. Either person may ask. Server mode only.
+     * @param {{conversationId: string, requestId: string}} input
+     */
+    async function check(input) {
+      const conversationId = conversationIdOf(input && input.conversationId)
+      if (!conversationId) return invalid('conversationId')
+      const requestId = requestIdOf(input && input.requestId)
+      if (!requestId) return invalid('requestId')
+      if (mode === 'client') return failure('backend_not_connected')
+      return post('check', { conversation_id: conversationId, request_id: requestId })
+    }
+
+    /**
+     * Save this browser's timezone for the signed-in member, so JP's backend
+     * can write the Brand's time on the next card. Server mode only.
+     * @param {string} [timezone] an IANA name; the browser's own by default
+     */
+    async function saveTimezone(timezone) {
+      const zone = timeZoneOf(timezone === undefined ? browserTimeZone() : timezone)
+      if (!zone) return invalid('timezone')
+      if (mode === 'client') return failure('backend_not_connected')
+      const answer = await exchange('set_timezone', { timezone: zone })
+      return answer.error || { ok: true, mode, timezone: zone }
+    }
+
+    function browserTimeZone() {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone
+      } catch (error) {
+        return ''
+      }
+    }
+
+    /**
      * Read the call request cards in the conversation's latest 30 messages,
      * newest first, through the TalkJS session. Read only, either mode.
      * @param {{conversationId: string}} input
@@ -893,7 +959,7 @@
       })
     }
 
-    return Object.freeze({ mode, send, change, cancel, decline, book, listCards })
+    return Object.freeze({ mode, send, change, cancel, decline, book, check, saveTimezone, listCards })
   }
 
   const api = Object.freeze({

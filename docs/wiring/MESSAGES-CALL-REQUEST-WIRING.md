@@ -22,27 +22,19 @@ Read with it:
 - [`v3/call-request-ai-contract.md`](../../v3/call-request-ai-contract.md):
   the read-time request and response.
 
-## Status on 2026-12-21
+## Status on 2026-12-24
 
-- US-001 to US-007 are built.
-- On `main`, and so on staging: the staging check (US-001), the adapter in
-  client mode (US-002), the read-time endpoint docs and checks (US-003), the
-  Starter's row (US-004) and the card in the theme (US-005). PRs #1217,
-  #1218, #1219, #1220, #1221, #1231 and #1232, all merged.
-- Not merged, and stacked:
-  - US-006, the Brand's card buttons: PR #1236, branch
-    `feature/messages-call-request`, into `main`.
-  - US-007, the PostHog events: PR #1237, branch
-    `feature/messages-call-request-posthog`, on top of #1236. See
-    [PostHog events](#posthog-events).
-  - The 24-hour booking notice rule in the front end: branch
-    `feature/messages-call-request-24h-notice`, on top of this guide's
-    PR #1238. Until it merges, staging closes booking 2 hours before the
-    call.
-- Until #1236 merges and `@main` is purged, Book this call and Decline do
-  nothing on a normal staging visit: TalkJS drops a card action that no
-  script handles. The staging checker runs them with `--local-code`.
-- The adapter is in client mode. JP's six endpoints do not exist yet.
+- US-001 to US-007 are built, merged to `main` and running on staging: the
+  staging check, the adapter, the AI time reading, the Starter's row, the card
+  in the theme with every state JP's backend sets, the Brand's card buttons and
+  Join, the PostHog events, and the 24-hour booking notice.
+- The adapter is in client mode. JP's endpoints are in Xano since 2026-12-24
+  for test members; the page does not call them until
+  [the switch](#switching-to-server-mode).
+- What the page needs for server mode is built and tested behind that switch:
+  saving the timezone, `check`, booking the card's exact time, and a picker
+  that offers only the Starter's open times. See
+  [What server mode adds](#what-server-mode-adds).
 - Nothing new runs on thestarters.com. The released `messages.js` there
   holds the US-004 loader, and its host gate requests no call request file.
 
@@ -360,15 +352,37 @@ const CALL_REQUEST_MODE = 'client'
 | `cancel` | Starter | Answers `backend_not_connected`, writes nothing | `POST talkjs/call-request/cancel/v3` |
 | `decline` | Brand | Raises the decline event, then answers `backend_not_connected` | Raises the decline event, then `POST talkjs/call-request/decline/v3` unless a listener took it |
 | `book` | Brand | Raises the book event. Calls no endpoint. | The same |
+| `check` | Either | Answers `backend_not_connected` | `POST talkjs/call-request/check/v3` |
+| `saveTimezone` | Either | Answers `backend_not_connected` | `POST member/set_timezone/v3` |
 | `listCards` | Either | Reads the cards in the latest 30 messages through TalkJS | The same |
 
 In server mode the endpoints are `XANO_API_BASE` +
-`/talkjs/call-request/<action>/v3`, with `XANO_API_BASE` =
+`/talkjs/call-request/<action>/v3` (`/member/set_timezone/v3` for the
+timezone), with `XANO_API_BASE` =
 `https://x08a-5ko8-jj1r.n7c.xano.io/api:tCpV3oqd` (the TalkJS API group that
 holds `talkjs/user-token/v3` and `talkjs/conversation/v3`). Each call is a
 JSON `POST` with the member's Xano bearer, a 15 second timeout, and one retry
 with a fresh bearer on 401. Request and response shapes:
 [Endpoints JP built](MESSAGES-CALL-REQUEST-CONTRACT.md#endpoints-jp-built).
+
+### What server mode adds
+
+None of this runs in client mode: no request, and the page looks as it does
+today.
+
+| What | When | How |
+| --- | --- | --- |
+| Save the timezone | Each time `/messages` opens, for a Brand or a Starter | `saveTimezone()` sends the browser's own zone. Nothing waits for it, and a failure shows nothing. |
+| Ask before booking | The Brand presses Book this call | `check()` first. A time that is taken, already booked or closed shows a note and opens nothing. The card itself is edited by JP's backend. |
+| Book the exact time | `check` says the card is open | The site's own booking window opens with one time in it, already picked: the start time the backend holds, never the one in the card, which anyone in the chat can forge. Only the call types in `services` are offered; the end comes from each one's `duration`. Details, payment and the booking request (`brand/booking/request/v3`) are the existing ones. |
+| Refresh the card | The booking window shows its success step | `check()` once, so the card shows Booked at once. |
+| Offer open times | The Starter opens the picker, or changes the date in it | The time field becomes a list of the Starter's open times that day, 24 hours or more ahead, from `scheduler/get_availability/v3` (which a Starter may read for their own calendar). With a Free Call and a Paid Call, the longer one's times count, as in `send`. When they cannot be read, the plain time field stays and `send` still refuses a bad time. |
+
+The exact time goes through `openFor(conversationId, { startUtc, services,
+onBooked })` in `v3/messages-calls.js`. The page's own Schedule a call button
+never passes one, so it is unchanged. The booking files
+(`free-call-booking.js`, `paid-call-brand-payment.js`) are unchanged too: they
+already take a calendar with given times.
 
 ### Browser events
 
@@ -407,8 +421,9 @@ that names no conversation or two different ones (`invalid`).
   nothing else: the Schedule a call chooser stays shut and no note shows.
   JP's flow then shows its own booking step. When no listener takes it, the
   existing chooser from `v3/messages-calls.js` opens, and the Brand books the
-  usual way. The chooser does not get the card's time; it picks a slot from
-  the Starter's scheduler. JP's flow gets the time from `detail.startUtc`.
+  usual way. In client mode the chooser does not get the card's time; the
+  Brand picks a slot from the Starter's scheduler. In server mode it opens
+  for the card's exact time only. JP's flow gets the time from `detail.startUtc`.
 - **Decline.** A listener that calls `event.preventDefault()` takes the
   decline over, and the adapter calls no endpoint. Without a listener, server
   mode posts to JP's `decline` endpoint. JP needs a decline listener only to
@@ -461,6 +476,8 @@ The card buttons add their own notes:
 | Book, no listener took it, and it still waits for the Starter's availability after 0.4 s | "Checking availability…", without an OK button, until the wait ends |
 | Book, no listener took it, and the chooser cannot open: no bookable call type, no chooser on the page, or no availability answer in 10 s | "Booking couldn’t open for this Starter right now." |
 | Book while the page's own Schedule a call is already opening | "Booking is already opening. Give it a moment." |
+| Server mode: Book on a card whose time was taken | "This time is no longer free." |
+| Server mode: Book on a card that is already booked | "This call is already booked." |
 | Decline pressed | Dialog "Decline this call request?", "This tells the Starter this time doesn’t work for you.", with Keep it and Decline |
 | Join, more than 10 minutes before the call | "Join opens 10 minutes before the call." |
 | Join on a card without a link the page trusts, or whose call is not confirmed | "The call link isn’t available right now." |
@@ -544,10 +561,16 @@ Updated on 2026-12-24, when JP put the backend in Xano.
       server mode.
 - [ ] **Switch on the job that closes old cards.** Until then an open card
       keeps its buttons after it closes.
-- [ ] **Who builds the booking step.** Book must book the card's exact start
+- [ ] **Look at the staging Starter's calendar.** For JP Staging Test,
+      `scheduler/get_availability/v3` answers 403 "Provider configuration
+      contract does not match the canonical service" (2026-12-24), for the
+      Starter and for the Brand. Schedule a call has no times for that
+      Starter, and the picker keeps its plain time field.
+- [x] **Who builds the booking step.** We did, on 2026-12-24, behind the
+      switch. Before it: Book must book the card's exact start
       time. Today it opens the usual chooser, where the Brand can pick any
       time, and a booking at another time leaves the card open.
-- [ ] **The picker's times.** `send` refuses a time that is not one of the
+- [x] **The picker's times.** Built on 2026-12-24, behind the switch. `send` refuses a time that is not one of the
       Starter's booking slots. The picker lets the Starter type any time. It
       needs the slots from an endpoint.
 - [ ] **Does the Starter get told when a time is taken?** The Brand's card
@@ -562,7 +585,7 @@ Updated on 2026-12-24, when JP put the backend in Xano.
 
 **Where the Brand's timezone comes from: the Brand's browser, saved at
 sign-in. Decided by JP on 2026-12-22.** JP's `member/set_timezone/v3` exists
-since 2026-12-24; the page does not call it yet. No other stored source holds a
+since 2026-12-24; the page calls it in server mode. No other stored source holds a
 Brand's timezone (checked on 2026-12-15: `user_v3`, `brands_v3`, the legacy
 `brands` table, the booking tables, the Brand's Memberstack fields and TalkJS
 user data). It affects:
@@ -1217,10 +1240,27 @@ The card design with the new "Closed" text, and the states in "What each
 person sees", went onto the TalkJS test app's `the-starters-3-0` on 2026-12-24.
 TalkJS drew all 17 states for both people, from look-alike cards added to the
 card data in the checker's own Chrome only: nothing was sent and no card was
-edited. No real card has these states until the backend sets them. Until the
-page code that answers Join is on `main` too, pressing Join on staging does
-nothing. `talkjs-themes/tools/call-card.test.mjs` checks the "Closed" rule on
-every day of a year.
+edited. No real card has these states until the backend sets them. After the
+page code was merged too, Join worked on staging for both people: a note when
+early, one new tab 5 minutes before the call.
+`talkjs-themes/tools/call-card.test.mjs` checks the "Closed" rule on every day
+of a year.
+
+Server mode with stand-in replies, 2026-12-24. A throwaway copy of the checker
+served this code with the switch on, in its own Chrome only, on the staging
+page. Chrome answered the call request, timezone and booking endpoints itself,
+so none of them got a request and nothing was sent or booked. The booking
+window was the real one:
+
+| What | Result |
+| --- | --- |
+| Opening Messages, Brand and Starter | One timezone save each |
+| Book this call on the open card | One `check`, then the booking window with the card's time alone, already picked |
+| Through to the end with a Free Call | The booking request held the card's exact start, 30 minutes, and the Free Call's config; the success step showed; one more `check` followed |
+| The Starter's picker | With stand-in open times: a list with the request's time picked, and "You have no open times that day. Pick another date." on a Sunday. With the real read, which answers 403 for this Starter: the plain time field |
+
+Not checked: JP's endpoints themselves, and a Paid Call on staging (this
+Starter has only a Free Call on). Unit tests cover Paid.
 
 ## Hand-off contract and adapter
 
