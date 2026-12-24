@@ -453,10 +453,12 @@ The card buttons add their own notes:
 | When | Note or dialog |
 | --- | --- |
 | Book or Decline on a card that is not open | "This call request is no longer open." Nothing else happens. |
-| Book, no listener took it, and the chooser cannot open (no bookable call type, or no chooser on the page). Right after a chat opens, Book first waits for that chat's availability | "Booking couldn’t open for this Starter right now." |
+| Book, no listener took it, and it still waits for the Starter's availability after 0.4 s | "Checking availability…", without an OK button, until the wait ends |
+| Book, no listener took it, and the chooser cannot open: no bookable call type, no chooser on the page, or no availability answer in 10 s | "Booking couldn’t open for this Starter right now." |
+| Book while the page's own Schedule a call is already opening | "Booking is already opening. Give it a moment." |
 | Decline pressed | Dialog "Decline this call request?", "This tells the Starter this time doesn’t work for you.", with Keep it and Decline |
 
-Notes show for 12 seconds near the top of the chat, with an OK button. In
+The other notes show for 12 seconds near the top of the chat, with an OK button. In
 the Starter's picker, the line "Booking closes 24 hours before the call." shows
 only in client mode, where the page sets that rule (`CLIENT_CLOSE_HOURS` in the
 adapter).
@@ -1171,6 +1173,7 @@ declined):
 | US-006 review: `--canary-only`, then `--local-code --card-buttons` (review fixes: conversation ids that disagree are refused, the decline dialog takes the focus, the decline-listener guard) | 3 passed; then 23 passed, 4 failed, the same 4 lines. e2e 3 passed live with the review's `fromMessageAction`, so TalkJS's real event names one conversation. Nothing booked, paid, sent or declined. |
 | 2026-12-22, one owner-approved `--send-test-card` from JP's bookable staging Starter, then `--local-code --card-buttons` with that Starter's session | 27 passed, 1 failed. **e2e 1 passed live:** Book opened the chooser, which was closed again with nothing booked. **Early Book passed live.** e2e 2 passed. The one failure is e2e 3, `not decided`: this new chat has no closed card. It passed the same day with the first test Starter's chat. |
 | Control for early Book: the same checker on the code before the fix (`10b4c8c2`) | Early Book failed with "Booking couldn’t open for this Starter right now." while availability was still loading, the bug JP reported. |
+| 2026-12-24, `--local-code --card-buttons` with the recheck limit (JP's Starter), two runs | **Stuck Book passed live in both:** with the recheck's read held, "Checking availability…" showed, Book gave up with "Booking couldn’t open for this Starter right now.", the late answer opened nothing, and the next press opened the chooser. Early Book and e2e 2 passed in both. e2e 3: `not decided`, no closed card in this chat. e2e 1 passed in the second run. In the first, TalkJS raised no action for the checker's first press, right after the card was drawn, so it never reached the card buttons; the later presses in that run did. |
 
 US-007, 2026-12-21 (this branch, `--local-code`; the checker's recorder
 kept every `call_request_*` capture in its own Chrome, so nothing reached
@@ -1906,7 +1909,7 @@ the events and the adapter are in the
 
 | Press | What happens |
 | --- | --- |
-| Book this call, open card | The adapter raises `starters:call-request-book` with `requestId`, `startUtc`, `callTypes`, `conversationId`, `messageId` and `mode`. A listener that calls `preventDefault()` takes the booking over and nothing else happens. Otherwise the existing Schedule a call chooser from `v3/messages-calls.js` opens. If it cannot open (no bookable call type, or no chooser on the page), a note says "Booking couldn’t open for this Starter right now." |
+| Book this call, open card | The adapter raises `starters:call-request-book` with `requestId`, `startUtc`, `callTypes`, `conversationId`, `messageId` and `mode`. A listener that calls `preventDefault()` takes the booking over and nothing else happens. Otherwise the existing Schedule a call chooser from `v3/messages-calls.js` opens. If it cannot open (no bookable call type, no chooser on the page, or no availability answer in 10 s), a note says "Booking couldn’t open for this Starter right now." |
 | Decline, open card | A dialog asks "Decline this call request?" ("This tells the Starter this time doesn’t work for you.") with Keep it and Decline. Keep it takes the focus (the press came from inside the TalkJS frame, which would otherwise keep the keyboard), and the focus goes back to the chat when the dialog closes. Keep it, the x, the scrim and Escape close it. Decline calls `adapter.decline` once, which raises `starters:call-request-decline`. In client mode it then answers `backend_not_connected` and a note says "This goes live when the booking backend is connected."; nothing is written. In server mode it posts to JP's decline endpoint. |
 | Either button, card not open | A note says "This call request is no longer open." and nothing else happens: no event, no chooser, no dialog. Not open means a status other than `open`, or `closesUtc` at or before now (the theme cannot read the clock, so a card past its close time still shows the buttons). |
 | Either button, Starter | The adapter answers `not_allowed` (a card forged by a Brand shows the Brand's buttons to the Starter). Nothing shows. |
@@ -1981,14 +1984,24 @@ page's own Schedule a call button still calls `open()`. `openFor()` answers:
 | Answer | When | What the Brand sees |
 | --- | --- | --- |
 | `opened` | The card's chat is the selected one and the Starter is bookable | The chooser |
-| `unavailable` | The Starter takes no calls, the availability read failed, or no answer came in 10 s | "Booking couldn’t open for this Starter right now." |
-| `other_chat` | Another chat is selected, or got selected during the wait | Nothing |
-| `busy` | The chooser is already opening | Nothing more |
+| `unavailable` | The Starter takes no calls, the availability read failed, or no answer came in 10 s, for the chat's first answer or for the recheck before opening | "Booking couldn’t open for this Starter right now." |
+| `other_chat` | Another chat is selected, or got selected during the wait | Nothing: the Brand has left this card's chat |
+| `busy` | The chooser is already opening, from the page's own button | "Booking is already opening. Give it a moment." |
 
 Right after a chat opens, its availability is still loading. `openFor()`
 waits for that answer, so an early press opens the chooser a moment later
 and no longer shows the "couldn’t open" note for a bookable Starter (JP's
 review of #1236, 2026-12-22).
+
+Before it opens, the availability is read once more. That recheck has its
+own 10 s, so a hung request ends in the note instead of leaving Book dead on
+every card (JP's review of #1236, 2026-12-23). What the page shows stays as it
+is, a late answer is dropped, and the next press checks again. Selecting
+another chat ends the wait at once; when TalkJS selects the same chat again,
+`openFor()` waits for the new answer and carries on. A press still waiting
+after 0.4 s shows "Checking availability…" until it ends. The page's own
+Schedule a call button, which thestarters.com uses too, passes no limit and
+works as before.
 
 **The card's time is not passed.** `openFor()` takes no time, and the Free and
 Paid booking controllers it starts (`v3/free-call-booking.js`,
@@ -2069,9 +2082,14 @@ the inbox mounts:
    for real even in client mode. A decline taken over by a listener fails.
 7. **Early Book** (JP's review of #1236): opens the chat again and holds the
    page's availability read (`profile/starter/calls/v3`, a GET) through
-   DevTools, clicks Book this call, and checks that no note or chooser shows
-   yet. Then it lets the read through, checks the chooser opens, and closes
-   it.
+   DevTools, clicks Book this call, and checks that only "Checking
+   availability…" shows, and no chooser. Then it lets the read through,
+   checks the chooser opens, and closes it.
+8. **Stuck Book** (JP's review of #1236): in the same chat it clicks Book
+   this call again with the recheck's read held for good, and checks that
+   Book gives up with the "couldn’t open" note. Then it lets the read
+   through, checks the late answer opens nothing, clicks Book once more,
+   checks the chooser opens, and closes it.
 
 **The card it needs.** e2e 1 and 2 need one open call request card from the
 test Starter in the shared test conversation, with `closesUtc` at least 10

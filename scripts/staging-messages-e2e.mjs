@@ -232,6 +232,9 @@ const CHOOSER_CLOSE_TRIES = 4;
 // v3/messages-calls.js makes for the selected chat) until after the press.
 export const AVAILABILITY_READ_URL = 'https://x08a-5ko8-jj1r.n7c.xano.io/api:KZf7nFnk/profile/starter/calls/v3';
 const EARLY_BOOK_WAIT_MS = 1500;
+// The stuck Book check keeps that read held for good: Book gives up after
+// 10 s (ANSWER_MS in v3/messages-calls.js), so the note is due before this.
+const STUCK_BOOK_WAIT_MS = 15000;
 const CARD_BUTTONS_EXTRA_MS = 2 * 60 * 1000;
 
 // --theme <name> (with --local-code, US-005): the served v3/messages.js gets
@@ -415,6 +418,7 @@ export const CHECKS = Object.freeze({
   cardButtonsBookEvent: 'brand: Book this call raises the book event with the card\'s requestId',
   cardButtonsChooser: 'brand: Book this call opens the Schedule a call chooser (closed again, nothing booked)',
   cardButtonsEarlyBook: 'brand: Book this call pressed while availability is still loading waits, then opens the chooser (closed again, nothing booked)',
+  cardButtonsStuckBook: 'brand: Book this call whose availability recheck hangs gives up with a note, and the next press opens the chooser (closed again, nothing booked)',
   cardButtonsDecline: 'brand: Decline asks first, then calls adapter.decline (client mode writes nothing)',
   // US-007: PostHog captures, recorded in the page and never sent.
   rowShownEvent: 'starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys and values only',
@@ -577,7 +581,7 @@ const SCREENSHOT_MODES = Object.freeze(['full', 'call-request-row', 'card-button
 // What a screenshot shows: the chat pane after a role's checks, or (with
 // --card-buttons) the Brand's pane while a card note or the Decline dialog
 // is up.
-export const SCREENSHOT_MOMENTS = Object.freeze(['chat', 'not-open-note', 'book-note', 'decline-confirm', 'decline-note']);
+export const SCREENSHOT_MOMENTS = Object.freeze(['chat', 'not-open-note', 'book-note', 'book-checking', 'decline-confirm', 'decline-note']);
 // Flags that take a value (`--flag <value>` or `--flag=<value>`). The value is
 // never echoed in an error: it may be something typed by mistake.
 const VALUE_FLAGS = Object.freeze({ '--theme': 'theme', '--screenshot': 'screenshot', '--screenshot-height': 'screenshotHeight' });
@@ -2021,8 +2025,29 @@ export function evaluateCardButtonsEarlyBook(before, waiting, after, closed) {
   if (!waiting || !waiting.snapshot || !(waiting.snapshot.counts && waiting.snapshot.counts.book > before.snapshot.counts.book)) return fail(name, 'the press did not reach the card buttons');
   if (waiting.snapshot.note) return fail(name, `a note showed while availability was still loading: ${waiting.snapshot.note}`);
   if (chooserOpenIn(waiting)) return fail(name, 'the chooser opened before availability had loaded');
+  if (!waiting.snapshot.checking) return fail(name, 'the press looked dead: no "Checking availability" while it waited');
   const opened = evaluateCardButtonsChooser(after, closed);
   return opened.ok ? pass(name) : fail(name, opened.reason);
+}
+
+// Book pressed with the recheck held for good (JP's review of #1236,
+// 2026-12-23). `waiting` is read while it waits, `gaveUp` once a note shows,
+// `late` after the held read got through, and `after` once the second press
+// answered.
+export function evaluateCardButtonsStuckBook({ before, waiting, gaveUp, late, after, closed } = {}) {
+  const name = CHECKS.cardButtonsStuckBook;
+  const presses = (value) => (value && value.snapshot && value.snapshot.counts ? value.snapshot.counts.book : 0);
+  if (!before || !before.snapshot) return fail(name, 'the card buttons could not be read before the press');
+  if (!waiting || presses(waiting) <= presses(before)) return fail(name, 'the press did not reach the card buttons');
+  if (!waiting.snapshot.checking) return fail(name, 'the press looked dead: no "Checking availability" while it waited');
+  if (chooserOpenIn(waiting)) return fail(name, 'the chooser opened before the recheck had answered');
+  const last = gaveUp && gaveUp.snapshot && gaveUp.snapshot.last;
+  if (!last || last.action !== 'book' || last.chooser !== 'unavailable' || !gaveUp.snapshot.note) return fail(name, 'Book never gave up on the hung recheck');
+  if (gaveUp.snapshot.checking) return fail(name, '"Checking availability" stayed after Book gave up');
+  if (!late || chooserOpenIn(late)) return fail(name, 'the late answer opened the chooser by itself');
+  if (!after || presses(after) <= presses(waiting)) return fail(name, 'the next press did nothing');
+  const opened = evaluateCardButtonsChooser(after, closed);
+  return opened.ok ? pass(name) : fail(name, `the next press: ${opened.reason}`);
 }
 
 // e2e 2 in client mode: the dialog asked first, the confirm reached the
@@ -4718,7 +4743,7 @@ async function runCardButtonSteps(cdp, page, selectedId, instrumentation, report
 // Opens the chat again with its availability read held, presses Book on the
 // open card, checks nothing shows yet, lets the read through, and checks the
 // chooser opens. Closes the chooser; never presses anything inside it.
-async function runEarlyBook(cdp, page, target, selectedId, instrumentation, report) {
+async function runEarlyBook(cdp, page, target, selectedId, instrumentation, report, shots = null) {
   const name = CHECKS.cardButtonsEarlyBook;
   const hold = await holdAvailability(cdp, page, instrumentation);
   try {
@@ -4745,7 +4770,40 @@ async function runEarlyBook(cdp, page, target, selectedId, instrumentation, repo
       (value) => Boolean(value && value.snapshot && value.snapshot.last && value.snapshot.last.action === 'book' && value.snapshot.last.chooser),
       { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 200 });
     const closed = await closeChooser(cdp, page);
-    return report(withWait(evaluateCardButtonsEarlyBook(before, waiting, after.value, closed), after.timedOut));
+    report(withWait(evaluateCardButtonsEarlyBook(before, waiting, after.value, closed), after.timedOut));
+    return await runStuckBook(cdp, page, chat, decision.bookable.domIndex, instrumentation, report, shots);
+  } finally {
+    await hold.release();
+  }
+}
+
+// Presses Book in the same chat, now loaded, with the recheck's read held
+// for good: Book must give up with a note. Then lets the read through,
+// checks the late answer opens nothing, and presses Book again, which must
+// open the chooser. Closes it; never presses anything inside it.
+async function runStuckBook(cdp, page, chat, domIndex, instrumentation, report, shots = null) {
+  const name = CHECKS.cardButtonsStuckBook;
+  const poll = (done, timeoutMs) => pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS], done, { timeoutMs, pollMs: 200 });
+  const hold = await holdAvailability(cdp, page, instrumentation);
+  try {
+    const before = await readCardButtons(cdp, page);
+    const first = await pressCard(cdp, chat, 'book', domIndex);
+    if (!first || first.ok !== true) return report(fail(name, 'the card\'s Book this call could not be pressed'));
+    await sleep(EARLY_BOOK_WAIT_MS);
+    const waiting = await readCardButtons(cdp, page);
+    if (!hold.held.length) return report(fail(name, 'not decided: Book made no availability read to hold'));
+    if (shots && waiting && waiting.snapshot && waiting.snapshot.checking) {
+      report(evaluateMomentScreenshot('book-checking', await saveChatPaneScreenshot(cdp, page, 'brand', shots.dir, null, 'book-checking')));
+    }
+    const gaveUp = await poll((value) => Boolean(value && value.snapshot && value.snapshot.note), STUCK_BOOK_WAIT_MS);
+    await hold.release();
+    await sleep(EARLY_BOOK_WAIT_MS);
+    const late = await readCardButtons(cdp, page);
+    const second = await pressCard(cdp, chat, 'book', domIndex);
+    if (!second || second.ok !== true) return report(fail(name, 'the card\'s Book this call could not be pressed again'));
+    const after = await poll((value) => chooserOpenIn(value), CARD_BUTTONS_WAIT_MS);
+    const closed = await closeChooser(cdp, page);
+    return report(evaluateCardButtonsStuckBook({ before, waiting, gaveUp: gaveUp.value, late, after: after.value, closed }));
   } finally {
     await hold.release();
   }
@@ -4775,7 +4833,7 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       pending.add(CHECKS.brandNoRow);
       pending.add(CHECKS.brandNoReadTime);
     }
-    if (buttons && role === 'brand') for (const name of [...CARD_BUTTONS_CHECKS, CHECKS.cardButtonsEarlyBook, ...CARD_BUTTON_EVENT_CHECKS]) pending.add(name);
+    if (buttons && role === 'brand') for (const name of [...CARD_BUTTONS_CHECKS, CHECKS.cardButtonsEarlyBook, CHECKS.cardButtonsStuckBook, ...CARD_BUTTON_EVENT_CHECKS]) pending.add(name);
     if (card && role === 'starter') pending.add(CHECKS.testCardSent);
     if (card) pending.add(CHECKS.testCardShows(role));
     if (readTime && role === 'starter') {
@@ -4869,7 +4927,8 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
         if (!outcome.selectedId) failRest(role, 'not run: the shared conversation was not selected');
         else {
           await runCardButtons(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role), screenshot);
-          await runEarlyBook(browser.cdp, page, target, outcome.selectedId, instrumentation, reportFor(role));
+          await runEarlyBook(browser.cdp, page, target, outcome.selectedId, instrumentation, reportFor(role), screenshot);
+          if (roles[role].pending.has(CHECKS.cardButtonsStuckBook)) reportFor(role)(fail(CHECKS.cardButtonsStuckBook, 'not run: the early Book check stopped before it'));
         }
       }
       // Last, after every check for this role, so the capture cannot disturb one.
