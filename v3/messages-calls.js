@@ -13,8 +13,17 @@
       ['pln_free-plan-f6kn0dxz', 'pln_new-paid-plan-463h04ph', 'pln_dorxata-test-brand-plan-777r02pa'].includes(id))
   }
 
-  // How long a call request card's Book waits for the chat's availability.
+  // How long a call request card's Book waits for the chat's availability,
+  // and then for the recheck before the chooser opens.
   const ANSWER_MS = 10000
+  const LATE = {}
+
+  // `over` resolves to LATE once ANSWER_MS has passed.
+  function timeLimit() {
+    let timer = null
+    const over = new Promise(resolve => { timer = global.setTimeout(() => resolve(LATE), ANSWER_MS) })
+    return { over, stop() { global.clearTimeout(timer) } }
+  }
 
   function conversationIdOf(event) {
     const conversation = event && event.conversation
@@ -41,23 +50,27 @@
     let generation = 0
     let current = null
     let opening = false
-    // The selected chat, and the wait for its availability answer. Only
-    // openFor() reads these; select() and open() decide nothing from them.
+    // The selected chat, the wait for its availability answer, and the end
+    // of this selection. Only openFor() reads these; select() and open()
+    // decide nothing from them.
     let selectedId = ''
     let answering = null
-    let answered = () => {}
+    let leave = () => {}
+    let left = new Promise(resolve => { leave = resolve })
     async function select(event) {
       const own = ++generation
       current = null
       opening = false
       selectedId = conversationIdOf(event)
-      // Whoever waited on the previous chat looks again.
+      // Whoever waited on the previous selection looks again.
       answering = null
-      answered()
+      leave()
+      left = new Promise(resolve => { leave = resolve })
       options.clear()
       if (!isBrand(options.member)) return
       const target = selection(event, options.member.id)
       if (!target) return
+      let answered
       answering = new Promise(resolve => { answered = resolve })
       try {
         const result = await options.discover(target)
@@ -71,21 +84,28 @@
       } catch (error) {
         if (own === generation && options.warn) options.warn(error)
       } finally {
-        if (own === generation) {
-          answering = null
-          answered()
-        }
+        if (own === generation) answering = null
+        answered()
       }
     }
-    async function open() {
+    // `limit` ends the recheck early: it resolves to LATE when the time is
+    // up. The page's own Schedule a call button passes none.
+    async function enter(limit) {
       if (!current || opening || !isBrand(options.member)) return false
       opening = true
       const own = generation
       const target = current
       try {
         // Recheck on entry: cached eligibility must never admit a disabled call.
-        const result = await options.discover(target)
+        const recheck = options.discover(target)
+        const result = await (limit ? Promise.race([recheck, limit]) : recheck)
         if (own !== generation) return false
+        if (result === LATE) {
+          // Unknown, not unavailable: what the page shows stays as it is, a
+          // late answer is dropped, and the next press checks again.
+          if (options.warn) options.warn()
+          return false
+        }
         if (!result || !result.configs.length) {
           current = null
           options.clear()
@@ -107,28 +127,36 @@
     }
     // A call request card names its own chat. Right after a chat opens its
     // availability is still loading, so this waits for that answer instead of
-    // failing, and opens only while the card's chat is the selected one.
+    // failing, and opens only while the card's chat is the selected one. When
+    // TalkJS selects the same chat again on the way, it looks again. No wait
+    // here is open-ended, so a hung request never leaves Book dead.
     // Answers 'opened', 'unavailable', 'other_chat' or 'busy' (already opening).
     async function openFor(conversationId) {
       const id = conversationId ? String(conversationId) : ''
-      let timer = null
-      let late = false
-      const deadline = new Promise(resolve => {
-        timer = global.setTimeout(() => { late = true; resolve() }, ANSWER_MS)
-      })
+      const wait = timeLimit()
       try {
-        while (id && selectedId === id && answering && !late) await Promise.race([answering, deadline])
+        while (id && selectedId === id) {
+          if (answering) {
+            if (await Promise.race([answering, left, wait.over]) === LATE) return 'unavailable'
+            continue
+          }
+          if (opening) return 'busy'
+          if (!current) return 'unavailable'
+          const own = generation
+          const recheck = timeLimit()
+          try {
+            if (await enter(Promise.race([left, recheck.over])) === true) return 'opened'
+          } finally {
+            recheck.stop()
+          }
+          if (own === generation) return 'unavailable'
+        }
+        return 'other_chat'
       } finally {
-        global.clearTimeout(timer)
+        wait.stop()
       }
-      if (!id || selectedId !== id) return 'other_chat'
-      if (opening) return 'busy'
-      if (!current) return 'unavailable'
-      const own = generation
-      if (await open() === true) return 'opened'
-      return own === generation ? 'unavailable' : 'other_chat'
     }
-    return { select, open, openFor }
+    return { select, open: () => enter(), openFor }
   }
 
   const loads = new Map()
