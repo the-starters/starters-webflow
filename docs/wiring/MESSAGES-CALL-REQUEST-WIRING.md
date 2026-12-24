@@ -449,10 +449,12 @@ The card buttons add their own notes:
 | When | Note or dialog |
 | --- | --- |
 | Book or Decline on a card that is not open | "This call request is no longer open." Nothing else happens. |
-| Book, no listener took it, and the chooser cannot open (no bookable call type, or no chooser on the page). Right after a chat opens, Book first waits for that chat's availability | "Booking couldn’t open for this Starter right now." |
+| Book, no listener took it, and it still waits for the Starter's availability after 0.4 s | "Checking availability…", without an OK button, until the wait ends |
+| Book, no listener took it, and the chooser cannot open: no bookable call type, no chooser on the page, or no availability answer in 10 s | "Booking couldn’t open for this Starter right now." |
+| Book while the page's own Schedule a call is already opening | "Booking is already opening. Give it a moment." |
 | Decline pressed | Dialog "Decline this call request?", "This tells the Starter this time doesn’t work for you.", with Keep it and Decline |
 
-Notes show for 12 seconds near the top of the chat, with an OK button. In
+The other notes show for 12 seconds near the top of the chat, with an OK button. In
 the Starter's picker, the line "Booking closes 2 hours before the call." shows
 only in client mode, where the page sets that rule.
 
@@ -1886,7 +1888,7 @@ the events and the adapter are in the
 
 | Press | What happens |
 | --- | --- |
-| Book this call, open card | The adapter raises `starters:call-request-book` with `requestId`, `startUtc`, `callTypes`, `conversationId`, `messageId` and `mode`. A listener that calls `preventDefault()` takes the booking over and nothing else happens. Otherwise the existing Schedule a call chooser from `v3/messages-calls.js` opens. If it cannot open (no bookable call type, or no chooser on the page), a note says "Booking couldn’t open for this Starter right now." |
+| Book this call, open card | The adapter raises `starters:call-request-book` with `requestId`, `startUtc`, `callTypes`, `conversationId`, `messageId` and `mode`. A listener that calls `preventDefault()` takes the booking over and nothing else happens. Otherwise the existing Schedule a call chooser from `v3/messages-calls.js` opens. If it cannot open (no bookable call type, no chooser on the page, or no availability answer in 10 s), a note says "Booking couldn’t open for this Starter right now." |
 | Decline, open card | A dialog asks "Decline this call request?" ("This tells the Starter this time doesn’t work for you.") with Keep it and Decline. Keep it takes the focus (the press came from inside the TalkJS frame, which would otherwise keep the keyboard), and the focus goes back to the chat when the dialog closes. Keep it, the x, the scrim and Escape close it. Decline calls `adapter.decline` once, which raises `starters:call-request-decline`. In client mode it then answers `backend_not_connected` and a note says "This goes live when the booking backend is connected."; nothing is written. In server mode it posts to JP's decline endpoint. |
 | Either button, card not open | A note says "This call request is no longer open." and nothing else happens: no event, no chooser, no dialog. Not open means a status other than `open`, or `closesUtc` at or before now (the theme cannot read the clock, so a card past its close time still shows the buttons). |
 | Either button, Starter | The adapter answers `not_allowed` (a card forged by a Brand shows the Brand's buttons to the Starter). Nothing shows. |
