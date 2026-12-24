@@ -1621,7 +1621,10 @@ members' own messages: system messages and `call_request` cards do not count.
   dismissed, or the open request's own time. A time less than 24 hours away
   still shows; sending it answers `too_soon` in the picker.
 - **Open request.** The newest card this Starter sent that is `open` and
-  still bookable (`closesUtc` ahead), or the request just sent from this page.
+  still bookable (`closesUtc` ahead), or the request just sent from this page
+  until its card shows up in the chat. When a card of theirs gets any other
+  status (also one this page does not know yet, such as `slot_taken`), the
+  row leaves Request sent at once, the same as after a reload.
   The row shows Request sent for it (E), unless the chat moved on: when the
   message that settled the suggestion (the AI's quote matched to a message,
   or else the newest message at the read) is newer than the card and names a
