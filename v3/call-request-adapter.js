@@ -68,9 +68,10 @@
     'type', 'requestId', 'status', 'startUtc', 'closesUtc', 'starterTz', 'brandTz', 'callTypes', 'callType',
   ])
 
-  // Staging only. In server mode JP's backend owns the booking notice rule and
-  // writes closesUtc itself.
-  const CLIENT_CLOSE_HOURS = 2
+  // The booking notice rule: a call is booked at least 24 hours before it
+  // starts (JP, 2026-12-22). Client mode, so staging only, applies it here. In
+  // server mode JP's backend owns the rule and writes closesUtc itself.
+  const CLIENT_CLOSE_HOURS = 24
   const HOUR_MS = 3600 * 1000
   const REQUEST_TIMEOUT_MS = 15000
   const READ_TIMEOUT_MS = 8000

@@ -184,7 +184,7 @@ function card(extra) {
     requestId: 'req_c1',
     status: 'open',
     startUtc: START,
-    closesUtc: new Date(Date.parse(START) - 2 * 3600 * 1000).toISOString(),
+    closesUtc: new Date(Date.parse(START) - 24 * 3600 * 1000).toISOString(),
     starterTz: 'Europe/Berlin',
     brandTz: 'America/New_York',
     callTypes: 'free,paid',

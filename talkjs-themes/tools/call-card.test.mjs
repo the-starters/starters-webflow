@@ -84,7 +84,44 @@ test('the Figma copy for each state is in the card', () => {
     'Call request · Declined', 'Call request · Closed', '· your time', 'Video call · link sent when booked',
     'Free Call · 30 min · Video call', 'Book by {{ crBookBy }}', 'Closes {{ crBookBy }}', 'Waiting for {{ crName }} to book',
     '{{ crName }} sent a new time below.', '{{ crName }} cancelled this request.', '{{ crName }} declined this time.',
-    'Booking closed 2 hours before the call. Ask {{ crName }} for a new time.',
-    "Booking closed 2 hours before the call. {{ crName }} didn't book.",
+    'Booking closed 24 hours before the call. Ask {{ crName }} for a new time.',
+    "Booking closed 24 hours before the call. {{ crName }} didn't book.",
+    'Booking closed before the call. Ask {{ crName }} for a new time.',
+    "Booking closed before the call. {{ crName }} didn't book.",
   ]) assert.ok(TEMPLATE.includes(text), text);
+});
+
+test('the Closed copy says 24 hours only for a card that closed exactly 24 hours before the call', () => {
+  // The number shows only behind crFullDay, and the lines without it follow.
+  const closed = [...TEMPLATE.matchAll(/<span t:else-if="\{\{ (crStatus == 'expired'[^}]*) \}\}" class="call-note small">([^<]*)</g)]
+    .map((match) => [match[1], /24 hours/.test(match[2])]);
+  assert.deepEqual(closed, [
+    ["crStatus == 'expired' and sender.isMe and crFullDay", true],
+    ["crStatus == 'expired' and sender.isMe", false],
+    ["crStatus == 'expired' and crFullDay", true],
+    ["crStatus == 'expired'", false],
+  ]);
+  assert.ok(TEMPLATE.includes('<t:set crClosesToStart="{{ crClosesWeekday | append: crStartWeekday }}"/>'));
+  assert.ok(TEMPLATE.includes('<t:set crFullDay="{{ crDayBefore and crClosesTime == crTimeLine }}"/>'));
+
+  // The template's own weekday pairs, run over real dates in the viewer's zone.
+  const rule = /<t:set crDayBefore="\{\{ ([^}]*) \}\}"\/>/.exec(TEMPLATE)[1];
+  const pairs = rule.split(' or ').map((part) => /^crClosesToStart == '([A-Za-z]{6})'$/.exec(part)[1]);
+  assert.equal(new Set(pairs).size, 7);
+  const hour = 3600 * 1000;
+  const says24 = (startMs, hoursBefore, timeZone) => {
+    const weekday = (ms) => new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' }).format(ms);
+    const clock = (ms) => new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', minute: '2-digit' }).format(ms);
+    const closesMs = startMs - hoursBefore * hour;
+    return pairs.includes(weekday(closesMs) + weekday(startMs)) && clock(closesMs) === clock(startMs);
+  };
+  // Every day of a year, so every month's end, in a zone without clock changes.
+  for (let day = 0; day < 366; day += 1) {
+    const start = Date.parse('2026-12-17T13:00:00.000Z') + day * 24 * hour;
+    assert.equal(says24(start, 24, 'Asia/Dubai'), true, new Date(start).toISOString());
+    for (const other of [2, 12, 23, 25, 48, 72]) assert.equal(says24(start, other, 'Asia/Dubai'), false, `${other} hours`);
+  }
+  // Berlin's clocks go forward on 28 March 2027: the number is left out, never wrong.
+  assert.equal(says24(Date.parse('2027-03-28T13:00:00.000Z'), 24, 'Europe/Berlin'), false);
+  assert.equal(says24(Date.parse('2027-03-29T13:00:00.000Z'), 24, 'Europe/Berlin'), true);
 });

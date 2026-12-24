@@ -31,7 +31,7 @@ Install steps and staging checks live in the
 | Starter row, time picker, AI time reading, the card's look (theme), the adapter | This project (front end) |
 | `call_request` table, the six endpoints below, the calendar check, every card edit after the first send, the expiry job | JP |
 | The booking flow from the card: call type choice, payment, the booking itself | JP |
-| The booking notice rule: how close to the call a request can still be booked, and so `closesUtc` and `too_soon` | JP. Not decided in this project. |
+| The booking notice rule: how close to the call a request can still be booked, and so `closesUtc` and `too_soon` | JP. Decided on 2026-12-22: 24 hours. |
 | The AI read-time endpoint (US-003) | This project, outside this contract |
 
 ## The card
@@ -59,7 +59,7 @@ A call request is one TalkJS message in the two-person conversation.
 | `requestId` | Opaque id, 1 to 128 characters from `A-Z a-z 0-9 _ -`. A random UUID in client mode, JP's `call_request` id in server mode. |
 | `status` | `open`, `replaced`, `cancelled`, `declined`, `expired` or `booked`. |
 | `startUtc` | The call start, ISO 8601 in UTC, for example `2026-12-18T09:00:00.000Z`. |
-| `closesUtc` | When booking closes, same format. Client mode writes `startUtc` minus 2 hours (decision Q3 from the mockup review). In server mode JP's notice rule sets it. |
+| `closesUtc` | When booking closes, same format. 24 hours before `startUtc`: JP's notice rule (2026-12-22), which replaced the 2 hours from the mockup review (decision Q3). Client mode writes it on staging; in server mode JP's backend does. |
 | `starterTz` | The Starter's IANA timezone, for example `Asia/Manila`. |
 | `brandTz` | The Brand's IANA timezone, for example `America/New_York`. |
 | `callTypes` | The call types the Starter offers, comma-separated in this order: `free`, `paid` or `free,paid`. The Brand picks one when booking (decision Q4). |
@@ -76,7 +76,7 @@ An open card:
   "requestId": "6f1c2d4e-8a9b-4c3d-9e2f-1a2b3c4d5e6f",
   "status": "open",
   "startUtc": "2026-12-18T09:00:00.000Z",
-  "closesUtc": "2026-12-18T07:00:00.000Z",
+  "closesUtc": "2026-12-17T09:00:00.000Z",
   "starterTz": "Asia/Manila",
   "brandTz": "America/New_York",
   "callTypes": "free,paid"
@@ -276,7 +276,7 @@ What it does:
 
 1. Checks the Starter has a calendar connected (`calendar_not_connected`) and
    at least one call type on (`no_call_types`).
-2. Checks the time against JP's notice rule (`too_soon`) and against the
+2. Checks the time against the 24-hour notice rule (`too_soon`) and against the
    Starter's calendar for the longest call type offered (`calendar_clash`,
    decision Q4).
 3. Marks any open request in the conversation `replaced` and edits its card.
@@ -355,7 +355,7 @@ Reasons JP's endpoints return:
 | Reason | HTTP status | When | Text the page shows |
 | --- | --- | --- | --- |
 | `calendar_clash` | 409 | The time clashes with the Starter's calendar | That time clashes with your calendar. Pick another time. |
-| `too_soon` | 422 | The time is inside JP's notice rule, or already past | That time is too soon. Pick a later time. |
+| `too_soon` | 422 | The time is less than 24 hours away (JP's notice rule), or already past | That time is too soon. Pick a later time. |
 | `not_open` | 409 | The request is replaced, cancelled, declined, expired or booked, or its booking closed | This call request is no longer open. |
 | `calendar_not_connected` | 409 | The Starter has no calendar connected | Connect your calendar before you send a call request. |
 | `no_call_types` | 409 | The Starter has no Free Call or Paid Call on | Turn on a Free Call or a Paid Call before you send a call request. |
@@ -378,7 +378,7 @@ Reasons only the adapter returns:
 | `no_session` | Client mode: no active TalkJS session on the page | The chat isn’t ready yet. Try again in a moment. |
 
 Client-side checks also answer `too_soon` (a start time already past, and in
-client mode a start less than 2 hours away) and `invalid` with a `field`.
+client mode a start less than 24 hours away) and `invalid` with a `field`.
 
 ## Browser events
 
@@ -479,16 +479,18 @@ the same file.
 - Writes one thing: a new card with status `open`. It never edits a card, so a
   second send leaves two open cards, and cancel, change and decline write
   nothing.
-- `closesUtc` is `startUtc` minus 2 hours. No calendar check, so it never
+- `closesUtc` is `startUtc` minus 24 hours. No calendar check, so it never
   answers `calendar_clash`, `calendar_not_connected` or `no_call_types`.
 
 ## Left to JP
 
-- The booking notice rule, and so `closesUtc` and `too_soon` in server mode.
-  The mockup review chose "skip the 24-hour rule, close 2 hours before"; the
-  PRD leaves the final call to JP.
-- The booking flow: call type choice, payment, and how a Paid Call booked 2
-  hours before it starts is charged (open in the mockup's `DECISIONS.md`).
+- Building the 24-hour booking notice rule into `send` and `change`
+  (`closesUtc` and `too_soon` in server mode). JP decided it on 2026-12-22.
+  It replaced the mockup review's "skip the 24-hour rule, close 2 hours
+  before".
+- The booking flow: call type choice and payment. The mockup's open question
+  about charging a Paid Call booked 2 hours before it starts no longer comes
+  up: booking closes 24 hours before.
 - The table, where the endpoints live, and when the expiry job runs.
 - The final card text for each status. The texts in
   [Statuses](#statuses) are suggestions from the staging test.

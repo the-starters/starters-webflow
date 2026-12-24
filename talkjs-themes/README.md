@@ -416,12 +416,14 @@ cannot tell).
 | `replaced` | Replaced `11183:1932` | "Call request · Replaced", struck-through date, "{name} sent a new time below." | "You sent a new time below." |
 | `cancelled` | Starter cancelled `11183:1901` | "Call request · Cancelled", "{name} cancelled this request." | "You cancelled this request." |
 | `declined` | Brand declined `11183:1913` | "Call request · Declined", "You declined this time." | "{name} declined this time." |
-| `expired` | Closed: Brand `11183:1960`, Starter F `11182:1971` | "Call request · Closed", "Booking closed 2 hours before the call. Ask {name} for a new time." | "Booking closed 2 hours before the call. {name} didn't book." |
+| `expired` | Closed: Brand `11183:1960`, Starter F `11182:1971` | "Call request · Closed", "Booking closed 24 hours before the call. Ask {name} for a new time." | "Booking closed 24 hours before the call. {name} didn't book." |
 
 Closed cards (`replaced`, `cancelled`, `declined`, `expired`) strike through
-the date and fade the date and time. "2 hours" appears only when the card's
-own `closesUtc` is exactly 2 hours before `startUtc`; otherwise the copy reads
-"Booking closed before the call", because JP's notice rule may differ.
+the date and fade the date and time. "24 hours" is JP's notice rule
+(2026-12-22); Figma draws "2 hours". It appears only when the card's own
+`closesUtc` is at the same clock time on the weekday before `startUtc`;
+otherwise the copy reads "Booking closed before the call", so a card sent under
+the old 2 hours, or across a clock change, never shows a wrong number.
 
 Width follows the frames: the Brand's cards are 300px (Ready to book
 `11183:1807`) and the Starter's are 272px (E `11182:1926`, F `11182:1971`;
