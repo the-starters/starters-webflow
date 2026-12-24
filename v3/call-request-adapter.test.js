@@ -147,8 +147,35 @@ test('parseCard reads a well-formed card and returns callTypes as an array', () 
     brandTz: 'America/New_York',
     callTypes: ['free', 'paid'],
     callType: '',
+    bookingState: '',
+    previousStartUtc: '',
+    joinUrl: '',
+    cancelledBy: '',
   })
   assert.equal(parseCard({ ...OPEN_CUSTOM, status: 'booked', callType: 'paid' }).callType, 'paid')
+})
+
+test('parseCard reads what comes after a booking, and drops a value it cannot trust without losing the card', () => {
+  const booked = { ...OPEN_CUSTOM, status: 'booked', callType: 'free' }
+  for (const bookingState of ['pending', 'confirmed', 'completed']) assert.equal(parseCard({ ...booked, bookingState }).bookingState, bookingState)
+  assert.equal(parseCard({ ...booked, previousStartUtc: '2026-12-17T09:00:00Z' }).previousStartUtc, '2026-12-17T09:00:00.000Z')
+  for (const cancelledBy of ['starter', 'brand', 'expired']) {
+    const card = parseCard({ ...booked, status: 'call_cancelled', cancelledBy })
+    assert.deepEqual([card.status, card.cancelledBy], ['call_cancelled', cancelledBy])
+  }
+  assert.equal(parseCard({ ...OPEN_CUSTOM, status: 'slot_taken' }).status, 'slot_taken')
+  const odd = parseCard({ ...booked, bookingState: 'maybe', previousStartUtc: 'yesterday', cancelledBy: 'someone' })
+  assert.deepEqual([odd.status, odd.bookingState, odd.previousStartUtc, odd.cancelledBy], ['booked', '', '', ''])
+})
+
+test('a join link counts only as a plain https Google Meet address: anyone in the chat can forge a card', () => {
+  const joinUrl = (value) => parseCard({ ...OPEN_CUSTOM, status: 'booked', joinUrl: value }).joinUrl
+  assert.equal(joinUrl('https://meet.google.com/abc-defg-hij'), 'https://meet.google.com/abc-defg-hij')
+  for (const value of [
+    undefined, '', 'meet.google.com/abc', 'http://meet.google.com/abc', 'javascript:alert(1)', 'data:text/html,x',
+    'https://evil.example/meet.google.com', 'https://meet.google.com.evil.example/abc', 'https://evil-meet.google.com/abc',
+    'https://meet.google.com@evil.example/abc', 'https://user:pw@meet.google.com/abc', 'https://meet.google.com:8443/abc',
+  ]) assert.equal(joinUrl(value), '', String(value))
 })
 
 test('parseCard rejects anything that is not a call_request card', () => {
@@ -176,9 +203,15 @@ test('toCustomData writes string values only, in the contract fields', () => {
   const custom = toCustomData(parseCard(OPEN_CUSTOM))
   assert.deepEqual(custom, OPEN_CUSTOM)
   for (const value of Object.values(custom)) assert.equal(typeof value, 'string')
-  assert.deepEqual(Object.keys(custom), api.CARD_FIELDS.filter((key) => key !== 'callType'))
-  const booked = toCustomData({ ...parseCard(OPEN_CUSTOM), status: 'booked', callType: 'free' })
-  assert.equal(booked.callType, 'free')
+  const afterBooking = ['callType', 'bookingState', 'previousStartUtc', 'joinUrl', 'cancelledBy']
+  assert.deepEqual(Object.keys(custom), api.CARD_FIELDS.filter((key) => !afterBooking.includes(key)))
+  // A card with everything set goes out and comes back the same.
+  const full = {
+    ...OPEN_CUSTOM, status: 'booked', callType: 'free', bookingState: 'confirmed', previousStartUtc: '2026-12-17T09:00:00.000Z',
+    joinUrl: 'https://meet.google.com/abc-defg-hij', cancelledBy: 'brand',
+  }
+  assert.deepEqual(toCustomData(parseCard(full)), full)
+  assert.deepEqual(Object.keys(toCustomData(parseCard(full))), [...api.CARD_FIELDS])
 })
 
 test('cardText shows the Brand time first, the Starter time when it differs, and no button markup', () => {
@@ -914,13 +947,14 @@ function contractMismatches(markdown) {
 
   const paths = {}
   for (const cells of tableRows(section('### Who may call each endpoint'))) {
-    const match = /^`(talkjs\/[^`]+)`$/.exec(cells[1] || '')
+    const match = /^`((?:talkjs|member)\/[^`]+)`$/.exec(cells[1] || '')
     if (match) paths[cells[0]] = match[1]
   }
   const expected = {
     ...Object.fromEntries(Object.entries(ENDPOINTS).map(([name, endpoint]) => [name, endpoint.slice(1)])),
-    booked: 'talkjs/call-request/booked/v3',
-    expire: 'talkjs/call-request/expire/v3',
+    // Built by JP; the page does not call them yet.
+    check: 'talkjs/call-request/check/v3',
+    set_timezone: 'member/set_timezone/v3',
   }
   if (!same(sorted(Object.entries(paths).map(String)), sorted(Object.entries(expected).map(String)))) problems.push('endpoints')
   for (const name of Object.keys(expected)) {
@@ -948,7 +982,7 @@ test('the contract sync check fails on drift in either direction', () => {
     // A card field renamed in the contract.
     ['| `closesUtc` |', '| `closesAt` |'],
     // A reason in the contract that the adapter does not know.
-    ['| `calendar_clash` | 409 |', '| `calendar_full` | 409 | Made up | Made up. |\n| `calendar_clash` | 409 |'],
+    ['| `calendar_clash` | 400 |', '| `calendar_full` | 400 | Made up | Made up. |\n| `calendar_clash` | 400 |'],
     // A reason the adapter knows, missing from the contract.
     ['| `no_session` |', '| `no_chat` |'],
     // Changed UI text.

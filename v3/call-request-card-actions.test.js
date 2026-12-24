@@ -6,7 +6,7 @@ const actions = require('./call-request-card-actions')
 const adapterApi = require('./call-request-adapter')
 const { createController: createScheduleController } = require('./messages-calls')
 
-const { createController, install, hostAllowed, ACTIONS, TEXT, X_ICON, NOTE_ATTRIBUTE, DIALOG_ATTRIBUTE, CONFIRM_ATTRIBUTE, LAYER_ATTRIBUTE, NOTE_MS, CHECKING_MS, NOTE_TOP_PX } = actions
+const { createController, install, hostAllowed, ACTIONS, TEXT, X_ICON, NOTE_ATTRIBUTE, DIALOG_ATTRIBUTE, CONFIRM_ATTRIBUTE, LAYER_ATTRIBUTE, NOTE_MS, CHECKING_MS, JOIN_EARLY_MS, NOTE_TOP_PX } = actions
 
 const STAGING = 'the-starters-3-0.webflow.io'
 const NOW = Date.parse('2026-12-15T21:45:00.000Z')
@@ -206,7 +206,7 @@ function page(options = {}) {
   const doc = fakeDocument()
   const container = new Node(doc, 'div')
   container.clientWidth = options.width || 1000
-  const calls = { actions: new Map(), events: [], chooserOpens: 0, chooserChats: [], sessions: 0, fetches: [], warnings: [], timers: [], cleared: [] }
+  const calls = { actions: new Map(), events: [], chooserOpens: 0, chooserChats: [], sessions: 0, fetches: [], warnings: [], timers: [], cleared: [], tabs: [] }
   const windowListeners = new Map()
   const win = {
     location: { hostname: options.hostname || STAGING },
@@ -224,6 +224,11 @@ function page(options = {}) {
       return !event.defaultPrevented
     },
     getComputedStyle: () => ({ position: 'static' }),
+    open(url, target) {
+      const tab = options.popupBlocked ? null : { url, target, opener: win }
+      if (tab) calls.tabs.push(tab)
+      return tab
+    },
   }
   // utils/posthog-track.js's window.StartersTrack (US-007), when given.
   if (options.tracker !== undefined) win.StartersTrack = options.tracker
@@ -696,6 +701,68 @@ test('a malformed card (the theme would draw it as a bubble) shows nothing', asy
   assert.equal(p.calls.events.length, 0)
 })
 
+/* ------------------------------ Join ------------------------------ */
+
+const LINK = 'https://meet.google.com/abc-defg-hij'
+const startsIn = (ms) => new Date(NOW + ms).toISOString()
+const confirmed = (extra) => card(Object.assign({ status: 'booked', callType: 'free', bookingState: 'confirmed', joinUrl: LINK, startUtc: startsIn(5 * 60000) }, extra))
+const joinPress = (p, custom) => p.calls.actions.get(ACTIONS.join)(actionEvent(ACTIONS.join, custom))
+
+test('Join opens the call in a new tab for either person, from 10 minutes before', () => {
+  assert.equal(JOIN_EARLY_MS, 10 * 60 * 1000)
+  for (const role of ['brand', 'starter']) {
+    for (const startUtc of [startsIn(JOIN_EARLY_MS), startsIn(0), startsIn(-30 * 60000)]) {
+      const p = page({ role })
+      joinPress(p, confirmed({ startUtc }))
+      assert.deepEqual(p.calls.tabs, [{ url: LINK, target: '_blank', opener: null }], startUtc)
+      assert.equal(p.note(), '')
+      assert.deepEqual(p.controller.snapshot().last, { action: 'join', result: 'ok', handled: false })
+    }
+  }
+})
+
+test('Join before that says when it opens, and opens nothing', () => {
+  for (const startUtc of [startsIn(JOIN_EARLY_MS + 1000), startsIn(3 * 24 * 3600 * 1000)]) {
+    const p = page()
+    joinPress(p, confirmed({ startUtc }))
+    assert.equal(p.note(), TEXT.joinEarly)
+    assert.equal(p.calls.tabs.length, 0)
+    assert.equal(p.controller.snapshot().last.result, 'early')
+  }
+})
+
+test('Join never opens a forged link, or a call that is not confirmed', () => {
+  for (const custom of [
+    confirmed({ joinUrl: 'https://evil.example/login' }), confirmed({ joinUrl: 'javascript:alert(1)' }), confirmed({ joinUrl: undefined }),
+    confirmed({ bookingState: 'pending' }), confirmed({ bookingState: 'completed' }), confirmed({ status: 'call_cancelled' }),
+    confirmed({ status: 'open' }), confirmed({ type: 'other' }), null,
+  ]) {
+    const p = page()
+    joinPress(p, custom)
+    assert.equal(p.calls.tabs.length, 0, JSON.stringify(custom))
+    assert.equal(p.note(), TEXT.joinUnavailable)
+    // No card data in what the console or the checker reads.
+    assert.equal(JSON.stringify([p.calls.warnings, p.controller.snapshot()]).includes('evil'), false)
+  }
+})
+
+test('Join says so when the browser blocks the new tab', () => {
+  const p = page({ popupBlocked: true })
+  joinPress(p, confirmed())
+  assert.equal(p.note(), TEXT.joinBlocked)
+  assert.equal(p.controller.snapshot().last.result, 'blocked')
+})
+
+test('Join raises no event, calls no endpoint and opens no chooser; a stale mount does nothing', () => {
+  const p = page()
+  const handler = p.calls.actions.get(ACTIONS.join)
+  handler(actionEvent(ACTIONS.join, confirmed()))
+  assert.deepEqual([p.calls.events.length, p.calls.fetches.length, p.calls.sessions, p.calls.chooserOpens], [0, 0, 0, 0])
+  p.isCurrent.value = false
+  handler(actionEvent(ACTIONS.join, confirmed()))
+  assert.equal(p.calls.tabs.length, 1)
+})
+
 /* ------------------------------ text and look ------------------------------ */
 
 test('notes are text, never markup, and go after a while', async () => {
@@ -782,7 +849,7 @@ test('install refuses every host but the staging site and localhost, and registe
 test('install needs a known role, and a re-mount replaces the old handlers', () => {
   assert.equal(page({ install: true, role: 'admin' }).controller, null)
   const first = page({ install: true })
-  assert.equal(first.calls.actions.size, 2)
+  assert.equal(first.calls.actions.size, 3)
   const second = page({ install: true })
   assert.equal(first.controller.snapshot().installed, false)
   assert.equal(first.calls.actions.size, 0)
@@ -929,7 +996,7 @@ test('US-007: a missing or throwing tracker changes nothing: Book opens the choo
     await settle()
     assert.equal(p.dialog(), null, label)
     assert.equal(p.note(), adapterApi.REASONS.backend_not_connected, label)
-    assert.deepEqual(p.controller.snapshot().counts, { book: 1, decline: 1 }, label)
+    assert.deepEqual(p.controller.snapshot().counts, { book: 1, decline: 1, join: 0 }, label)
     if (options.tracker && options.tracker.events) assert.deepEqual(options.tracker.events, [], label)
     // Only a throwing trackAction reaches the buttons' own catch, which names
     // a code on the staging console.

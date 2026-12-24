@@ -72,6 +72,7 @@ Renders a message sent by a user.
              Who is looking: the Starter always sends the card, so the viewer
              is the Starter when sender.isMe, and the Brand otherwise. Only the
              Brand gets Book this call and Decline, and only on an open card.
+             Both get Join on a confirmed call.
              The Figma frames also draw Starter and booked-card actions (Cancel
              request, Send a new time, Add to calendar, Reschedule, Cancel);
              the card carries no action or link for them yet, so they are left
@@ -91,6 +92,11 @@ Renders a message sent by a user.
              JP's backend edits its status. An open card whose closesUtc has
              passed still shows the buttons; the adapter answers not_open.
 
+             Join is a message action, not a link to custom.joinUrl: anyone in
+             the chat can forge a card, so the page checks the link before it
+             opens it, and it knows the time (Join opens 10 minutes before the
+             call). See v3/call-request-card-actions.js.
+
              No action menu on a card: JP's backend edits the card, and a
              deleted or edited card would leave its request behind.
 
@@ -99,10 +105,15 @@ Renders a message sent by a user.
              which shows the message text. This mirrors the adapter's parseCard,
              which refuses such a card too. -->
         <t:set crStatus="{{ custom.status }}"/>
-        <t:set crDead="{{ crStatus == 'replaced' or crStatus == 'cancelled' or crStatus == 'declined' or crStatus == 'expired' }}"/>
-        <t:set crKnownStatus="{{ crStatus == 'open' or crStatus == 'booked' or crDead }}"/>
+        <t:set crDead="{{ crStatus == 'replaced' or crStatus == 'cancelled' or crStatus == 'declined' or crStatus == 'expired' or crStatus == 'call_cancelled' }}"/>
+        <t:set crKnownStatus="{{ crStatus == 'open' or crStatus == 'booked' or crStatus == 'slot_taken' or crDead }}"/>
+        <!-- After a booking: moved to a new time, still waiting for the
+             Starter to confirm, or confirmed with a link. -->
+        <t:set crMoved="{{ crStatus == 'booked' and custom.previousStartUtc }}"/>
+        <t:set crPending="{{ crStatus == 'booked' and custom.bookingState == 'pending' }}"/>
+        <t:set crJoin="{{ crStatus == 'booked' and custom.bookingState == 'confirmed' and custom.joinUrl }}"/>
         <t:set isCallRequest="{{ custom.type == 'call_request' and crKnownStatus and custom.startUtc and custom.starterTz and custom.brandTz }}"/>
-        <div t:if="{{ isCallRequest }}" class="call-card {{ crDead | then: 'dead' }} {{ crStatus == 'booked' | then: 'booked' }} {{ crStatus == 'open' and sender.isMe | then: 'sent' }}">
+        <div t:if="{{ isCallRequest }}" class="call-card {{ crDead | then: 'dead' }} {{ crStatus == 'booked' | then: 'booked' }} {{ crMoved | then: 'moved' }} {{ crStatus == 'open' and sender.isMe | then: 'sent' }}">
             <!-- "Thu, 17 Dec · 5:00 PM". TalkJS's date filter prints a
                  directive it does not know as written, and it does not know
                  the no-padding flag (a dash after the percent sign), so the
@@ -140,30 +151,41 @@ Renders a message sent by a user.
             <t:set crClosesToStart="{{ crClosesWeekday | append: crStartWeekday }}"/>
             <t:set crDayBefore="{{ crClosesToStart == 'SunMon' or crClosesToStart == 'MonTue' or crClosesToStart == 'TueWed' or crClosesToStart == 'WedThu' or crClosesToStart == 'ThuFri' or crClosesToStart == 'FriSat' or crClosesToStart == 'SatSun' }}"/>
             <t:set crFullDay="{{ crDayBefore and crClosesTime == crTimeLine }}"/>
+            <!-- A moved call's old time, "Thu, 26 Nov · 6:00 PM". Same proven
+                 filters. -->
+            <t:set t:if="{{ crMoved }}" crWasWeekday="{{ custom.previousStartUtc | date: '%a' }}"/>
+            <t:set t:if="{{ crMoved }}" crWasDate="{{ custom.previousStartUtc | date: '%d' | plus: 0 }}"/>
+            <t:set t:if="{{ crMoved }}" crWasMonth="{{ custom.previousStartUtc | date: '%b' }}"/>
+            <t:set t:if="{{ crMoved }}" crWasHour="{{ custom.previousStartUtc | date: '%H' | plus: 11 | modulo: 12 | plus: 1 }}"/>
+            <t:set t:if="{{ crMoved }}" crWasMinute="{{ custom.previousStartUtc | date: '%M %p' }}"/>
             <!-- The other person's name: the sender for the Brand, the one
                  other participant for the Starter. -->
             <t:set t:if="{{ sender.isMe == false }}" crOtherName="{{ sender.name }}"/>
             <t:set t:if="{{ sender.isMe and conversation.otherParticipants.length == 1 }}" crOtherName="{{ conversation.otherParticipants[0].name }}"/>
             <t:set crName="{{ crOtherName | default: 'the Brand' }}"/>
 
-            <!-- Label: the calendar icon on open cards, the green "ok"
-                 calendar on a booked one, no icon on a closed card. The icons
-                 are the Figma SVGs (talkjs-themes/assets/call-request-card),
-                 drawn as CSS backgrounds because a theme cannot host files. -->
+            <!-- Label: the calendar icon on open and slot-taken cards, the
+                 green "ok" calendar on a booked one, no icon on a closed card.
+                 The icons are the Figma SVGs
+                 (talkjs-themes/assets/call-request-card), drawn as CSS
+                 backgrounds because a theme cannot host files. -->
             <div class="call-label">
-                <span t:if="{{ crStatus == 'open' }}" class="call-icon call-icon-cal" aria-hidden="true"></span>
+                <span t:if="{{ crStatus == 'open' or crStatus == 'slot_taken' }}" class="call-icon call-icon-cal" aria-hidden="true"></span>
                 <span t:if="{{ crStatus == 'booked' }}" class="call-icon call-icon-calok" aria-hidden="true"></span>
                 <span t:if="{{ crStatus == 'open' and sender.isMe }}">Call request sent</span>
-                <span t:else-if="{{ crStatus == 'open' }}">Call request</span>
+                <span t:else-if="{{ crStatus == 'open' or crStatus == 'slot_taken' }}">Call request</span>
+                <span t:else-if="{{ crMoved }}">Call moved</span>
                 <span t:else-if="{{ crStatus == 'booked' }}">Call booked</span>
                 <span t:else-if="{{ crStatus == 'replaced' }}">Call request · Replaced</span>
                 <span t:else-if="{{ crStatus == 'cancelled' }}">Call request · Cancelled</span>
                 <span t:else-if="{{ crStatus == 'declined' }}">Call request · Declined</span>
+                <span t:else-if="{{ crStatus == 'call_cancelled' }}">Call · Cancelled</span>
                 <span t:else>Call request · Closed</span>
             </div>
 
             <span class="call-date">{{ crDateLine }}</span>
             <span class="call-time">{{ crTimeLine }} <span class="call-your-time">· your time</span></span>
+            <span t:if="{{ crMoved }}" class="call-was">Was {{ crWasWeekday }}, {{ crWasDate }} {{ crWasMonth }} · {{ crWasHour }}:{{ crWasMinute }}</span>
 
             <!-- How the call happens. Call lengths are fixed per call type:
                  Free Call 30 min, Paid Call 60 min (v3/free-call-settings.js,
@@ -175,6 +197,19 @@ Renders a message sent by a user.
                 <span t:else-if="{{ custom.callType == 'free' }}">Free Call · 30 min · Video call</span>
                 <span t:else>Video call</span>
             </div>
+
+            <!-- A booked call the Starter has not confirmed yet. Figma has no
+                 frame for it: this is the open card's waiting pill. -->
+            <span t:if="{{ crPending and sender.isMe }}" class="call-status">Waiting for you to confirm</span>
+            <span t:else-if="{{ crPending }}" class="call-status">Waiting for {{ crName }} to confirm</span>
+
+            <!-- Join sits where Figma puts a booked card's one button. -->
+            <div t:if="{{ crJoin }}" class="call-actions">
+                <ActionButton class="call-join" action="starters-call-request-join">Join</ActionButton>
+            </div>
+
+            <!-- The calendar was no longer free when the Brand went to book. -->
+            <span t:if="{{ crStatus == 'slot_taken' }}" class="call-status taken"><span class="call-icon call-icon-alert" aria-hidden="true"></span><span>This time is no longer free</span></span>
 
             <!-- The Brand's two buttons. Both are message actions the Messages
                  controller answers (US-006) through the call request adapter's
@@ -191,6 +226,8 @@ Renders a message sent by a user.
             <span t:if="{{ crStatus == 'open' and sender.isMe }}" class="call-status">Waiting for {{ crName }} to book</span>
             <span t:if="{{ crStatus == 'open' and sender.isMe and custom.closesUtc }}" class="call-footer">Closes {{ crBookBy }}</span>
 
+            <!-- What happened to a closed card. Only the Brand pays, and only for
+                 a Paid Call, so only then does a cancelled call mention refunds. -->
             <span t:if="{{ crStatus == 'replaced' and sender.isMe }}" class="call-note">You sent a new time below.</span>
             <span t:else-if="{{ crStatus == 'replaced' }}" class="call-note">{{ crName }} sent a new time below.</span>
             <span t:else-if="{{ crStatus == 'cancelled' and sender.isMe }}" class="call-note">You cancelled this request.</span>
@@ -201,6 +238,14 @@ Renders a message sent by a user.
             <span t:else-if="{{ crStatus == 'expired' and sender.isMe }}" class="call-note small">Booking closed before the call. {{ crName }} didn't book.</span>
             <span t:else-if="{{ crStatus == 'expired' and crFullDay }}" class="call-note small">Booking closed 24 hours before the call. Ask {{ crName }} for a new time.</span>
             <span t:else-if="{{ crStatus == 'expired' }}" class="call-note small">Booking closed before the call. Ask {{ crName }} for a new time.</span>
+            <span t:else-if="{{ crStatus == 'slot_taken' and sender.isMe }}" class="call-note small">Send {{ crName }} a new time.</span>
+            <span t:else-if="{{ crStatus == 'slot_taken' }}" class="call-note small">We let {{ crName }} know so they can send a new time.</span>
+            <span t:else-if="{{ crStatus == 'call_cancelled' and custom.cancelledBy == 'expired' }}" class="call-note small">This call wasn't confirmed in time.</span>
+            <span t:else-if="{{ crStatus == 'call_cancelled' and custom.cancelledBy == 'starter' and sender.isMe }}" class="call-note small">You cancelled this call.</span>
+            <span t:else-if="{{ crStatus == 'call_cancelled' and custom.cancelledBy == 'starter' }}" class="call-note small">{{ crName }} cancelled this call.<span t:if="{{ custom.callType == 'paid' }}"> Refunds follow the usual booking policy.</span></span>
+            <span t:else-if="{{ crStatus == 'call_cancelled' and custom.cancelledBy == 'brand' and sender.isMe }}" class="call-note small">{{ crName }} cancelled this call.</span>
+            <span t:else-if="{{ crStatus == 'call_cancelled' and custom.cancelledBy == 'brand' }}" class="call-note small">You cancelled this call.<span t:if="{{ custom.callType == 'paid' }}"> Refunds follow the usual booking policy.</span></span>
+            <span t:else-if="{{ crStatus == 'call_cancelled' }}" class="call-note small">This call was cancelled.</span>
         </div>
         <div t:else class="message {{ body.hasThumbnail | then: 'has-thumbnail' }}  {{ showAuthor | then: 'has-author' }} {{hasLinkPreviews | then: 'has-link-previews'}}">
 
@@ -680,6 +725,12 @@ override some properties for avatars showing/hiding
     background-image: url("data:image/svg+xml,%3Csvg%20preserveAspectRatio%3D%22none%22%20overflow%3D%22visible%22%20style%3D%22display%3A%20block%3B%22%20width%3D%2214%22%20height%3D%2214%22%20viewBox%3D%220%200%2014%2014%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%0A%3Cg%20id%3D%22Icon%2Fvideo%22%3E%0A%3Cpath%20id%3D%22Vector%22%20d%3D%22M2.91667%203.79167H8.16667C8.811%203.79167%209.33333%204.314%209.33333%204.95833V9.04167C9.33333%209.686%208.811%2010.2083%208.16667%2010.2083H2.91667C2.27233%2010.2083%201.75%209.686%201.75%209.04167V4.95833C1.75%204.314%202.27233%203.79167%202.91667%203.79167Z%22%20stroke-width%3D%220.875%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%20stroke%3D%22%23434B43%22%2F%3E%0A%3Cpath%20id%3D%22Vector_2%22%20d%3D%22M9.33333%206.125L12.25%204.375V9.625L9.33333%207.875%22%20stroke-width%3D%220.875%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%20stroke%3D%22%23434B43%22%2F%3E%0A%3C%2Fg%3E%0A%3C%2Fsvg%3E%0A");
 }
 
+.call-icon-alert {
+    width: 14px;
+    height: 14px;
+    background-image: url("data:image/svg+xml,%3Csvg%20preserveAspectRatio%3D%22none%22%20overflow%3D%22visible%22%20style%3D%22display%3A%20block%3B%22%20width%3D%2214%22%20height%3D%2214%22%20viewBox%3D%220%200%2014%2014%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%0A%3Cg%20id%3D%22Icon%2Falert%22%3E%0A%3Cpath%20id%3D%22Vector%22%20d%3D%22M11.9583%207C11.9583%209.73841%209.73841%2011.9583%207%2011.9583C4.26159%2011.9583%202.04167%209.73841%202.04167%207C2.04167%204.26159%204.26159%202.04167%207%202.04167C9.73841%202.04167%2011.9583%204.26159%2011.9583%207Z%22%20stroke-width%3D%220.875%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%20stroke%3D%22%23DD5555%22%2F%3E%0A%3Cpath%20id%3D%22Vector_2%22%20d%3D%22M7%204.375V7.29167%22%20stroke-width%3D%220.875%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%20stroke%3D%22%23DD5555%22%2F%3E%0A%3Cpath%20id%3D%22Vector_3%22%20d%3D%22M7%209.975C7.35438%209.975%207.64167%209.68772%207.64167%209.33333C7.64167%208.97895%207.35438%208.69167%207%208.69167C6.64562%208.69167%206.35833%208.97895%206.35833%209.33333C6.35833%209.68772%206.64562%209.975%207%209.975Z%22%20fill%3D%22%23DD5555%22%2F%3E%0A%3C%2Fg%3E%0A%3C%2Fsvg%3E%0A");
+}
+
 /* Label: icon, 6px, then Body/Small bold in olive. Booked is rollie green. */
 .call-label {
     display: flex;
@@ -711,6 +762,13 @@ override some properties for avatars showing/hiding
 .call-your-time {
     color: #434B43;
 }
+/* A moved call's old time: Body/Label in olive, struck out. */
+.call-was {
+    font-size: 13px;
+    line-height: 1;
+    color: #434B43;
+    text-decoration: line-through;
+}
 /* Closed cards: the time is struck out at 45%. */
 .call-card.dead .call-date {
     text-decoration: line-through;
@@ -720,7 +778,7 @@ override some properties for avatars showing/hiding
     opacity: 0.45;
 }
 /* How: video icon, 6px, Body/Label in olive; 8px spacer before it on an open
-   card, 12px on a booked one. */
+   card, 12px on a booked one, 14px under a moved call's old time. */
 .call-how {
     display: flex;
     align-items: center;
@@ -733,6 +791,9 @@ override some properties for avatars showing/hiding
 }
 .call-card.booked .call-how {
     margin-top: 14px;
+}
+.call-card.moved .call-how {
+    margin-top: 16px;
 }
 /* The Brand's buttons, 8px apart, after a 14px spacer. */
 .call-actions {
@@ -761,8 +822,15 @@ override some properties for avatars showing/hiding
     line-height: 0.9;
     color: #1E211E;
 }
+/* Slot taken (11183:1971): the same pill in silver, with the alert icon. */
+.call-status.taken {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #EEE;
+}
 /* Closed notes, after an 8px spacer: Body/Label for replaced, cancelled and
-   declined, Body/Small for booking closed. */
+   declined, Body/Small for booking closed, slot taken and a cancelled call. */
 .call-note {
     margin-top: 10px;
     font-size: 13px;
@@ -818,6 +886,42 @@ override some properties for avatars showing/hiding
     border-color: #1E211E;
     background: #1E211E;
     color: #fff;
+}
+
+/* Join, on both people's cards: the design system's small secondary button,
+   as Figma draws a booked card's one button (Add to calendar, 11191:1878):
+   30px high, 13px medium, 9px by 12px padding, 1.25px border. Hover as
+   Decline. */
+.by-me .call-card button.call-join[data-action],
+.by-other .call-card button.call-join[data-action] {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    width: 100%;
+    height: 30px;
+    margin: 0;
+    padding: 0 12px;
+    border: 1.25px solid #1E211E;
+    border-radius: 4px;
+    background: transparent;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 0.9;
+    color: #1E211E;
+}
+.by-me .call-card button.call-join[data-action]:hover,
+.by-me .call-card button.call-join[data-action]:active,
+.by-other .call-card button.call-join[data-action]:hover,
+.by-other .call-card button.call-join[data-action]:active {
+    border-color: #1E211E;
+    background: #1E211E;
+    color: #fff;
+}
+/* The base focus ring on the sender's row is white, for a coloured bubble;
+   the card is white, so it takes the other row's grey ring. */
+.by-me .call-card button.call-join[data-action]:focus-visible {
+    outline-color: #525252;
 }
 
 /* On narrow screens every card takes the Starter frames' 272px, so the

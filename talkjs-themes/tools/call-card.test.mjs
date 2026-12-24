@@ -7,10 +7,11 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { REPO_THEMES_DIR } from './lib.mjs';
+import { cardLines, renderCard } from './render-card.mjs';
 
 const TEMPLATE = readFileSync(join(REPO_THEMES_DIR, 'the-starters-3-0', 'UserMessage.template'), 'utf8');
 const ASSETS = join(REPO_THEMES_DIR, 'assets', 'call-request-card');
-const ICONS = Object.freeze({ cal: 'icon-cal.svg', calok: 'icon-calok.svg', video: 'icon-video.svg' });
+const ICONS = Object.freeze({ alert: 'icon-alert.svg', cal: 'icon-cal.svg', calok: 'icon-calok.svg', video: 'icon-video.svg' });
 
 function cssRule(selector) {
   const at = TEMPLATE.indexOf(`${selector} {`);
@@ -53,10 +54,10 @@ test('card width follows the Figma frames: Brand 300px, Starter (sender) 272px',
   assert.doesNotMatch(cssRules('.by-other .call-card'), /width:/);
 });
 
-test('the card raises only the two contract actions, with no parameters, on the Brand\'s open card', () => {
+test('the card raises only its three actions, with no parameters: the Brand\'s two on an open card, and Join', () => {
   const actions = [...TEMPLATE.matchAll(/action="([^"]+)"/g)].map((m) => m[1]);
   const card = actions.filter((a) => a.startsWith('starters-call-request'));
-  assert.deepEqual(card.sort(), ['starters-call-request-book', 'starters-call-request-decline']);
+  assert.deepEqual(card.sort(), ['starters-call-request-book', 'starters-call-request-decline', 'starters-call-request-join']);
   const block = /<div t:if="\{\{ crStatus == 'open' and sender\.isMe == false \}\}" class="call-actions">([\s\S]*?)<\/div>/.exec(TEMPLATE);
   assert.ok(block, 'the buttons sit only in the Brand-on-open-card block');
   assert.match(block[1], /<ActionButton class="call-book" action="starters-call-request-book">Book this call<\/ActionButton>/);
@@ -89,6 +90,85 @@ test('the Figma copy for each state is in the card', () => {
     'Booking closed before the call. Ask {{ crName }} for a new time.',
     "Booking closed before the call. {{ crName }} didn't book.",
   ]) assert.ok(TEMPLATE.includes(text), text);
+});
+
+// The card's own markup, run for both people (tools/render-card.mjs).
+const CARD = Object.freeze({
+  type: 'call_request', requestId: 'req-1', status: 'open', startUtc: '2026-11-26T23:00:00.000Z', closesUtc: '2026-11-25T23:00:00.000Z',
+  starterTz: 'Asia/Dubai', brandTz: 'America/New_York', callTypes: 'free,paid',
+});
+const LINK = 'https://meet.google.com/abc-defg-hij';
+const WHEN = Object.freeze(['Thu, 26 Nov', '6:00 PM · your time']);
+
+test('what each person sees in every state the backend can set', () => {
+  const free = 'Free Call · 30 min · Video call';
+  const paid = 'Paid Call · 60 min · Video call';
+  const refund = ' Refunds follow the usual booking policy.';
+  // [custom data, what the Brand reads, what the Starter reads (when it differs)]
+  const states = [
+    [{}, ['Call request', ...WHEN, 'Video call · link sent when booked', 'Book this call', 'Decline', 'Book by Wed, 25 Nov · 6:00 PM'],
+      ['Call request sent', ...WHEN, 'Video call · link sent when booked', 'Waiting for Kai to book', 'Closes Wed, 25 Nov · 6:00 PM']],
+    [{ status: 'replaced' }, ['Call request · Replaced', ...WHEN, 'Kai sent a new time below.'], ['Call request · Replaced', ...WHEN, 'You sent a new time below.']],
+    [{ status: 'cancelled' }, ['Call request · Cancelled', ...WHEN, 'Kai cancelled this request.'], ['Call request · Cancelled', ...WHEN, 'You cancelled this request.']],
+    [{ status: 'declined' }, ['Call request · Declined', ...WHEN, 'You declined this time.'], ['Call request · Declined', ...WHEN, 'Kai declined this time.']],
+    [{ status: 'expired' }, ['Call request · Closed', ...WHEN, 'Booking closed 24 hours before the call. Ask Kai for a new time.'],
+      ['Call request · Closed', ...WHEN, "Booking closed 24 hours before the call. Kai didn't book."]],
+    [{ status: 'slot_taken' }, ['Call request', ...WHEN, 'This time is no longer free', 'We let Kai know so they can send a new time.'],
+      ['Call request', ...WHEN, 'This time is no longer free', 'Send Kai a new time.']],
+    [{ status: 'booked', callType: 'free' }, ['Call booked', ...WHEN, free]],
+    [{ status: 'booked', callType: 'paid', bookingState: 'pending' }, ['Call booked', ...WHEN, paid, 'Waiting for Kai to confirm'],
+      ['Call booked', ...WHEN, paid, 'Waiting for you to confirm']],
+    [{ status: 'booked', callType: 'free', bookingState: 'confirmed', joinUrl: LINK }, ['Call booked', ...WHEN, free, 'Join']],
+    // Confirmed, with no link yet; and over, when the backend keeps the link.
+    [{ status: 'booked', callType: 'free', bookingState: 'confirmed' }, ['Call booked', ...WHEN, free]],
+    [{ status: 'booked', callType: 'free', bookingState: 'completed', joinUrl: LINK }, ['Call booked', ...WHEN, free]],
+    [{ status: 'booked', callType: 'free', bookingState: 'confirmed', joinUrl: LINK, startUtc: '2026-11-27T20:00:00.000Z', previousStartUtc: CARD.startUtc },
+      ['Call moved', 'Fri, 27 Nov', '3:00 PM · your time', 'Was Thu, 26 Nov · 6:00 PM', free, 'Join']],
+    [{ status: 'call_cancelled', callType: 'paid', cancelledBy: 'brand' }, ['Call · Cancelled', ...WHEN, 'You cancelled this call.' + refund],
+      ['Call · Cancelled', ...WHEN, 'Kai cancelled this call.']],
+    [{ status: 'call_cancelled', callType: 'paid', cancelledBy: 'starter' }, ['Call · Cancelled', ...WHEN, 'Kai cancelled this call.' + refund],
+      ['Call · Cancelled', ...WHEN, 'You cancelled this call.']],
+    // Nobody paid for a Free Call.
+    [{ status: 'call_cancelled', callType: 'free', cancelledBy: 'brand' }, ['Call · Cancelled', ...WHEN, 'You cancelled this call.'],
+      ['Call · Cancelled', ...WHEN, 'Kai cancelled this call.']],
+    [{ status: 'call_cancelled', callType: 'paid', cancelledBy: 'expired' }, ['Call · Cancelled', ...WHEN, "This call wasn't confirmed in time."]],
+    [{ status: 'call_cancelled', callType: 'free' }, ['Call · Cancelled', ...WHEN, 'This call was cancelled.']],
+  ];
+  for (const [extra, brand, starter] of states) {
+    const custom = { ...CARD, ...extra };
+    assert.deepEqual(cardLines(custom, { viewer: 'brand' }), brand, JSON.stringify(extra));
+    assert.deepEqual(cardLines(custom, { viewer: 'starter' }), starter || brand, JSON.stringify(extra));
+  }
+  // A status the card does not know, or a message that is not a card, stays a bubble.
+  for (const extra of [{ status: 'something_new' }, { type: 'other' }, { startUtc: '' }]) {
+    for (const viewer of ['brand', 'starter']) assert.equal(renderCard({ ...CARD, ...extra }, { viewer }), '');
+  }
+});
+
+test('buttons: Book and Decline only for the Brand on an open card, Join for both only on a confirmed call with a link', () => {
+  const actions = (extra, viewer) => [...renderCard({ ...CARD, ...extra }, { viewer }).matchAll(/data-action="([^"]+)"/g)].map((match) => match[1].replace('starters-call-request-', ''));
+  assert.deepEqual(actions({}, 'brand'), ['book', 'decline']);
+  assert.deepEqual(actions({}, 'starter'), []);
+  const confirmed = { status: 'booked', callType: 'free', bookingState: 'confirmed', joinUrl: LINK };
+  for (const viewer of ['brand', 'starter']) {
+    assert.deepEqual(actions(confirmed, viewer), ['join']);
+    for (const other of [{ bookingState: 'pending' }, { bookingState: 'completed' }, { bookingState: undefined }, { joinUrl: '' }, { status: 'call_cancelled' }, { status: 'slot_taken' }, { status: 'expired' }]) {
+      assert.deepEqual(actions({ ...confirmed, ...other }, viewer), [], JSON.stringify(other));
+    }
+    // The link itself never reaches the markup: a forged card could hold any.
+    for (const joinUrl of [LINK, 'javascript:alert(1)']) assert.equal(renderCard({ ...confirmed, joinUrl }, { viewer }).includes(joinUrl), false);
+  }
+});
+
+test('the new states wear the Figma look: the silver alert pill, the struck old time, the greyed cancelled call, the 30px button', () => {
+  const html = (extra) => renderCard({ ...CARD, ...extra }, { viewer: 'brand' });
+  assert.match(html({ status: 'slot_taken' }), /^<div class="call-card">/);
+  assert.match(html({ status: 'slot_taken' }), /<span class="call-status taken"><span class="call-icon call-icon-alert" aria-hidden="true"><\/span>/);
+  assert.match(html({ status: 'call_cancelled' }), /^<div class="call-card dead">/);
+  assert.match(html({ status: 'booked', previousStartUtc: CARD.startUtc }), /^<div class="call-card booked moved">/);
+  assert.match(cssRule('.call-status.taken'), /gap: 8px;[\s\S]*background: #EEE;/);
+  assert.match(cssRule('.call-was'), /font-size: 13px;[\s\S]*color: #434B43;[\s\S]*text-decoration: line-through;/);
+  assert.match(cssRules('.by-me .call-card button.call-join[data-action],\n.by-other .call-card button.call-join[data-action]'), /height: 30px;[\s\S]*border: 1\.25px solid #1E211E;[\s\S]*font-size: 13px;\n    font-weight: 500;/);
 });
 
 test('the Closed copy says 24 hours only for a card that closed exactly 24 hours before the call', () => {

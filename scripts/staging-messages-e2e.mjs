@@ -323,7 +323,7 @@ export const CALL_REQUEST_EVENT_ROLES = Object.freeze({
 });
 export const CALL_REQUEST_EVENT_VALUES = Object.freeze({
   call_types: Object.freeze([Object.freeze(['free']), Object.freeze(['paid']), Object.freeze(['free', 'paid'])]),
-  status: Object.freeze(['open', 'replaced', 'cancelled', 'declined', 'expired', 'booked']),
+  status: Object.freeze(['open', 'replaced', 'cancelled', 'declined', 'expired', 'booked', 'slot_taken', 'call_cancelled']),
   source: Object.freeze(['ai', 'text']),
   platform: Object.freeze(['v3']),
 });

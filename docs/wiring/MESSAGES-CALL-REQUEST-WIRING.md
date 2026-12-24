@@ -333,8 +333,12 @@ how messages look, never what they hold.
   ([talkjs-themes README](../../talkjs-themes/README.md#rules)).
 - The live TalkJS app stays untouched until the production rollout. Only the
   test app's key is used for this project.
-- Card status edits need no theme change. JP's backend edits `status` (and
-  adds `callType` on `booked`), and the theme draws the new state.
+- Card status edits need no theme change. JP's backend edits `status` and the
+  booking fields, and the theme draws the new state.
+- **The states of 2026-12-24** (slot taken, waiting for confirmation, Join,
+  moved, cancelled after booking) are in the repository but not on the test
+  app yet. Until they are pushed there, with the owner's go, staging draws
+  `slot_taken` and `call_cancelled` as a plain message.
 - A theme cannot read the clock. An open card whose `closesUtc` has passed
   keeps its buttons until JP's backend edits it; the adapter answers
   `not_open` meanwhile.
@@ -364,7 +368,7 @@ In server mode the endpoints are `XANO_API_BASE` +
 holds `talkjs/user-token/v3` and `talkjs/conversation/v3`). Each call is a
 JSON `POST` with the member's Xano bearer, a 15 second timeout, and one retry
 with a fresh bearer on 401. Request and response shapes:
-[Endpoints JP builds](MESSAGES-CALL-REQUEST-CONTRACT.md#endpoints-jp-builds).
+[Endpoints JP built](MESSAGES-CALL-REQUEST-CONTRACT.md#endpoints-jp-built).
 
 ### Browser events
 
@@ -428,11 +432,11 @@ The page shows the adapter's `message` for a reason. The texts live in
 
 | Reason | HTTP | Text |
 | --- | --- | --- |
-| `calendar_clash` | 409 | That time clashes with your calendar. Pick another time. |
-| `too_soon` | 422 | That time is too soon. Pick a later time. |
-| `not_open` | 409 | This call request is no longer open. |
-| `calendar_not_connected` | 409 | Connect your calendar before you send a call request. (The row shows a "Connect a calendar to send call requests." strip with a Connect calendar link instead.) |
-| `no_call_types` | 409 | Turn on a Free Call or a Paid Call before you send a call request. |
+| `calendar_clash` | 400 | That time clashes with your calendar. Pick another time. |
+| `too_soon` | 400 | That time is too soon. Pick a later time. |
+| `not_open` | 400 | This call request is no longer open. |
+| `calendar_not_connected` | 400 | Connect your calendar before you send a call request. (The row shows a "Connect a calendar to send call requests." strip with a Connect calendar link instead.) |
+| `no_call_types` | 400 | Turn on a Free Call or a Paid Call before you send a call request. |
 | `not_allowed` | 403 | You can’t do that with this call request. (The card buttons show nothing for it.) |
 | `not_found` | 404 | This call request could not be found. |
 | `invalid` | 400 | Something in this call request isn’t right. Pick the time again. (The card buttons show nothing for it.) |
@@ -442,9 +446,10 @@ The page shows the adapter's `message` for a reason. The texts live in
 | `client_mode_not_allowed` | (adapter) | Call requests aren’t available on this page yet. |
 | `no_session` | (adapter, client mode) | The chat isn’t ready yet. Try again in a moment. |
 
-JP's endpoints answer a reason with `{ "reason": "<reason>" }` and a 4xx
-status, or a Xano precondition whose message is the reason. Without a known
-reason the adapter reads the status: 400 and 422 are `invalid`, 401 `auth`,
+JP's endpoints put the reason in the Xano error's `message`, with 400, 403,
+404 or 500. `calendar_clash` also covers a time outside the Starter's posted
+hours or off the booking slots' grid. Without a known reason the adapter
+reads the status: 400 and 422 are `invalid`, 401 `auth`,
 403 `not_allowed`, 404 `not_found`, 409 `not_open`, anything else
 `unavailable`.
 
@@ -457,31 +462,39 @@ The card buttons add their own notes:
 | Book, no listener took it, and the chooser cannot open: no bookable call type, no chooser on the page, or no availability answer in 10 s | "Booking couldn’t open for this Starter right now." |
 | Book while the page's own Schedule a call is already opening | "Booking is already opening. Give it a moment." |
 | Decline pressed | Dialog "Decline this call request?", "This tells the Starter this time doesn’t work for you.", with Keep it and Decline |
+| Join, more than 10 minutes before the call | "Join opens 10 minutes before the call." |
+| Join on a card without a link the page trusts, or whose call is not confirmed | "The call link isn’t available right now." |
+| Join, and the browser blocked the new tab | "Your browser blocked the call. Allow pop-ups, then press Join again." |
 
 The other notes show for 12 seconds near the top of the chat, with an OK button. In
 the Starter's picker, the line "Booking closes 24 hours before the call." shows
 only in client mode, where the page sets that rule (`CLIENT_CLOSE_HOURS` in the
 adapter).
 
-### What JP builds on the server
+### What JP built on the server
 
-From the [contract](MESSAGES-CALL-REQUEST-CONTRACT.md):
+In Xano since 2026-12-24 (API group `api:tCpV3oqd`), for test members on the
+staging site only. JP has not tested it with a signed-in member yet. The boxes
+are for that test; the details are in the
+[contract](MESSAGES-CALL-REQUEST-CONTRACT.md#endpoints-jp-built):
 
-- [ ] A `call_request` table that keeps both people, the conversation, the
-      card's TalkJS message id, status, times, timezones and call types.
+- [ ] A table that keeps both people, the conversation, the card's TalkJS
+      message id, status, times, timezones and call types.
 - [ ] `send`, `change`, `cancel` and `decline` for the browser, each
       answering `200` with `{ "request": <CallRequest> }` in the contract's
       shape. The adapter refuses a response without a valid `request_id`,
       status, both times, both timezones and `call_types`.
-- [ ] `booked` (from JP's booking backend once a booking is confirmed) and
-      `expire` (from a scheduled job). Both must refuse any member's bearer
-      token, the Starter's and the Brand's alike.
+- [ ] `check`, for both people: brings the card up to date with its booking,
+      and tells the Brand whether an open card's time is still free. It
+      replaces the `booked` endpoint; the server finds the booking itself.
+- [ ] `member/set_timezone/v3`: saves the browser's timezone after sign-in.
+- [ ] A job that closes old requests every 2 minutes. Off for now.
 - [ ] Every endpoint finds the member from the bearer (the browser never
       sends a member id) and checks the caller is one of the conversation's
       two participants with the right role, as `talkjs/conversation/v3` does.
 - [ ] `send` checks a calendar is connected and a call type is on, applies
-      JP's notice rule (`too_soon`, and `closesUtc`), checks the Starter's
-      calendar for the longest call type offered (`calendar_clash`), marks any
+      JP's notice rule (`too_soon`, and `closesUtc`), checks the time is one
+      of the Starter's bookable slots (`calendar_clash`), marks any
       open request in the conversation `replaced` and edits its card, then
       posts the new card as the Starter. At most one open request per
       conversation.
@@ -525,41 +538,32 @@ From the [contract](MESSAGES-CALL-REQUEST-CONTRACT.md):
 
 ## JP's open items
 
-- [ ] **Expiry of open cards.** The `expire` endpoint and the scheduled job
-      that calls it for open requests past `closes_utc`. Until then an open
-      card keeps its buttons after it closes.
-- [ ] **Booking notice rule: 24 hours, decided by JP on 2026-12-22.** The
-      platform rule, so the card never offers a time that `send` then
-      refuses. In server mode `closesUtc` is `startUtc` minus 24 hours, and a
-      start less than 24 hours away answers `too_soon`. The front end follows
-      it: client mode, the picker's line and the closed card's text. Still to
-      do: build it in `send` and `change`.
-- [ ] **Slot already taken.** When the requested time is no longer free at
-      booking. No status or flag exists for it. Figma draws "This time is no
-      longer free". It needs a contract addition and a theme state.
-- [ ] **Booked call moved or cancelled.** No status exists after `booked`,
-      and the card has no previous start time. Figma frames "Booked call
-      cancelled" `11191:1976` and "Booked call moved" `11191:1988`. They need
-      a cancelled-after-booking status, a `previousStartUtc` field and theme
-      states.
-- [ ] **The Join link.** Figma's booked row has Join, on from 10 minutes
-      before the call. The card carries no link today. It needs a card field
-      from JP and a front-end change.
-- [ ] **Cancel endpoint.** `talkjs/call-request/cancel/v3`. The Starter's row
-      already calls `adapter.cancel` from Cancel (and from "Cancel this
-      request" in the Change sheet). A Cancel on the card itself waits for it.
+Updated on 2026-12-24, when JP put the backend in Xano.
+
+- [ ] **Test it with a signed-in member**, then tell us staging can switch to
+      server mode.
+- [ ] **Switch on the job that closes old cards.** Until then an open card
+      keeps its buttons after it closes.
+- [ ] **Who builds the booking step.** Book must book the card's exact start
+      time. Today it opens the usual chooser, where the Brand can pick any
+      time, and a booking at another time leaves the card open.
+- [ ] **The picker's times.** `send` refuses a time that is not one of the
+      Starter's booking slots. The picker lets the Starter type any time. It
+      needs the slots from an endpoint.
+- [ ] **Does the Starter get told when a time is taken?** The Brand's card
+      says "We let {name} know" (Figma). The server edits the card; whether
+      anything else reaches the Starter is not confirmed.
 - [ ] **requestId belongs to conversationId.** Any participant can send a
       message with any custom data from their browser, and the theme cannot
       tell JP's cards from forged ones. The front end only checks that the
       TalkJS event names one conversation. Each endpoint must load the row by
       `request_id`, refuse when its conversation is not the `conversation_id`
       sent (`not_found`), and check the caller against that row.
-- [ ] **What happens to a booking made on a request that closed at the same
-      moment.** Left to JP's booking flow by the contract.
 
 **Where the Brand's timezone comes from: the Brand's browser, saved at
-sign-in. Decided by JP on 2026-12-22, not built yet.** No stored source holds
-a Brand's timezone (checked on 2026-12-15: `user_v3`, `brands_v3`, the legacy
+sign-in. Decided by JP on 2026-12-22.** JP's `member/set_timezone/v3` exists
+since 2026-12-24; the page does not call it yet. No other stored source holds a
+Brand's timezone (checked on 2026-12-15: `user_v3`, `brands_v3`, the legacy
 `brands` table, the booking tables, the Brand's Memberstack fields and TalkJS
 user data). It affects:
 
@@ -1787,10 +1791,22 @@ The Starter sends the card, so the theme knows the viewer from `sender.isMe`.
 | --- | --- | --- | --- |
 | `open` | Ready to book `11183:1807`; Starter E `11182:1926` | Calendar icon, "Call request", "Thu, 26 Nov", "6:00 PM · your time", video icon "Video call · link sent when booked", **Book this call**, **Decline**, "Book by 4:00 PM" | Sky-blue border, "Call request sent", the date and time, the video line, yellow pill "Waiting for {name} to book", "Closes 4:00 PM" |
 | `booked` | Booked `11183:1880` | Green calendar, "Call booked", the date and time, "Free Call · 30 min · Video call" or "Paid Call · 60 min · Video call" from `callType` | The same (no Starter frame; the Brand card is reused) |
+| `booked`, `bookingState` `pending` | No frame: the open card's yellow pill | The booked card and "Waiting for {name} to confirm" | The booked card and "Waiting for you to confirm" |
+| `booked`, `bookingState` `confirmed`, with a `joinUrl` | No frame for the button: Booked's "Add to calendar" button | The booked card and **Join** | The same |
+| `booked`, with a `previousStartUtc` | Booked call moved `11191:1988` | "Call moved", the new date and time, "Was Thu, 26 Nov · 6:00 PM" struck out, then as above | The same |
+| `slot_taken` | Slot taken `11183:1971` | "Call request", the date and time, a silver pill with the red alert icon "This time is no longer free", "We let {name} know so they can send a new time." | The same, with "Send {name} a new time." |
+| `call_cancelled` | Booked call cancelled `11191:1976` | "Call · Cancelled", struck-through date, "You cancelled this call." or "{name} cancelled this call.", and for a Paid Call "Refunds follow the usual booking policy." | The same without the refund line |
 | `replaced` | Replaced `11183:1932` | "Call request · Replaced", struck-through date, "{name} sent a new time below." | "You sent a new time below." |
 | `cancelled` | Starter cancelled `11183:1901` | "Call request · Cancelled", "{name} cancelled this request." | "You cancelled this request." |
 | `declined` | Brand declined `11183:1913` | "Call request · Declined", "You declined this time." | "{name} declined this time." |
 | `expired` | Closed: Brand `11183:1960`, Starter F `11182:1971` | "Call request · Closed", "Booking closed 24 hours before the call. Ask {name} for a new time." | "Booking closed 24 hours before the call. {name} didn't book." |
+
+**Words Figma does not have, waiting for Jerico's OK:** "Waiting for {name} to
+confirm", "Waiting for you to confirm", the Starter's "Send {name} a new time."
+and "{name} cancelled this call.", "This call wasn't confirmed in time."
+(`cancelledBy` `expired`), "This call was cancelled." (no `cancelledBy`), and
+Join on the card. Figma shows the refund line for every cancelled call; the
+card leaves it out for a Free Call.
 
 Closed cards strike through the date and fade the date and time. "24 hours"
 (JP's notice rule; Figma draws "2 hours") appears only when the card's
@@ -1811,10 +1827,7 @@ Starter's are 272px, as in Starter frames E `11182:1926` and F `11182:1971`
 | Starter "Cancel request" on the open card (E) | No card action for it; Cancel is in the row (US-004) | A `starters-call-request-cancel` message action handled in US-006 |
 | "Send a new time" on the Closed (F) and declined cards | No card action; Change is in the row | A message action that opens the US-004 picker |
 | Booked card "Add to calendar", "Reschedule", "Cancel" | No calendar link, no reschedule or cancel-booking flow | Booking data from US-006 and JP |
-| "This time is no longer free" (slot taken, Q3) | No status or flag for it | A `slot_taken` status or flag from JP |
-| "Booked call cancelled" `11191:1976` | No status after `booked` | A cancelled-after-booking status |
-| "Booked call moved" `11191:1988` | The card has no previous start time | A `previousStartUtc` field |
-| Join link 10 minutes before the call | A template has no clock and no link | JP editing the card with the link |
+| Join appearing 10 minutes before the call | A template has no clock | Nothing: Join shows once the call is confirmed, and the page says "Join opens 10 minutes before the call." until then |
 | "Card declined at booking" `11191:2028` | A booking modal, not a card | JP's booking flow (US-006 adds no booking path) |
 | Call length on an open card | Figma's open card shows none | Nothing; only the booked card names it |
 | Hover colours | Not in Figma | Book darkens to `#404040`; Decline fills black |
@@ -1854,12 +1867,14 @@ Starter's are 272px, as in Starter frames E `11182:1926` and F `11182:1971`
 | --- | --- | --- |
 | Book this call | `starters-call-request-book` | none |
 | Decline | `starters-call-request-decline` | none |
+| Join | `starters-call-request-join` | none |
 
-Both are message actions, shown only to the Brand on an open card, full width
+Join shows to both people on a confirmed call with a link. Book and Decline
+are shown only to the Brand on an open card, full width
 and stacked as in Figma (Book filled black, Decline outlined). The controller
 reads the card from the event's message with the adapter's
 `fromMessageAction`, so the buttons carry no data. On the staging site
-`v3/call-request-card-actions.js` registers both (US-006); anywhere else
+`v3/call-request-card-actions.js` registers all three; anywhere else
 nothing registers them and TalkJS drops the clicks silently. See
 [Brand card buttons](#brand-card-buttons).
 
@@ -1914,9 +1929,10 @@ the events and the adapter are in the
 | --- | --- |
 | Book this call, open card | The adapter raises `starters:call-request-book` with `requestId`, `startUtc`, `callTypes`, `conversationId`, `messageId` and `mode`. A listener that calls `preventDefault()` takes the booking over and nothing else happens. Otherwise the existing Schedule a call chooser from `v3/messages-calls.js` opens. If it cannot open (no bookable call type, no chooser on the page, or no availability answer in 10 s), a note says "Booking couldn’t open for this Starter right now." |
 | Decline, open card | A dialog asks "Decline this call request?" ("This tells the Starter this time doesn’t work for you.") with Keep it and Decline. Keep it takes the focus (the press came from inside the TalkJS frame, which would otherwise keep the keyboard), and the focus goes back to the chat when the dialog closes. Keep it, the x, the scrim and Escape close it. Decline calls `adapter.decline` once, which raises `starters:call-request-decline`. In client mode it then answers `backend_not_connected` and a note says "This goes live when the booking backend is connected."; nothing is written. In server mode it posts to JP's decline endpoint. |
-| Either button, card not open | A note says "This call request is no longer open." and nothing else happens: no event, no chooser, no dialog. Not open means a status other than `open`, or `closesUtc` at or before now (the theme cannot read the clock, so a card past its close time still shows the buttons). |
-| Either button, Starter | The adapter answers `not_allowed` (a card forged by a Brand shows the Brand's buttons to the Starter). Nothing shows. |
-| A card the adapter cannot read | Nothing shows (the theme draws such a card as a plain bubble anyway). |
+| Join, confirmed call | Opens the call's link in a new tab, from 10 minutes before the start. Before that, without a link the page trusts, or when the browser blocks the tab, a note says so and nothing opens. The link is `parseCard`'s checked `joinUrl` (`https://meet.google.com/` only), because anyone in the chat can forge a card. No event, no endpoint. Both people. |
+| Book or Decline, card not open | A note says "This call request is no longer open." and nothing else happens: no event, no chooser, no dialog. Not open means a status other than `open`, or `closesUtc` at or before now (the theme cannot read the clock, so a card past its close time still shows the buttons). |
+| Book or Decline, Starter | The adapter answers `not_allowed` (a card forged by a Brand shows the Brand's buttons to the Starter). Nothing shows. |
+| Book or Decline, a card the adapter cannot read | Nothing shows (the theme draws such a card as a plain bubble anyway). |
 | An event with no conversation, or naming two different ones | Nothing shows and the Decline dialog does not open; the adapter answers `invalid` (`conversationId`). |
 
 Notes sit over the chat column for 12 seconds, with an OK button. Notes and

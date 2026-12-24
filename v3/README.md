@@ -5451,7 +5451,8 @@ node --test v3/messages-call-request.test.js v3/messages.test.js
 ### Messages call request card buttons
 
 `call-request-card-actions.js` handles the Book this call and Decline buttons
-the `the-starters-3-0` theme draws on an open call request card (US-006).
+the `the-starters-3-0` theme draws on an open call request card (US-006), and
+Join on a confirmed one.
 JP's booking backend connects later; until then the buttons work in the
 adapter's client mode.
 
@@ -5471,6 +5472,10 @@ adapter's client mode.
 - **Decline** asks first, then calls `adapter.decline`, which raises
   `starters:call-request-decline`. In client mode it writes nothing and
   shows "This goes live when the booking backend is connected."
+- **Join** (both people) opens the call in a new tab, from 10 minutes before
+  the start. It opens only the adapter's checked `joinUrl`
+  (`https://meet.google.com/`), never the raw card data, because anyone in
+  the chat can forge a card.
 - **Not open.** A card whose status is not open, or whose `closesUtc` has
   passed, shows "This call request is no longer open." and nothing else.
 
