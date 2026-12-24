@@ -1213,10 +1213,14 @@ staging Starter; nothing booked, paid, sent or declined):
 | A throwaway copy of the checker with one more Starter step (not in the repository) | On the staging page, with a stand-in chat session so no card could be posted: a start 23.9 hours away answered `too_soon`, one 24.1 hours away was accepted with `closesUtc` 24 hours before it. The row's Change opened the real picker, which said "Booking closes 24 hours before the call." |
 | `--local-code --card-buttons` | 29 passed, 1 failed: the known `not decided`, because this chat has no closed card. The same as before the change. |
 
-Not checked live: the new "Closed" text on the card. No card can turn
-`expired` until JP's `expire` endpoint exists, and the theme with the new text
-is not on the TalkJS test app yet. `talkjs-themes/tools/call-card.test.mjs`
-checks its rule on every day of a year.
+The card design with the new "Closed" text, and the states in "What each
+person sees", went onto the TalkJS test app's `the-starters-3-0` on 2026-12-24.
+TalkJS drew all 17 states for both people, from look-alike cards added to the
+card data in the checker's own Chrome only: nothing was sent and no card was
+edited. No real card has these states until the backend sets them. Until the
+page code that answers Join is on `main` too, pressing Join on staging does
+nothing. `talkjs-themes/tools/call-card.test.mjs` checks the "Closed" rule on
+every day of a year.
 
 ## Hand-off contract and adapter
 
