@@ -15,6 +15,7 @@
  *   v3/messages-calls.js opens through its controller's openFor(), which
  *   gets the card's own conversation: it waits while that chat's
  *   availability is still loading, and refuses when another chat is selected.
+ *   A press that takes a moment shows "Checking availability" until then.
  * - Decline: asks first, then adapter.decline(), which raises
  *   starters:call-request-decline; client mode answers backend_not_connected
  *   and this shows its note.
@@ -44,6 +45,9 @@
   const DIALOG_ATTRIBUTE = 'data-starters-call-request-decline-dialog'
   const CONFIRM_ATTRIBUTE = 'data-starters-call-request-decline-confirm'
   const NOTE_MS = 12000
+  // A Book press that is still waiting after this says so. A shorter wait
+  // shows nothing, so a normal press does not flash a note.
+  const CHECKING_MS = 400
   // The 3.0 theme shows the list and the chat side by side from 645 px up.
   const TWO_COLUMN_MIN_WIDTH = 645
   // The TalkJS chat header is 84 px tall (ChatHeader.template: 5.25rem,
@@ -57,11 +61,13 @@
   // Reasons that mean "this click was not for this viewer, or not a card":
   // nothing is shown.
   const SILENT_REASONS = Object.freeze(['not_allowed', 'invalid'])
-  // What openFor() can answer. After other_chat (the Brand moved on) and busy
-  // (the chooser is already opening) a note would be wrong, so none shows.
+  // What openFor() can answer. After other_chat the Brand has moved on to
+  // another chat, where a note about this card would be wrong: none shows.
   const CHOOSER_RESULTS = Object.freeze(['opened', 'unavailable', 'other_chat', 'busy'])
   const TEXT = Object.freeze({
+    checking: 'Checking availability…',
     chooserUnavailable: 'Booking couldn’t open for this Starter right now.',
+    chooserBusy: 'Booking is already opening. Give it a moment.',
     declineTitle: 'Decline this call request?',
     declineBody: 'This tells the Starter this time doesn’t work for you.',
     keep: 'Keep it',
@@ -147,6 +153,8 @@
     let styleEl = null
     let noteEl = null
     let noteTimer = null
+    let checkingTimer = null
+    let checkingEl = null
     let dialog = null
     let last = null
     const counts = { book: 0, decline: 0 }
@@ -224,19 +232,43 @@
       if (noteEl) {
         noteEl.remove()
         noteEl = null
+        checkingEl = null
       }
+    }
+
+    function drawNote(text, button) {
+      hideNote()
+      if (!text || !ensureLayer()) return false
+      measure()
+      noteEl = h('div', { class: 'cra-note', role: 'status', 'aria-live': 'polite', [NOTE_ATTRIBUTE]: true }, [
+        h('span', { class: 'cra-note-text', text }),
+        button,
+      ])
+      layer.appendChild(noteEl)
+      return true
+    }
+
+    // While Book waits: a note without an OK, gone when the wait ends. The
+    // wait has its own time limit (openFor() in v3/messages-calls.js).
+    function startChecking() {
+      stopChecking()
+      checkingTimer = later(() => {
+        checkingTimer = null
+        if (!destroyed && !dialog && drawNote(TEXT.checking)) checkingEl = noteEl
+      }, CHECKING_MS)
+    }
+
+    function stopChecking() {
+      if (checkingTimer !== null) {
+        cancelLater(checkingTimer)
+        checkingTimer = null
+      }
+      if (checkingEl) hideNote()
     }
 
     // A plain note over the chat: text only, an OK, gone after a while.
     function showNote(text) {
-      hideNote()
-      if (!text || !ensureLayer()) return
-      measure()
-      noteEl = h('div', { class: 'cra-note', role: 'status', 'aria-live': 'polite', [NOTE_ATTRIBUTE]: true }, [
-        h('span', { class: 'cra-note-text', text }),
-        h('button', { type: 'button', class: 'cra-small', 'data-a': 'note-ok', text: TEXT.ok }),
-      ])
-      layer.appendChild(noteEl)
+      if (!drawNote(text, h('button', { type: 'button', class: 'cra-small', 'data-a': 'note-ok', text: TEXT.ok }))) return
       noteTimer = later(() => {
         noteTimer = null
         hideNote()
@@ -316,14 +348,19 @@
         // No booking flow took the event: the existing Schedule a call
         // chooser, for this card's chat only.
         let chooser = 'unavailable'
+        if (calls) startChecking()
         try {
           const answer = calls ? await calls.openFor(input.conversationId) : chooser
           if (CHOOSER_RESULTS.includes(answer)) chooser = answer
-        } catch (error) {}
+        } catch (error) {
+        } finally {
+          stopChecking()
+        }
         if (destroyed) return
         remember('book', result, { chooser })
         if (chooser === 'unavailable') showNote(TEXT.chooserUnavailable)
-        else if (chooser !== 'opened') warn('chooser not opened (' + chooser + ')')
+        else if (chooser === 'busy') showNote(TEXT.chooserBusy)
+        if (chooser === 'other_chat' || chooser === 'busy') warn('chooser not opened (' + chooser + ')')
       } finally {
         busy.book = false
       }
@@ -422,6 +459,7 @@
     function destroy() {
       if (destroyed) return
       destroyed = true
+      stopChecking()
       hideNote()
       closeDialog()
       for (const cleanup of cleanups.splice(0)) {
@@ -462,7 +500,7 @@
     // Id-free state for the staging checker: never ids, times or text from
     // the card.
     function snapshot() {
-      const note = noteEl ? noteEl.querySelector('.cra-note-text') || null : null
+      const note = noteEl && !checkingEl ? noteEl.querySelector('.cra-note-text') || null : null
       return {
         installed: !destroyed,
         role: role || '',
@@ -470,6 +508,7 @@
         chooserAvailable: Boolean(calls),
         last: last ? Object.assign({}, last) : null,
         note: note ? String(note.textContent || '') : '',
+        checking: Boolean(checkingEl),
         dialog: dialog ? 'decline' : '',
         counts: Object.assign({}, counts),
       }
@@ -518,6 +557,7 @@
     DIALOG_ATTRIBUTE,
     CONFIRM_ATTRIBUTE,
     NOTE_MS,
+    CHECKING_MS,
     NOTE_TOP_PX,
   })
 

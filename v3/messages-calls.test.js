@@ -6,7 +6,7 @@ const brand = { id: 'mem_brand', planConnections: [{ planId: 'pln_new-paid-plan-
 const starter = { id: 'mem_starter', planConnections: [{ planId: 'pln_dorxata-test-free-plan-dvcg0k8o', active: true, status: 'ACTIVE' }] }
 const event = (id = 'a') => ({ conversation: { id }, others: [{ id: 'mem_' + id }] })
 const result = types => ({ configs: types.map(type => ({ is_paid: type === 'paid' })) })
-const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r }); return { promise, resolve } }
+const deferred = () => { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j }); return { promise, resolve, reject } }
 function setup(overrides = {}) {
   const calls = { clear: 0, shown: [], opened: [], unavailable: [] }
   const controller = createController({ member: brand,
@@ -281,6 +281,98 @@ test('openFor says busy while Schedule a call is already opening, and other_chat
   recheck.resolve(result(['free']))
   assert.equal(await opening, 'other_chat')
   assert.equal(calls.opened.length, 0)
+})
+
+// JP's review of #1236 (2026-12-23): the recheck needs a limit too.
+test('openFor gives up on a recheck that never comes; the control stays, and the next press works', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const hung = deferred()
+  let reads = 0
+  const { controller, calls } = setup({ discover: () => ++reads === 2 ? hung.promise : Promise.resolve(result(['free'])) })
+  await controller.select(event('a'))
+  let answer = null
+  const opening = controller.openFor('a').then(value => { answer = value })
+  t.mock.timers.tick(9999)
+  await new Promise(r => setImmediate(r))
+  assert.equal(answer, null)
+  t.mock.timers.tick(1)
+  await opening
+  assert.equal(answer, 'unavailable')
+  assert.equal(calls.clear, 1)
+  assert.equal(calls.unavailable.length, 0)
+  assert.equal(await controller.openFor('a'), 'opened')
+  // The hung request answers after all: nothing more opens.
+  hung.resolve(result(['free']))
+  await new Promise(r => setImmediate(r))
+  assert.equal(calls.opened.length, 1)
+})
+
+test('a recheck that fails after the limit is dropped too', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const hung = deferred()
+  let reads = 0
+  const { controller, calls } = setup({ discover: () => ++reads === 2 ? hung.promise : Promise.resolve(result(['free'])) })
+  await controller.select(event('a'))
+  const opening = controller.openFor('a')
+  t.mock.timers.tick(10000)
+  assert.equal(await opening, 'unavailable')
+  hung.reject(Error('offline'))
+  await new Promise(r => setImmediate(r))
+  assert.equal(calls.clear, 1)
+  assert.equal(await controller.openFor('a'), 'opened')
+})
+
+test('the recheck has its own 10 s, so a slow first answer does not use it up', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const first = deferred()
+  const recheck = deferred()
+  let reads = 0
+  const { controller } = setup({ discover: () => ++reads === 1 ? first.promise : recheck.promise })
+  controller.select(event('a'))
+  const opening = controller.openFor('a')
+  t.mock.timers.tick(8000)
+  first.resolve(result(['free']))
+  await new Promise(r => setImmediate(r))
+  assert.equal(reads, 2)
+  t.mock.timers.tick(8000)
+  recheck.resolve(result(['free']))
+  assert.equal(await opening, 'opened')
+})
+
+test('selecting another chat ends a hung recheck at once, and that chat\'s Book works', async () => {
+  let reads = 0
+  const { controller, calls } = setup({ discover: () => ++reads === 2 ? new Promise(() => {}) : Promise.resolve(result(['free'])) })
+  await controller.select(event('a'))
+  const opening = controller.openFor('a')
+  await controller.select(event('b'))
+  assert.equal(await opening, 'other_chat')
+  assert.equal(await controller.openFor('b'), 'opened')
+  assert.deepEqual(calls.opened.map(r => r.conversationId), ['b'])
+})
+
+test('openFor looks again when TalkJS selects the same chat during the recheck', async () => {
+  let reads = 0
+  const { controller, calls } = setup({ discover: () => ++reads === 2 ? new Promise(() => {}) : Promise.resolve(result(['free'])) })
+  await controller.select(event('a'))
+  const opening = controller.openFor('a')
+  await controller.select(event('a'))
+  assert.equal(await opening, 'opened')
+  assert.deepEqual(calls.opened.map(r => r.conversationId), ['a'])
+})
+
+test('the page\'s own Schedule a call button is unchanged: its recheck has no limit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const recheck = deferred()
+  let reads = 0
+  const { controller, calls } = setup({ discover: () => ++reads === 2 ? recheck.promise : Promise.resolve(result(['free'])) })
+  await controller.select(event('a'))
+  const opening = controller.open()
+  t.mock.timers.tick(60000)
+  await new Promise(r => setImmediate(r))
+  assert.equal(calls.opened.length, 0)
+  recheck.resolve(result(['free']))
+  assert.equal(await opening, true)
+  assert.equal(calls.opened.length, 1)
 })
 
 test('openFor never opens for a Starter', async () => {

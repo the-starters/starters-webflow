@@ -125,6 +125,7 @@ import {
   LOCAL_CODE_FILES,
   AVAILABILITY_READ_URL,
   evaluateCardButtonsEarlyBook,
+  evaluateCardButtonsStuckBook,
   PANEL_MARKER,
   PANEL_OPEN_PICKER_SOURCE,
   PANEL_READ_SOURCE,
@@ -3301,7 +3302,7 @@ test('--screenshot names files by role and UTC time, and prints the file name on
   assert.equal(screenshotFileName('brand', when), 'brand-chat.20261216-101507.png');
   assert.throws(() => screenshotFileName('admin', when), /unknown role/);
   // --card-buttons names the moment: a note or the Decline dialog on the Brand's pane.
-  assert.deepEqual([...SCREENSHOT_MOMENTS], ['chat', 'not-open-note', 'book-note', 'decline-confirm', 'decline-note']);
+  assert.deepEqual([...SCREENSHOT_MOMENTS], ['chat', 'not-open-note', 'book-note', 'book-checking', 'decline-confirm', 'decline-note']);
   assert.equal(screenshotFileName('brand', when, 'decline-confirm'), 'brand-decline-confirm.20261216-101507.png');
   assert.equal(screenshotFileName('brand', when, 'chat'), screenshotFileName('brand', when));
   assert.throws(() => screenshotFileName('brand', when, '../x'), /unknown screenshot moment/);
@@ -3597,11 +3598,11 @@ const NOT_OPEN_TEXT = adapterModule.REASONS.not_open;
 const NOT_CONNECTED_TEXT = adapterModule.REASONS.backend_not_connected;
 
 // What pageCardButtons returns on the Brand's page.
-function buttonsValue({ last = null, note = '', dialog = '', events = [], chooser = {}, counts = { book: 0, decline: 0 }, mode = 'client', role = 'brand', chooserAvailable = true } = {}) {
+function buttonsValue({ last = null, note = '', checking = false, dialog = '', events = [], chooser = {}, counts = { book: 0, decline: 0 }, mode = 'client', role = 'brand', chooserAvailable = true } = {}) {
   return {
     onStaging: true,
     apiPresent: true,
-    snapshot: { installed: true, role, mode, chooserAvailable, last, note, dialog, counts },
+    snapshot: { installed: true, role, mode, chooserAvailable, last, note, checking, dialog, counts },
     events,
     chooser: Object.fromEntries(CHOOSER_MODALS.map((name) => [name, chooser[name] === true])),
     notOpenText: NOT_OPEN_TEXT,
@@ -3712,7 +3713,7 @@ test('e2e 1: the chooser opened, showed on the page and was closed again', () =>
   for (const [schedule, reason] of why) assert.deepEqual(evaluateCardButtonsChooser({ ...shut, schedule }, closed), fail(name, reason), reason);
 });
 
-test('an early Book: nothing shows while availability loads, then the chooser opens and is closed again', () => {
+test('an early Book: only "Checking availability" shows while it loads, then the chooser opens and is closed again', () => {
   const name = CHECKS.cardButtonsEarlyBook;
   const loading = { shown: false, greyed: false };
   const at = (book, overrides) => {
@@ -3720,7 +3721,7 @@ test('an early Book: nothing shows while availability loads, then the chooser op
     return { ...value, schedule: loading, snapshot: { ...value.snapshot, counts: { ...value.snapshot.counts, book } } };
   };
   const before = at(0, {});
-  const waiting = at(1, {});
+  const waiting = at(1, { checking: true });
   const opened = { last: { action: 'book', result: 'ok', handled: false, chooser: 'opened' }, chooser: { 'popup-booking-main': true } };
   const closed = { ok: true, stillOpen: false };
   assert.deepEqual(evaluateCardButtonsEarlyBook(before, waiting, at(1, opened), closed), pass(name));
@@ -3733,10 +3734,40 @@ test('an early Book: nothing shows while availability loads, then the chooser op
     // What JP saw: the note at once, for a Starter who is bookable.
     [before, at(1, { note }), at(1, opened), closed, `a note showed while availability was still loading: ${note}`],
     [before, at(1, { chooser: { 'popup-booking': true } }), at(1, opened), closed, 'the chooser opened before availability had loaded'],
+    [before, at(1, {}), at(1, opened), closed, 'the press looked dead: no "Checking availability" while it waited'],
     [before, waiting, at(1, { ...opened, chooser: {} }), closed, 'the module says it opened, but no booking modal is open on the page'],
     [before, waiting, at(1, opened), { ok: true, stillOpen: true }, 'the chooser is still open after closing it'],
   ];
   for (const [b, w, a, c, reason] of cases) assert.deepEqual(evaluateCardButtonsEarlyBook(b, w, a, c), fail(name, reason), reason);
+});
+
+test('a stuck Book: it gives up with a note, a late answer opens nothing, and the next press opens the chooser', () => {
+  const name = CHECKS.cardButtonsStuckBook;
+  const at = (book, overrides) => buttonsValue({ ...overrides, counts: { book, decline: 0 } });
+  const unavailable = { last: { action: 'book', result: 'ok', handled: false, chooser: 'unavailable' }, note: 'Booking couldn’t open for this Starter right now.' };
+  const opened = { last: { action: 'book', result: 'ok', handled: false, chooser: 'opened' }, chooser: { 'popup-booking-main': true } };
+  const good = {
+    before: at(1, {}), waiting: at(2, { checking: true }), gaveUp: at(2, unavailable), late: at(2, unavailable),
+    after: at(3, opened), closed: { ok: true, stillOpen: false },
+  };
+  assert.deepEqual(evaluateCardButtonsStuckBook(good), pass(name));
+  const cases = [
+    [{ before: null }, 'the card buttons could not be read before the press'],
+    [{ waiting: null }, 'the press did not reach the card buttons'],
+    [{ waiting: at(1, {}) }, 'the press did not reach the card buttons'],
+    [{ waiting: at(2, {}) }, 'the press looked dead: no "Checking availability" while it waited'],
+    [{ waiting: at(2, { checking: true, chooser: { 'popup-booking': true } }) }, 'the chooser opened before the recheck had answered'],
+    // What JP saw in the code: no note, no chooser, for as long as it hangs.
+    [{ gaveUp: at(2, { checking: true }) }, 'Book never gave up on the hung recheck'],
+    [{ gaveUp: null }, 'Book never gave up on the hung recheck'],
+    [{ gaveUp: at(2, { ...unavailable, checking: true }) }, '"Checking availability" stayed after Book gave up'],
+    [{ late: at(2, opened) }, 'the late answer opened the chooser by itself'],
+    [{ after: at(2, opened) }, 'the next press did nothing'],
+    [{ after: at(3, unavailable) }, 'the next press: the chooser did not open: Booking couldn’t open for this Starter right now.'],
+    [{ closed: { ok: true, stillOpen: true } }, 'the next press: the chooser is still open after closing it'],
+  ];
+  for (const [change, reason] of cases) assert.deepEqual(evaluateCardButtonsStuckBook({ ...good, ...change }), fail(name, reason), reason);
+  assert.equal(evaluateCardButtonsStuckBook().ok, false);
 });
 
 test('the early Book check holds the same availability read messages-calls.js makes', () => {

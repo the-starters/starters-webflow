@@ -6,7 +6,7 @@ const actions = require('./call-request-card-actions')
 const adapterApi = require('./call-request-adapter')
 const { createController: createScheduleController } = require('./messages-calls')
 
-const { createController, install, hostAllowed, ACTIONS, TEXT, X_ICON, NOTE_ATTRIBUTE, DIALOG_ATTRIBUTE, CONFIRM_ATTRIBUTE, LAYER_ATTRIBUTE, NOTE_MS, NOTE_TOP_PX } = actions
+const { createController, install, hostAllowed, ACTIONS, TEXT, X_ICON, NOTE_ATTRIBUTE, DIALOG_ATTRIBUTE, CONFIRM_ATTRIBUTE, LAYER_ATTRIBUTE, NOTE_MS, CHECKING_MS, NOTE_TOP_PX } = actions
 
 const STAGING = 'the-starters-3-0.webflow.io'
 const NOW = Date.parse('2026-12-15T21:45:00.000Z')
@@ -206,7 +206,7 @@ function page(options = {}) {
   const doc = fakeDocument()
   const container = new Node(doc, 'div')
   container.clientWidth = options.width || 1000
-  const calls = { actions: new Map(), events: [], chooserOpens: 0, chooserChats: [], sessions: 0, fetches: [], warnings: [], timers: [] }
+  const calls = { actions: new Map(), events: [], chooserOpens: 0, chooserChats: [], sessions: 0, fetches: [], warnings: [], timers: [], cleared: [] }
   const windowListeners = new Map()
   const win = {
     location: { hostname: options.hostname || STAGING },
@@ -271,7 +271,9 @@ function page(options = {}) {
       calls.timers.push({ fn, ms })
       return calls.timers.length
     },
-    clearTimeout() {},
+    clearTimeout(id) {
+      calls.cleared.push(id)
+    },
   })
   return {
     controller, calls, container, doc, win, isCurrent,
@@ -290,6 +292,12 @@ function page(options = {}) {
     },
     dialog() {
       return container.querySelector('[' + DIALOG_ATTRIBUTE + ']')
+    },
+    // Runs the newest "Checking availability" timer, unless it was cancelled.
+    waitedLong() {
+      const index = calls.timers.map((entry) => entry.ms).lastIndexOf(CHECKING_MS)
+      assert.ok(index >= 0, 'no checking timer')
+      if (!calls.cleared.includes(index + 1)) calls.timers[index].fn()
     },
   }
 }
@@ -358,12 +366,12 @@ test('Book hands the chooser the card\'s own conversation', async () => {
   assert.deepEqual(p.calls.chooserChats, [CONVERSATION])
 })
 
-test('Book on a card whose chat is no longer selected, or while the chooser is already opening, opens nothing and shows no note', async () => {
-  for (const chooser of ['other_chat', 'busy']) {
+test('Book opens nothing on a card whose chat is no longer selected (no note), or while the chooser is already opening (a note says so)', async () => {
+  for (const [chooser, note] of [['other_chat', ''], ['busy', TEXT.chooserBusy]]) {
     const p = page({ chooser })
     await p.press('book', card())
     assert.equal(p.calls.events.length, 1)
-    assert.equal(p.note(), '', chooser)
+    assert.equal(p.note(), note, chooser)
     assert.equal(p.controller.snapshot().last.chooser, chooser)
     assert.ok(p.calls.warnings.some((line) => line.includes('chooser not opened (' + chooser + ')')))
   }
@@ -429,6 +437,98 @@ test('Book never opens the chooser for another chat: the Brand switched chats wh
   assert.deepEqual(schedule.opened, [])
   assert.equal(p.note(), '')
   assert.equal(p.controller.snapshot().last.chooser, 'other_chat')
+})
+
+// JP's review of #1236 (2026-12-23): a press must never look dead.
+test('a Book press that takes a moment says it is checking, without an OK, until the chooser opens', async () => {
+  const schedule = scheduleCalls()
+  const p = page({ calls: schedule.calls })
+  schedule.calls.select(opensChat(CONVERSATION, 'mem_starter'))
+  const pressed = p.calls.actions.get(ACTIONS.book)(actionEvent(ACTIONS.book, card()))
+  await settle()
+  assert.equal(p.note(), '')
+  assert.equal(p.controller.snapshot().checking, false)
+  p.waitedLong()
+  assert.equal(p.note(), TEXT.checking)
+  assert.equal(p.container.querySelectorAll('.cra-small').length, 0)
+  // The checker tells it apart from a note with a result.
+  assert.equal(p.controller.snapshot().checking, true)
+  assert.equal(p.controller.snapshot().note, '')
+  // It waits as long as the press does: no 12 s timer.
+  assert.equal(p.calls.timers.some((entry) => entry.ms === NOTE_MS), false)
+  schedule.reads[0].resolve(BOOKABLE)
+  await settle()
+  assert.equal(p.note(), TEXT.checking)
+  schedule.reads[1].resolve(BOOKABLE)
+  await pressed
+  assert.equal(p.note(), '')
+  assert.equal(p.controller.snapshot().checking, false)
+  assert.deepEqual(schedule.opened, [CONVERSATION])
+})
+
+test('a quick Book press never flashes the checking note', async () => {
+  const p = page()
+  await p.press('book', card())
+  p.waitedLong()
+  assert.equal(p.note(), '')
+})
+
+test('a recheck that hangs ends in the couldn\'t-open note, and Book works again on the next press', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const schedule = scheduleCalls()
+  const p = page({ calls: schedule.calls })
+  schedule.calls.select(opensChat(CONVERSATION, 'mem_starter'))
+  schedule.reads[0].resolve(BOOKABLE)
+  await settle()
+  const pressed = p.calls.actions.get(ACTIONS.book)(actionEvent(ACTIONS.book, card()))
+  await settle()
+  p.waitedLong()
+  assert.equal(p.note(), TEXT.checking)
+  t.mock.timers.tick(10000)
+  await pressed
+  assert.equal(p.note(), TEXT.chooserUnavailable)
+  assert.equal(p.controller.snapshot().last.chooser, 'unavailable')
+  const again = p.calls.actions.get(ACTIONS.book)(actionEvent(ACTIONS.book, card()))
+  await settle()
+  schedule.reads[2].resolve(BOOKABLE)
+  await again
+  assert.deepEqual(schedule.opened, [CONVERSATION])
+  assert.equal(p.note(), '')
+})
+
+test('switching chats during a hung recheck takes the checking note away and frees Book', async () => {
+  const schedule = scheduleCalls()
+  const p = page({ calls: schedule.calls })
+  schedule.calls.select(opensChat(CONVERSATION, 'mem_starter'))
+  schedule.reads[0].resolve(BOOKABLE)
+  await settle()
+  const pressed = p.calls.actions.get(ACTIONS.book)(actionEvent(ACTIONS.book, card()))
+  await settle()
+  p.waitedLong()
+  schedule.calls.select(opensChat('dm_other', 'mem_other'))
+  await pressed
+  assert.equal(p.note(), '')
+  assert.equal(p.controller.snapshot().last.chooser, 'other_chat')
+  // The next press goes through instead of being swallowed.
+  await p.press('book', card())
+  assert.equal(p.calls.events.length, 2)
+})
+
+test('the checking note stays out of the way of the decline dialog and of a page that was torn down', async () => {
+  let release
+  const p = page({ chooserGate: new Promise((resolve) => { release = resolve }) })
+  const pressed = p.calls.actions.get(ACTIONS.book)(actionEvent(ACTIONS.book, card()))
+  await settle()
+  await p.press('decline', card())
+  p.waitedLong()
+  assert.ok(p.dialog())
+  assert.equal(p.note(), '')
+  p.controller.destroy()
+  p.waitedLong()
+  assert.equal(p.container.querySelector('[' + LAYER_ATTRIBUTE + ']'), null)
+  release()
+  await pressed
+  assert.equal(p.note(), '')
 })
 
 test('a second Book press while the chooser is still opening does nothing', async () => {
