@@ -66,6 +66,12 @@
     free: XANO + '/api:tCpV3oqd/starter/free-call-settings/get/v3',
     paid: XANO + '/api:tCpV3oqd/starter/paid-call-settings/get/v3',
   })
+  // Server mode: the Starter's own calendar grant, and the open slots the
+  // booking calendar reads too. A Starter may read their own.
+  const STARTER_URL = XANO + '/api:tCpV3oqd/starter/get_by_memberstack/v3'
+  const AVAILABILITY_URL = XANO + '/api:tCpV3oqd/scheduler/get_availability/v3'
+  // The most one availability read may span.
+  const AVAILABILITY_SPAN_MS = 14 * 24 * 3600 * 1000
   // The Figma row (Starter states 11182:1774) is 64 px with a time in it.
   const PANEL_HEIGHT = 64
   const PANEL_FALLBACK_MS = 8000
@@ -436,6 +442,22 @@
     return { callTypes: [], reason: calendarConnected ? 'no_call_types' : 'calendar_not_connected' }
   }
 
+  // The Starter's longest active call service, from the same two reads. JP's
+  // backend refuses a start the longest one does not fit, so its open slots
+  // are the times that can be sent. null when there is none.
+  function longestService(reads) {
+    let longest = null
+    for (const type of ['free', 'paid']) {
+      const data = reads && reads[type] && reads[type].ok ? reads[type].data : null
+      for (const service of data && Array.isArray(data.services) ? data.services : []) {
+        if (!service || service.active !== true || !service.config_id) continue
+        const minutes = Number(service.duration_minutes || service.duration)
+        if (minutes > 0 && (!longest || minutes > longest.minutes)) longest = { configId: String(service.config_id), minutes }
+      }
+    }
+    return longest
+  }
+
   // The Starter's open request: the newest card from them that is open and
   // still bookable, or the request this page just sent, until its card shows
   // up in the chat. `closed` holds the requests that have ended: here, or by
@@ -693,7 +715,9 @@
     L + ' .scr-field{flex:1 1 0;min-width:0;display:flex;flex-direction:column;padding:8px 14px;background:#EEE;border:1.25px solid #EEE;border-radius:4px;cursor:pointer}' +
     L + ' .scr-field:focus-within{background:#fff;border-color:#1E211E}' +
     L + ' .scr-field span{font-size:12px;font-weight:400;line-height:1.7;color:#434B43;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-    L + ' .scr-field input{width:100%;min-width:0;margin:0;padding:0;border:0;outline:0;background:transparent;font-size:16px;font-weight:500;line-height:1;color:#1E211E}' +
+    L + ' .scr-field input,' + L + ' .scr-field select{width:100%;min-width:0;margin:0;padding:0;border:0;outline:0;background:transparent;font-size:16px;font-weight:500;line-height:1;color:#1E211E}' +
+    // The list of open times (server mode) looks like the time field.
+    L + ' .scr-field select{height:19px;padding-right:20px;appearance:none;-webkit-appearance:none;font-family:inherit;cursor:pointer;background:' + iconUrl('down16') + ' right center no-repeat}' +
     // The field's own picker button wears the Figma chevron (Chrome, Edge).
     L + ' .scr-field input::-webkit-calendar-picker-indicator{width:16px;height:16px;margin:0 0 0 4px;padding:0;opacity:1;cursor:pointer;background:' + iconUrl('down16') + ' center no-repeat}' +
     L + ' .scr-tz{display:flex;align-items:center;gap:8px;font-size:13px;line-height:1.7;color:#434B43}' +
@@ -828,6 +852,10 @@
     let panelReadies = 0
     let callTypesRead = null
     let callTypesState = null
+    let service = null
+    let grantId = ''
+    // Availability read for the open picker: { from, to, starts } in ms.
+    const openWindows = []
     const shown = { mode: '', text: '', at: 0 }
     const firstShownAt = { default: 0, suggest: 0, sent: 0, booked: 0 }
     const stats = { readTimeCalls: 0, readTimeFailures: 0, lastOutcome: '' }
@@ -1438,10 +1466,12 @@
       if (callTypesRead) return callTypesRead
       callTypesRead = Promise.all(['free', 'paid'].map((type) => xano(SETTINGS_URLS[type], { method: 'GET', headers: {} }, SETTINGS_TIMEOUT_MS)))
         .then(([free, paid]) => {
-          callTypesState = callTypesFrom({
+          const reads = {
             free: { ok: free.status === 200, status: free.status, data: free.data },
             paid: { ok: paid.status === 200, status: paid.status, data: paid.data },
-          })
+          }
+          service = longestService(reads)
+          callTypesState = callTypesFrom(reads)
           return callTypesState
         })
         .catch(() => {
@@ -1453,6 +1483,51 @@
           return result
         })
       return callTypesRead
+    }
+
+    // Server mode: the start times (ms) JP's backend accepts on one date in
+    // the Starter's timezone, oldest first. null when they cannot be read; the
+    // plain time field stays then, and the backend still refuses a bad time.
+    async function openTimes(dateValue) {
+      const midnight = fromInputs(dateValue, '00:00', starterTz)
+      if (!midnight || !service) return null
+      const p = parts(new Date(midnight.getTime() + 12 * 3600000), starterTz)
+      const next = addDays(p.y, p.mo, p.d, 1)
+      const to = zonedToUtc(next.y, next.mo, next.d, 0, 0, starterTz).getTime()
+      const from = Math.max(midnight.getTime(), now() + closeHours * 3600000)
+      if (from >= to) return []
+      let open = openWindows.find((read) => read.from <= from && read.to >= to)
+      if (!open) {
+        if (!grantId) {
+          const starter = await xano(STARTER_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ member_id: myId }),
+          }, SETTINGS_TIMEOUT_MS)
+          grantId = starter.status === 200 && starter.data && starter.data.nylas_grant_id ? String(starter.data.nylas_grant_id) : ''
+          if (!grantId) return null
+        }
+        const start = Math.ceil(from / 1000)
+        const query = new URLSearchParams({
+          grant_id: grantId,
+          configuration_id: service.configId,
+          start_time: String(start),
+          end_time: String(start + AVAILABILITY_SPAN_MS / 1000),
+          region: 'us',
+        })
+        const read = await xano(AVAILABILITY_URL + '?' + query.toString(), { method: 'GET', headers: {} }, READ_TIMEOUT_MS)
+        if (read.status !== 200 || !read.data || !Array.isArray(read.data.time_slots)) {
+          warn('open times could not be read')
+          return null
+        }
+        open = {
+          from,
+          to: start * 1000 + AVAILABILITY_SPAN_MS,
+          starts: read.data.time_slots.map((slot) => Number(slot && slot.start_time) * 1000).filter((at) => at > 0),
+        }
+        openWindows.push(open)
+      }
+      return open.starts.filter((at) => at >= from && at < to).sort((a, b) => a - b)
     }
 
     function openDialog(node, kind) {
@@ -1477,6 +1552,8 @@
       const timeInput = h('input', { type: 'time', step: '900', value: values.time, 'data-starters-call-request-time': true, 'aria-label': 'Time' })
       dateInput.value = values.date
       timeInput.value = values.time
+      // Server mode swaps in a list of the open times once they are read.
+      let timeField = timeInput
       // "Maya sees 6:00 PM in Berlin" (11180:1844), only when the zones differ.
       const tzLine = h('div', { class: 'scr-tz', 'data-starters-call-request-tz': true, hidden: true })
       // C (11182:1874): no calendar, so a link to where the Starter connects one.
@@ -1509,6 +1586,10 @@
       picker.sending = false
       picker.callTypes = null
       picker.source = source || ''
+      picker.timesRead = 0
+      // Read again each time: a slot may have been booked since.
+      openWindows.length = 0
+      picker.readingTimes = false
 
       function show(node, on) {
         if (on) node.removeAttribute('hidden')
@@ -1535,7 +1616,7 @@
       }
 
       function start() {
-        return fromInputs(dateInput.value, timeInput.value, starterTz)
+        return fromInputs(dateInput.value, timeField.value, starterTz)
       }
 
       function check() {
@@ -1554,7 +1635,7 @@
           ]))
         }
         show(tzLine, Boolean(at && brandTz !== starterTz))
-        send.disabled = picker.sending || !at || !picker.callTypes || !picker.callTypes.length
+        send.disabled = picker.sending || picker.readingTimes || !at || !picker.callTypes || !picker.callTypes.length
         picker.start = at
       }
 
@@ -1566,6 +1647,50 @@
         show(strip, noCalendar)
         setNote(missing && !noCalendar ? reasonText(result.reason) : '')
         setHelp(missing ? [] : result.callTypes)
+        check()
+        offerTimes()
+      }
+
+      function useTimeField(field) {
+        if (field === timeField) return
+        timeField.replaceWith(field)
+        timeField = field
+      }
+
+      // Server mode: the chosen date's open times as a list, with the time
+      // already in the field kept when it is one of them.
+      async function offerTimes() {
+        if (!adapter || adapter.mode !== 'server' || !picker.callTypes || !picker.callTypes.length || !dateInput.value) return
+        const own = ++picker.timesRead
+        const wanted = timeField.value
+        picker.readingTimes = true
+        setNote('Checking your calendar…', true)
+        check()
+        const times = await openTimes(dateInput.value).catch(() => null)
+        if (destroyed || dialog !== picker || own !== picker.timesRead) return
+        picker.readingTimes = false
+        setNote('')
+        if (!times) {
+          timeInput.value = wanted
+          useTimeField(timeInput)
+          return check()
+        }
+        const list = h('select', { 'data-starters-call-request-time': true, 'aria-label': 'Time' }, [h('option', { value: '', text: 'Pick a time' })])
+        const offered = new Set()
+        for (const at of times) {
+          const value = inputValues(new Date(at), starterTz).time
+          if (offered.has(value)) continue
+          offered.add(value)
+          list.appendChild(h('option', { value, text: format(new Date(at), starterTz).split(' · ')[1] }))
+        }
+        list.value = offered.has(wanted) ? wanted : ''
+        list.addEventListener('change', () => {
+          setNote('')
+          check()
+        })
+        useTimeField(list)
+        if (!offered.size) setNote('You have no open times that day. Pick another date.')
+        else if (wanted && !offered.has(wanted)) setNote(reasonText('calendar_clash'))
         check()
       }
 
@@ -1586,6 +1711,7 @@
       dateInput.addEventListener('input', () => {
         setNote('')
         check()
+        offerTimes()
       })
       timeInput.addEventListener('input', () => {
         setNote('')

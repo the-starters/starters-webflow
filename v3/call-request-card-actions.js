@@ -88,6 +88,8 @@
     checking: 'Checking availability…',
     chooserUnavailable: 'Booking couldn’t open for this Starter right now.',
     chooserBusy: 'Booking is already opening. Give it a moment.',
+    slotTaken: 'This time is no longer free.',
+    alreadyBooked: 'This call is already booked.',
     joinEarly: 'Join opens 10 minutes before the call.',
     joinUnavailable: 'The call link isn’t available right now.',
     joinBlocked: 'Your browser blocked the call. Allow pop-ups, then press Join again.',
@@ -150,7 +152,8 @@
   /**
    * Wire the two card buttons for one mounted inbox.
    * @param {object} options { inbox, role: 'brand'|'starter', container, calls?, isCurrent? }
-   *   calls is the v3/messages-calls.js controller ({ openFor }), or null.
+   *   calls is the v3/messages-calls.js controller ({ openFor, isSelected }),
+   *   or null.
    * @param {object} [env] test seams: window, document, adapter (the
    *   StartersCallRequestAdapter API), now, setTimeout, clearTimeout
    */
@@ -361,6 +364,49 @@
       }
     }
 
+    /* ---------- server mode: JP's backend ---------- */
+
+    // The Brand's timezone for the next card. Messages opens after sign-in,
+    // so each opening saves the browser's own; nothing waits for it.
+    async function saveTimezone() {
+      if (!adapter || adapter.mode !== 'server' || typeof adapter.saveTimezone !== 'function') return
+      try {
+        const result = await adapter.saveTimezone()
+        if (!result || result.ok !== true) warn('timezone not saved (' + ((result && result.reason) || 'unavailable') + ')')
+      } catch (error) {
+        warn('timezone not saved (unavailable)')
+      }
+    }
+
+    // Before Book opens: is the card's exact time still bookable, and as
+    // what? Answers { note } to show, or { exact } for openFor(). The time
+    // comes from the backend, never from the card, which anyone in the chat
+    // can forge.
+    async function checkTime(target) {
+      const checked = await adapter.check(target)
+      if (!checked || checked.ok !== true) return { note: (checked && checked.message) || reasonText(checked && checked.reason) }
+      const { request, services } = checked
+      if (request.status === 'slot_taken') return { note: TEXT.slotTaken }
+      if (request.status === 'booked') return { note: TEXT.alreadyBooked }
+      if (request.status !== 'open') return { note: reasonText('not_open') }
+      if (!services || !services.length) return { note: TEXT.chooserUnavailable }
+      let told = false
+      return {
+        exact: {
+          startUtc: request.startUtc,
+          services,
+          // One check after the booking, so the card shows Booked at once.
+          onBooked() {
+            if (told) return
+            told = true
+            Promise.resolve(adapter.check(target)).then((result) => {
+              if (!result || result.ok !== true) warn('card not refreshed after booking')
+            }).catch(() => warn('card not refreshed after booking'))
+          },
+        },
+      }
+    }
+
     /* ---------- Book this call ---------- */
 
     async function onBook(event) {
@@ -388,10 +434,21 @@
         if (result.handled) return remember('book', result, { chooser: 'not-needed' })
         // No booking flow took the event: the existing Schedule a call
         // chooser, for this card's chat only.
+        // In server mode, for its exact time only.
         let chooser = 'unavailable'
+        let note = TEXT.chooserUnavailable
         if (calls) startChecking()
         try {
-          const answer = calls ? await calls.openFor(input.conversationId) : chooser
+          const server = calls && adapter.mode === 'server'
+          const time = server ? await checkTime({ conversationId: input.conversationId, requestId: result.request.requestId }) : {}
+          if (destroyed) return
+          let answer = chooser
+          if (time.exact) answer = await calls.openFor(input.conversationId, time.exact)
+          else if (time.note) {
+            note = time.note
+            // The Brand may have left the chat while the backend answered.
+            if (typeof calls.isSelected === 'function' && !calls.isSelected(input.conversationId)) answer = 'other_chat'
+          } else if (calls) answer = await calls.openFor(input.conversationId)
           if (CHOOSER_RESULTS.includes(answer)) chooser = answer
         } catch (error) {
         } finally {
@@ -399,7 +456,7 @@
         }
         if (destroyed) return
         remember('book', result, { chooser })
-        if (chooser === 'unavailable') showNote(TEXT.chooserUnavailable)
+        if (chooser === 'unavailable') showNote(note)
         else if (chooser === 'busy') showNote(TEXT.chooserBusy)
         if (chooser === 'other_chat' || chooser === 'busy') warn('chooser not opened (' + chooser + ')')
       } finally {
@@ -574,6 +631,7 @@
         win.addEventListener('resize', onResize)
         cleanups.push(() => win.removeEventListener('resize', onResize))
       }
+      saveTimezone()
     }
 
     // Id-free state for the staging checker: never ids, times or text from

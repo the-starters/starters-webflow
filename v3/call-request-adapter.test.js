@@ -950,12 +950,7 @@ function contractMismatches(markdown) {
     const match = /^`((?:talkjs|member)\/[^`]+)`$/.exec(cells[1] || '')
     if (match) paths[cells[0]] = match[1]
   }
-  const expected = {
-    ...Object.fromEntries(Object.entries(ENDPOINTS).map(([name, endpoint]) => [name, endpoint.slice(1)])),
-    // Built by JP; the page does not call them yet.
-    check: 'talkjs/call-request/check/v3',
-    set_timezone: 'member/set_timezone/v3',
-  }
+  const expected = Object.fromEntries(Object.entries(ENDPOINTS).map(([name, endpoint]) => [name, endpoint.slice(1)]))
   if (!same(sorted(Object.entries(paths).map(String)), sorted(Object.entries(expected).map(String)))) problems.push('endpoints')
   for (const name of Object.keys(expected)) {
     if (!markdown.split('\n').includes('### ' + name)) problems.push(`no "### ${name}" section`)
@@ -1182,4 +1177,81 @@ test('US-007: with PostHog missing or throwing, the real posthog-track.js swallo
     throw new Error('capture failed')
   })
   assert.doesNotThrow(() => trackAction(ANALYTICS_EVENTS.sent, { role: 'starter' }, { window: throwing.sandbox, now: () => NOW }))
+})
+
+/* ---------------------------- check and timezone ---------------------------- */
+
+test('server mode check brings the request up to date and names what can be booked at its time', async () => {
+  const { adapter, http } = setup({
+    mode: 'server',
+    role: 'brand',
+    responses: [{ status: 200, body: {
+      request: serverRequest(),
+      services: [
+        { call_type: 'free', config_id: 'cfg-free', duration: 30, price_cents: 0, currency: 'USD' },
+        { call_type: 'paid', config_id: 'cfg-paid', duration: 60, price_cents: 10000, currency: 'USD' },
+        // Nothing the page could book.
+        { call_type: 'group', config_id: 'cfg-x', duration: 30 },
+        { call_type: 'free', config_id: '', duration: 30 },
+        { call_type: 'free', config_id: 'cfg-y', duration: 0 },
+        null,
+      ],
+    } }],
+  })
+  const result = await adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })
+  assert.equal(http.calls.length, 1)
+  assert.equal(http.calls[0].url, BASE + '/talkjs/call-request/check/v3')
+  assert.deepEqual(http.calls[0].body, { conversation_id: CONVERSATION, request_id: 'req_123' })
+  assert.equal(result.ok, true)
+  assert.equal(result.request.status, 'open')
+  assert.equal(result.request.startUtc, START)
+  assert.deepEqual(result.services, [
+    { callType: 'free', configId: 'cfg-free', duration: 30 },
+    { callType: 'paid', configId: 'cfg-paid', duration: 60 },
+  ])
+})
+
+test('either person may check a request, and a closed one comes back with no services', async () => {
+  for (const role of ['starter', 'brand']) {
+    const { adapter } = setup({ mode: 'server', role, responses: [{ status: 200, body: { request: serverRequest({ status: 'slot_taken' }) } }] })
+    const result = await adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })
+    assert.equal(result.request.status, 'slot_taken')
+    assert.deepEqual(result.services, [])
+  }
+  const lost = setup({ mode: 'server', responses: [{ status: 404, body: { message: 'not_found' } }] })
+  assert.equal((await lost.adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })).reason, 'not_found')
+})
+
+test('saveTimezone sends the browser\'s zone, or the one it is given, and never a made-up one', async () => {
+  const { adapter, http } = setup({ mode: 'server', responses: [
+    { status: 200, body: { timezone: 'x' } }, { status: 200, body: { timezone: 'America/New_York' } },
+  ] })
+  const own = Intl.DateTimeFormat().resolvedOptions().timeZone
+  assert.deepEqual(await adapter.saveTimezone(), { ok: true, mode: 'server', timezone: own })
+  assert.equal((await adapter.saveTimezone('America/New_York')).ok, true)
+  assert.deepEqual(http.calls.map((call) => call.url), [BASE + '/member/set_timezone/v3', BASE + '/member/set_timezone/v3'])
+  assert.deepEqual(http.calls.map((call) => call.body), [{ timezone: own }, { timezone: 'America/New_York' }])
+  for (const zone of ['Mars/Olympus', '', null, 5]) {
+    const refused = await adapter.saveTimezone(zone)
+    assert.equal(refused.reason, 'invalid')
+    assert.equal(refused.field, 'timezone')
+  }
+  assert.equal(http.calls.length, 2)
+})
+
+test('saveTimezone and check retry one 401 with a fresh bearer', async () => {
+  const zone = setup({ mode: 'server', responses: [{ status: 401 }, { status: 200, body: { timezone: 'Asia/Dubai' } }] })
+  assert.equal((await zone.adapter.saveTimezone('Asia/Dubai')).ok, true)
+  assert.deepEqual(zone.bearerCalls, [{ forceRefresh: false }, { forceRefresh: true }])
+  const check = setup({ mode: 'server', responses: [{ status: 401 }, { status: 401 }] })
+  assert.equal((await check.adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })).reason, 'auth')
+})
+
+test('client mode calls neither: the switch is off', async () => {
+  const { adapter, http } = setup()
+  assert.equal((await adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })).reason, 'backend_not_connected')
+  assert.equal((await adapter.saveTimezone()).reason, 'backend_not_connected')
+  assert.equal(http.calls.length, 0)
+  assert.equal((await adapter.check({ conversationId: '', requestId: 'req_123' })).field, 'conversationId')
+  assert.equal((await adapter.check({ conversationId: CONVERSATION, requestId: 'no spaces' })).field, 'requestId')
 })

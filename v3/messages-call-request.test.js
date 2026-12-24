@@ -1912,3 +1912,153 @@ test('US-007: off the staging hosts the row sends no event, even when its contro
   rowButton(p, 'dismiss').click()
   assert.deepEqual(t.events, [])
 })
+
+/* ------------------------------ the picker's open times (server mode) ------------------------------ */
+
+const OWNER_PATH = '/starter/get_by_memberstack/v3'
+const SLOTS_PATH = '/scheduler/get_availability/v3'
+const seconds = (iso) => Date.parse(iso) / 1000
+// Thursday 4, 5 and 6 PM in Berlin, and Friday 9 AM.
+const OPEN = ['2026-12-17T15:00:00.000Z', THURSDAY_5PM, '2026-12-17T17:00:00.000Z', '2026-12-18T08:00:00.000Z']
+const withServices = (free, paid) => ({
+  free: json(200, Object.assign({}, BOOKABLE(true), { services: free })),
+  paid: json(200, Object.assign({}, BOOKABLE(Boolean(paid)), { services: paid || [] })),
+})
+const FREE_SERVICE = { config_id: 'cfg-free', duration_minutes: 30, active: true, sync_status: 'ready' }
+const PAID_SERVICE = { config_id: 'cfg-paid', duration: 60, active: true, sync_status: 'ready' }
+
+async function serverPicker(options = {}) {
+  const requests = []
+  const p = await overlayPage(Object.assign({
+    adapterOptions: { mode: 'server' },
+    settings: withServices([FREE_SERVICE]),
+    serverFetch: async (url, init) => {
+      requests.push({ url, init })
+      if (url.includes(OWNER_PATH)) return options.owner || json(200, { id: 7, nylas_grant_id: 'grant-1' })
+      if (url.includes(SLOTS_PATH)) return typeof options.slots === 'function' ? options.slots() : options.slots || json(200, { time_slots: OPEN.map((iso) => ({ start_time: seconds(iso), end_time: seconds(iso) + 1800 })) })
+      return json(500, {})
+    },
+  }, options.page))
+  rowButton(p, 'open-picker').click()
+  await settle()
+  const field = () => p.container.querySelector('[data-starters-call-request-time]')
+  return {
+    p, requests, field,
+    picker: () => p.controller.snapshot().picker,
+    slotReads: () => requests.filter((entry) => entry.url.includes(SLOTS_PATH)).map((entry) => new URL(entry.url).searchParams),
+    options: () => field().children.map((option) => [option.getAttribute('value'), option.textContent]),
+    async pick(date) {
+      const input = p.container.querySelector('[data-starters-call-request-date]')
+      input.value = date
+      input.dispatch('input')
+      await settle()
+    },
+  }
+}
+
+test('server mode: the picker lists the Starter\'s open times on that date, with the suggested one picked', async () => {
+  const s = await serverPicker()
+  assert.equal(s.field().tagName, 'SELECT')
+  assert.deepEqual(s.options(), [['', 'Pick a time'], ['16:00', '4:00 PM'], ['17:00', '5:00 PM'], ['18:00', '6:00 PM']])
+  assert.deepEqual([s.picker().date, s.picker().time, s.picker().sendEnabled, s.picker().note], ['2026-12-17', '17:00', true, ''])
+  // The Starter's own calendar, read as the Starter, inside one read's limit.
+  const owner = s.requests.find((entry) => entry.url.includes(OWNER_PATH))
+  assert.deepEqual(JSON.parse(owner.init.body), { member_id: ME })
+  assert.match(owner.init.headers.Authorization, /^Bearer /)
+  const [query] = s.slotReads()
+  assert.deepEqual([query.get('grant_id'), query.get('configuration_id')], ['grant-1', 'cfg-free'])
+  assert.equal(Number(query.get('end_time')) - Number(query.get('start_time')), 14 * 86400)
+  // Friday is in the same read.
+  await s.pick('2026-12-18')
+  assert.deepEqual(s.options(), [['', 'Pick a time'], ['09:00', '9:00 AM']])
+  assert.equal(s.slotReads().length, 1)
+})
+
+test('server mode: a time that is not open cannot be sent, and the picker says so', async () => {
+  const s = await serverPicker()
+  await s.pick('2026-12-18')
+  // 5 PM is not open on Friday.
+  assert.deepEqual([s.picker().time, s.picker().sendEnabled, s.picker().note], ['', false, adapterApi.REASONS.calendar_clash])
+  s.field().value = '09:00'
+  s.field().dispatch('change')
+  assert.deepEqual([s.picker().sendEnabled, s.picker().note], [true, ''])
+  await s.pick('2026-12-19')
+  assert.deepEqual([s.options(), s.picker().sendEnabled, s.picker().note], [[['', 'Pick a time']], false, 'You have no open times that day. Pick another date.'])
+})
+
+test('server mode: with a Free Call and a Paid Call, the longer one decides the open times', async () => {
+  const s = await serverPicker({ page: { settings: withServices([FREE_SERVICE], [PAID_SERVICE]) } })
+  assert.equal(s.slotReads()[0].get('configuration_id'), 'cfg-paid')
+})
+
+test('server mode: today and other times inside the notice are never offered, and need no read', async () => {
+  const s = await serverPicker()
+  await s.pick('2026-12-16')
+  // The page's clock is Tue 15 Dec 10:45 PM: only the last hours of Wednesday
+  // are far enough away, and none of them is open.
+  assert.deepEqual(s.options(), [['', 'Pick a time']])
+  const reads = s.slotReads().length
+  await s.pick('2026-12-15')
+  assert.deepEqual(s.options(), [['', 'Pick a time']])
+  assert.equal(s.slotReads().length, reads)
+})
+
+test('server mode: opening the picker again reads the calendar again, but the call settings only once', async () => {
+  const s = await serverPicker()
+  s.p.container.querySelector('[data-starters-call-request-dialog]').querySelector('[data-a="close"]').click()
+  await settle()
+  assert.equal(s.p.controller.snapshot().dialog, '')
+  rowButton(s.p, 'open-picker').click()
+  await settle()
+  assert.equal(s.slotReads().length, 2)
+  assert.equal(s.requests.filter((entry) => entry.url.includes(OWNER_PATH)).length, 1)
+  assert.equal(s.picker().time, '17:00')
+})
+
+test('server mode: a date past the first two weeks reads its own', async () => {
+  const s = await serverPicker()
+  await s.pick('2027-01-20')
+  assert.equal(s.slotReads().length, 2)
+  // Midnight in Berlin on the chosen date.
+  assert.equal(Number(s.slotReads()[1].get('start_time')), seconds('2027-01-19T23:00:00.000Z'))
+})
+
+test('server mode: when the calendar cannot be read, the plain time field stays and the backend decides', async () => {
+  for (const options of [
+    { slots: json(500, {}) },
+    { owner: json(404, {}) },
+    { page: { settings: withServices([]) } },
+  ]) {
+    const s = await serverPicker(options)
+    assert.equal(s.field().tagName, 'INPUT')
+    assert.deepEqual([s.picker().time, s.picker().sendEnabled, s.picker().note], ['17:00', true, ''])
+  }
+})
+
+test('server mode: only the newest date\'s answer counts, and Send waits for it', async () => {
+  const answers = []
+  const slotsOn = (iso) => json(200, { time_slots: [{ start_time: seconds(iso), end_time: seconds(iso) + 1800 }] })
+  const s = await serverPicker({ slots: () => new Promise((resolve) => answers.push(resolve)) })
+  // Still reading: nothing can be sent yet.
+  assert.deepEqual([s.picker().sendEnabled, s.picker().note], [false, 'Checking your calendar…'])
+  await s.pick('2027-01-20')
+  await s.pick('2027-02-20')
+  assert.equal(answers.length, 3)
+  answers[2](slotsOn('2027-02-20T09:00:00.000Z'))
+  await settle()
+  assert.deepEqual(s.options(), [['', 'Pick a time'], ['10:00', '10:00 AM']])
+  // Late answers for dates the Starter has left change nothing.
+  answers[0](slotsOn(THURSDAY_5PM))
+  answers[1](slotsOn('2027-01-20T12:00:00.000Z'))
+  await settle()
+  assert.deepEqual(s.options(), [['', 'Pick a time'], ['10:00', '10:00 AM']])
+  assert.equal(s.picker().date, '2027-02-20')
+})
+
+test('client mode never reads the calendar: the picker keeps its free time field', async () => {
+  const p = await overlayPage({ settings: withServices([FREE_SERVICE]) })
+  rowButton(p, 'open-picker').click()
+  await settle()
+  assert.equal(p.container.querySelector('[data-starters-call-request-time]').tagName, 'INPUT')
+  assert.equal(p.controller.snapshot().picker.sendEnabled, true)
+})

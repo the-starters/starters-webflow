@@ -5468,7 +5468,8 @@ adapter's client mode.
   `requestId`, start time and call types. A listener that calls
   `preventDefault()` takes the booking over; otherwise the
   [Schedule a call chooser](#messages-call-entry) opens as it does today,
-  without the card's time (it picks slots itself).
+  without the card's time (it picks slots itself). In server mode it asks
+  JP's `check` first and opens for the card's exact time only.
 - **Decline** asks first, then calls `adapter.decline`, which raises
   `starters:call-request-decline`. In client mode it writes nothing and
   shows "This goes live when the booking backend is connected."
@@ -5495,7 +5496,7 @@ Brand books or declines one from the card. `CALL_REQUEST_MODE` at the top of
 the file is the only switch. `'client'` (staging, until JP's booking backend
 exists) posts an open card as the Starter through the page's TalkJS session,
 on the staging site and localhost only, and writes nothing else. `'server'`
-calls JP's endpoints. Book and decline raise the cancelable window events
+calls JP's endpoints, `check` and the timezone save included. Book and decline raise the cancelable window events
 `starters:call-request-book` and `starters:call-request-decline`, so JP's
 booking flow can take over. When no listener takes a booking, `book()`
 answers `handled: false`, so the card's Book this call can fall back to the

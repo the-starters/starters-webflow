@@ -24,8 +24,8 @@ Install steps and staging checks live in the
   that closes old cards is off. The front end is still in client mode: it
   posts open cards on staging, and every other write answers
   `backend_not_connected`.
-- The card already draws every status and field below. `check` and
-  `set_timezone` are not called by the page yet.
+- The card already draws every status and field below. The page's calls to
+  `check` and `set_timezone` are built, and run only in server mode.
 - Client mode has sent cards live on staging. The first live send (US-002
   e2e test 1) ran with the owner's go on 2026-12-15: one card sent as the
   test Starter, read back by both people with `call_request` custom data and
@@ -38,7 +38,8 @@ Install steps and staging checks live in the
 | --- | --- |
 | Starter row, time picker, AI time reading, the card's look (theme), the adapter | This project (front end) |
 | The call request table, the endpoints below, the calendar check, every card edit after the first send, matching a booking to its request, the closing job | JP |
-| The booking flow from the card: call type choice, payment, the booking itself | JP |
+| Booking from the card at its exact start time, through the site's own booking window | This project (front end) |
+| The booking endpoints and payment that window uses | JP |
 | The booking notice rule: how close to the call a request can still be booked, and so `closesUtc` and `too_soon` | JP. Decided on 2026-12-22: 24 hours. |
 | The AI read-time endpoint (US-003) | This project, outside this contract |
 
@@ -285,8 +286,8 @@ adapter does not know is dropped, not refused.
 | change | `talkjs/call-request/change/v3` | The Starter who sent the request, from the browser |
 | cancel | `talkjs/call-request/cancel/v3` | The Starter who sent the request, from the browser |
 | decline | `talkjs/call-request/decline/v3` | The Brand in the conversation, from the browser |
-| check | `talkjs/call-request/check/v3` | Either person in the conversation, from the browser. Not called by the page yet. |
-| set_timezone | `member/set_timezone/v3` | Any signed-in member, from the browser. Not called by the page yet. |
+| check | `talkjs/call-request/check/v3` | Either person in the conversation, from the browser |
+| set_timezone | `member/set_timezone/v3` | Any signed-in member, from the browser |
 
 There is no `booked` and no `expire` endpoint. The server finds the booking
 itself: a pending or confirmed booking between the same two members, at the
@@ -388,7 +389,8 @@ types to book:
 `POST member/set_timezone/v3` with `{ "timezone": "America/New_York" }`: the
 browser's own zone (`Intl.DateTimeFormat().resolvedOptions().timeZone`), sent
 after sign-in. It gives `brand_tz` on that Brand's next card. This is where the
-Brand's timezone comes from (JP, 2026-12-22).
+Brand's timezone comes from (JP, 2026-12-22). In server mode the page sends it
+each time `/messages` opens, for either person.
 
 ## Error reasons
 
@@ -446,12 +448,14 @@ Raised by `adapter.book()` when the Brand clicks Book this call on an open
 card. The adapter calls no endpoint. The booking flow listens and books the
 card's exact start time (`startUtc`) with one of the call types in `detail`.
 The server then finds the booking and the card becomes `booked`; `check` makes
-that immediate. Who builds that booking step is still open.
+that immediate.
 
 A listener that takes the booking calls `event.preventDefault()`, and
 `adapter.book()` answers `handled: true`. When no listener does,
 `handled` is `false` and the page's card buttons (US-006) open the existing
 Schedule a call chooser from [`v3/messages-calls.js`](../../v3/messages-calls.js).
+In server mode they ask `check` first and open it for the card's exact time
+only, then call `check` once more when the call is booked.
 See [Brand card buttons](MESSAGES-CALL-REQUEST-WIRING.md#brand-card-buttons).
 
 ### `starters:call-request-decline`
@@ -487,10 +491,13 @@ method resolves, never rejects.
 | `cancel({ conversationId, requestId })` | Starter | `backend_not_connected` | `cancel` endpoint |
 | `decline({ conversationId, messageId, custom })` | Brand | Decline event, then `backend_not_connected` | Decline event, then `decline` endpoint |
 | `book({ conversationId, messageId, custom })` | Brand | Book event | Book event |
+| `check({ conversationId, requestId })` | Either | `backend_not_connected` | `check` endpoint |
+| `saveTimezone(timezone?)` | Either | `backend_not_connected` | `set_timezone` endpoint, with the browser's zone by default |
 | `listCards({ conversationId })` | Either | Reads cards in the latest 30 messages through TalkJS | Same |
 
-- Success: `{ ok: true, mode, request }`, plus `handled` for book and decline
-  and `cards` for `listCards`. `request` is the card with `callTypes` as an
+- Success: `{ ok: true, mode, request }`, plus `handled` for book and decline,
+  `services` (`callType`, `configId`, `duration`) for check, and `cards` for
+  `listCards`. `request` is the card with `callTypes` as an
   array, `conversationId` and `messageId`.
 - `fromMessageAction(event)` turns a TalkJS `onCustomMessageAction` event into
   the input `book()` and `decline()` take. TalkJS puts the conversation on the
@@ -532,6 +539,4 @@ the same file.
 
 - Testing the endpoints with a signed-in member, and switching on the job that
   closes old requests.
-- The booking step from the card: call type choice, payment, and booking the
-  card's exact start time. Not agreed yet who builds it.
 - Letting production members in, at a later release.
