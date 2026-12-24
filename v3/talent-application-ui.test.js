@@ -283,13 +283,16 @@ function makeMarkup() {
   }
 }
 
-async function mount() {
+const DEFAULT_LOCATIONS = [
+  { name: 'Philippines', states: [{ name: 'Metro Manila', cities: [{ name: 'Makati' }] }] },
+]
+
+async function mount({ locations = DEFAULT_LOCATIONS } = {}) {
   TestMutationObserver.instances = []
   const markup = makeMarkup()
   const documentListeners = new Map()
   const fetches = []
   const logs = []
-  const locations = [{ name: 'Philippines', states: [{ name: 'Metro Manila', cities: [{ name: 'Makati' }] }] }]
   const document = {
     addEventListener(type, listener) {
       const listeners = documentListeners.get(type) || []
@@ -438,4 +441,51 @@ test('preserves validation, conditional fields, locations, and custom selects', 
   fire(mounted.form, 'input')
   assert.equal(mounted.next.classList.contains('disabled'), false)
   assert.equal(mounted.next.style.pointerEvents, 'auto')
+})
+
+function fillStepOneExceptLocation(mounted) {
+  mounted.email.value = 'private@example.com'
+  mounted.linkedin.value = 'https://linkedin.com/in/private-person'
+  mounted.phone.value = '+63 900 000 0000'
+  mounted.fullProfile.checked = true
+  fire(mounted.fullProfile, 'change')
+}
+
+function choose(select, value) {
+  select.value = value
+  fire(select, 'change')
+}
+
+test('a country without states can continue without a state or city', async () => {
+  for (const country of [{ name: 'Gibraltar', states: [] }, { name: 'Macau S.A.R.' }]) {
+    const mounted = await mount({ locations: [country] })
+    fillStepOneExceptLocation(mounted)
+    assert.equal(mounted.next.classList.contains('disabled'), true, `${country.name}: no country yet`)
+
+    choose(mounted.country, '0')
+    assert.equal(mounted.state.required, false, country.name)
+    assert.equal(mounted.state.disabled, true, country.name)
+    assert.equal(mounted.next.classList.contains('disabled'), false, country.name)
+    assert.equal(mounted.next.style.pointerEvents, 'auto', country.name)
+  }
+})
+
+test('a state is required again after a change to a country that has states', async () => {
+  const mounted = await mount({ locations: [{ name: 'Gibraltar', states: [] }, ...DEFAULT_LOCATIONS] })
+  fillStepOneExceptLocation(mounted)
+
+  choose(mounted.country, '0')
+  assert.equal(mounted.next.classList.contains('disabled'), false)
+
+  choose(mounted.country, '1')
+  assert.equal(mounted.state.required, true)
+  assert.equal(mounted.next.classList.contains('disabled'), true)
+
+  choose(mounted.state, '0')
+  assert.equal(mounted.next.classList.contains('disabled'), true, 'the city is still missing')
+  choose(mounted.city, 'Makati')
+  assert.equal(mounted.next.classList.contains('disabled'), false)
+
+  choose(mounted.country, '')
+  assert.equal(mounted.next.classList.contains('disabled'), true)
 })

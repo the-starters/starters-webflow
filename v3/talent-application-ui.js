@@ -331,6 +331,8 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (field) field.style.borderColor = '';
             });
 
+            // Some countries (Gibraltar, Macau, ...) have no states, so the state is not required there.
+            const stateSelectValue = stateSelect.required ? stateSelect.value.trim() : 'non-required';
             const citySelectValue = citySelect.required ? citySelect.value.trim() : 'non-required';
 
             if (
@@ -338,7 +340,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 linkedinVal === '' ||
                 phoneVal === '' ||
                 countrySelect.value === '' ||
-                stateSelect.value === '' ||
+                stateSelectValue === '' ||
                 citySelectValue === '' ||
                 (
                     !typeFull.checked &&
