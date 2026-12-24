@@ -5407,7 +5407,10 @@ The Starter's call request row is the other call entry on this page, staging
 only: `v3/messages.js` itself loads `call-request-adapter.js` and
 `messages-call-request.js` for Starters on the staging site, from its own
 jsDelivr ref. Nothing changes in the page head; see
-[Messages call request row](#messages-call-request-row).
+[Messages call request row](#messages-call-request-row). On the same gate it
+loads `call-request-card-actions.js` for Brands and Starters, and the card's
+Book this call falls back to this chooser; see
+[Messages call request card buttons](#messages-call-request-card-buttons).
 
 ### Messages call request row
 
@@ -5445,6 +5448,40 @@ the [wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action
 node --test v3/messages-call-request.test.js v3/messages.test.js
 ```
 
+### Messages call request card buttons
+
+`call-request-card-actions.js` handles the Book this call and Decline buttons
+the `the-starters-3-0` theme draws on an open call request card (US-006).
+JP's booking backend connects later; until then the buttons work in the
+adapter's client mode.
+
+- **Staging only.** `v3/messages.js` loads it, after the
+  [call request adapter](#call-request-adapter), for Brands and Starters on
+  the same exact-host gate as the row (`the-starters-3-0.webflow.io`,
+  `localhost`, `127.0.0.1`). thestarters.com and every other host request
+  neither file and get no new listener or global; `STARTERS_DEBUG` cannot
+  change that.
+- **Role.** The adapter is made with the viewer's role. A Starter's click
+  (on a card forged by a Brand) gets `not_allowed` and nothing shows.
+- **Book this call** raises `starters:call-request-book` with the card's
+  `requestId`, start time and call types. A listener that calls
+  `preventDefault()` takes the booking over; otherwise the
+  [Schedule a call chooser](#messages-call-entry) opens as it does today,
+  without the card's time (it picks slots itself).
+- **Decline** asks first, then calls `adapter.decline`, which raises
+  `starters:call-request-decline`. In client mode it writes nothing and
+  shows "This goes live when the booking backend is connected."
+- **Not open.** A card whose status is not open, or whose `closesUtc` has
+  passed, shows "This call request is no longer open." and nothing else.
+
+States, live-safety tests, the chooser's differences from Figma and the
+staging check `--card-buttons` are in the
+[wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#brand-card-buttons).
+
+```sh
+node --test v3/call-request-card-actions.test.js v3/messages.test.js
+```
+
 ### Call request adapter
 
 `call-request-adapter.js` is the one place the Messages call request front end
@@ -5460,8 +5497,9 @@ answers `handled: false`, so the card's Book this call can fall back to the
 Schedule a call chooser above. The card's custom data, the endpoints,
 the error reasons and the events are defined in the
 [hand-off contract](../docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md).
-`/messages` loads it for Starters on the staging site with the
-[call request row](#messages-call-request-row); status and the live send
+`/messages` loads it on the staging site for Starters with the
+[call request row](#messages-call-request-row) and for Brands with the
+[card buttons](#messages-call-request-card-buttons); status and the live send
 check are in the
 [wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#hand-off-contract-and-adapter).
 

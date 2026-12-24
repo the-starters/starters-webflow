@@ -28,9 +28,19 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   and the checker sees the deployed row. See
   [Starter action row and time picker](#starter-action-row-and-time-picker).
 - The call request card (US-005) is built in the `the-starters-3-0` theme
-  to Jerico's Figma design. Only the earlier mockup version is on the
-  TalkJS test-mode app's clone; the live app is untouched.
+  to Jerico's Figma design, merged to `main` in #1231. Since 2026-12-18 the
+  Figma version is the `the-starters-3-0` theme on the TalkJS test-mode app
+  that staging uses (byte-identical to `main`), so staging draws the card; the
+  live app is untouched.
   See [Call request card](#call-request-card).
+- The Brand's card buttons (US-006), Book this call and Decline, are built
+  and unit tested, front end only and staging only. Book raises the book event
+  and falls back to the Schedule a call chooser; Decline asks, then calls the
+  adapter, which in client mode writes nothing. JP's booking flow connects
+  later. Live on staging with this branch's code (2026-12-22): Book opened the
+  Schedule a call chooser for a bookable Starter, also when pressed while
+  availability was still loading, and Decline and the not-open note passed.
+  See [Brand card buttons](#brand-card-buttons).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15, with a per-load refresh marker on both tags so browsers never
   run a cached copy; thestarters.com still loads releases with the old tags
@@ -59,6 +69,8 @@ owner's go (see [Live send check](#live-send-check-owner-go-needed)),
 and `--send-suggested-request`, which sends one call request card through the
 Starter's row and runs only with the owner's go (see
 [Suggested send check](#suggested-send-check-owner-go-needed)).
+`--card-buttons` presses the card's buttons as the Brand but never books, pays
+or sends (see [Brand card buttons](#brand-card-buttons)).
 
 ### Run it
 
@@ -118,6 +130,12 @@ node scripts/staging-messages-e2e.mjs --local-code --send-suggested-request
 node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --screenshot ~/.starters-staging-qa/screenshots/us-005
 # The same with a taller tab and chat pane, so older cards fit in the image
 node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --screenshot ~/.starters-staging-qa/screenshots/us-005 --screenshot-height 1600
+
+# US-006: the full check, then on the Brand's page the card's Book this call
+# and Decline, pressed inside the TalkJS chat. Never books, pays or sends; the
+# Decline confirm runs only in client mode, where it writes nothing. Needs no
+# --theme: staging's default theme draws the card.
+node scripts/staging-messages-e2e.mjs --local-code --card-buttons
 
 # Unit tests for the script's helpers and in-page probe
 node --test scripts/staging-messages-e2e.test.mjs
@@ -231,9 +249,10 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--read-time` | The full check, then, in the Starter's page with its own Xano bearer, calls the US-003 read-time endpoint for the shared conversation twice and for a made-up conversation id once. Sends no message. The first call may make one OpenAI call on Xano and add one `call_time_read` row. See [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time). | All of the full check, plus `starter: read-time answers 200 with a valid status for the shared conversation`, `starter: read-time answers again from the cache` (same status and start time), `starter: read-time refuses a made-up conversation with 403`. |
 | `--read-time --expect-thursday-5pm` | `--read-time`, plus: before the calls, reads when the Starter's Thursday seed message was sent; the two shared-conversation calls send the page's timezone as both `starter_tz` and `brand_tz`; and the first answer must be `agreed` for the coming Thursday 17:00. Sends no message. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of `--read-time`, plus `starter: the Thursday seed messages are in the conversation` and `starter: read-time answers agreed for the coming Thursday 5pm`. |
 | `--seed-thursday-5pm` | Owner-approved, once. The full check, then sends two chat messages: the test Starter's question, then the test Brand's reply, each read back. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of the full check, plus `starter: Thursday seed message sent`, `starter: Thursday seed message shows in the conversation`, `brand: the Starter's Thursday seed message shows for the Brand`, `brand: Thursday seed message sent`, `brand: Thursday seed message shows in the conversation`. |
-| `--local-code` | Goes with the full check, `--call-request-row` or `--send-suggested-request`. In the checker's own Chrome only, DevTools Fetch interception serves this checkout's `v3/messages.js`, `messages-calls.js`, `messages-call-request.js` and `call-request-adapter.js` in place of `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/<file>` (any query). Only those four URLs are paused; nothing else is intercepted or changed. | `setup: local code files`, and per role `<role>: this checkout's Messages code served` (the Starter's page loads all four, the Brand's page only the two Messages files). |
+| `--local-code` | Goes with the full check, `--call-request-row`, `--send-suggested-request` or `--card-buttons`. In the checker's own Chrome only, DevTools Fetch interception serves this checkout's `v3/messages.js`, `messages-calls.js`, `messages-call-request.js`, `call-request-adapter.js` and `call-request-card-actions.js` in place of `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/<file>` (any query). Only those five URLs are paused; nothing else is intercepted or changed. | `setup: local code files`, and per role `<role>: this checkout's Messages code served` (the Starter's page loads all five; the Brand's page the two Messages files, the adapter and the card buttons, never the row). |
 | `--call-request-row` | US-004 e2e 1, 2 and 4. The full check, then on the Starter's page: the row, whether both row files carried the page tag's query, the one state the conversation's cards call for (the suggestion with its timing and the picker, opened through the row's own button and then closed; or Request sent for the agreed time with Change and Cancel), and the read-time count from DevTools Network events; on the Brand's page, after 10 s: no row and no read-time call. Sends nothing; the first read-time call may make one OpenAI call on Xano. See [Staging check of the row](#staging-check-of-the-row). | All of the full check, plus `starter: the Thursday seed messages are in the conversation`, `starter: call request row shows`, `starter: the row files carry the page tag's query`, `starter: expected row state: <state>`, then for the suggestion `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send`, or for an open request `starter: call request row shows Request sent for the agreed Thursday 5pm`, `starter: the row offers Change and Cancel, and no suggestion showed`, `starter: Request sent for shows within 5 s of the inbox mount`; then `starter: read-time called once on open, then not again without a new message`, `brand: no call request row`, `brand: no read-time call`. |
 | `--send-suggested-request` | Owner's go only. US-004 e2e 3. `--call-request-row`, then sends the suggested time once through the picker's own Send button. See [Suggested send check](#suggested-send-check-owner-go-needed). | All of `--call-request-row`, plus `starter: suggested request sent through the row`, `starter: the row shows Request sent for the suggested time`, `starter: the sent card is the newest open card at the suggested time`. |
+| `--card-buttons` | US-006 e2e 1 to 3. The full check, then on the Brand's page, inside the TalkJS chat: Book this call on a card whose booking has closed (e2e 3), then on an open card from the test Starter Book this call (e2e 1; the chooser is closed again with nothing picked) and Decline with its confirm (e2e 2, client mode only). Never books, pays or sends. Without an open card, e2e 1 and 2 say "not decided" and name the card they need. See [Staging check of the buttons](#staging-check-of-the-buttons). | All of the full check, plus `brand: card buttons installed as a Brand`, `brand: Book this call on a card that is no longer open shows the note and nothing else`, `brand: an open, bookable card from the Starter: found` (or `: not decided`), `brand: Book this call raises the book event with the card's requestId`, `brand: Book this call opens the Schedule a call chooser (closed again, nothing booked)`, `brand: Decline asks first, then calls adapter.decline (client mode writes nothing)`. |
 | `--theme <name>` | Goes with `--local-code`. US-005. The served `messages.js` has its one `TALKJS_THEME` line naming `<name>` (a clone such as `the-starters-3-0-qa`), in this checker's Chrome only; the checkout is not changed. A file without exactly one such line stops the run at setup. | `setup: served messages.js uses theme <name>`. |
 | `--screenshot <dir>` | Goes with the full check or `--call-request-row`. US-005. After each role's checks, sets that tab to 1280 × 900 and saves one PNG of `#talkjs-container` (DevTools `Page.captureScreenshot`, clipped to the pane) into `<dir>`, which must be outside any git work tree. Prints file names only. | `setup: screenshot folder`, and per role `<role>: chat pane screenshot saved (<role>-chat.<time>.png)`. |
 | `--screenshot-height <px>` | Goes with `--screenshot`. US-005. The capture tab is 1280 × `<px>` (a whole number from 600 to 2400; without the option it stays 1280 × 900). The Messages page gives `#talkjs-container` a fixed height (Webflow class `messages-app_container`, `height: 45rem`), so a taller tab alone shows no more chat: the checker also scrolls that tab to the top and stretches the pane to the tab's bottom (never shorter), in its own tab only, so TalkJS lays out a taller chat and older messages fit. | The screenshot lines add the pane's height: `<role>: chat pane screenshot saved (<file>, pane <n> px)`. |
@@ -275,9 +294,12 @@ profiles, never a saved session.
   owner-approved chat messages, and `--send-suggested-request`, which sends
   one call request card through the row's own Send button; none uses the
   composer.
+- Book a call, pay, or decline for real. `--card-buttons` closes the Schedule
+  a call chooser without pressing anything in it, and confirms Decline only
+  when the adapter is in client mode, where it writes nothing.
 - Open any host other than `the-starters-3-0.webflow.io`, or touch production.
   `--local-code` (and `--theme` with it) only changes what this checker's own
-  Chrome receives for four jsDelivr URLs; it changes nothing that anyone else
+  Chrome receives for five jsDelivr URLs; it changes nothing that anyone else
   loads.
 - Put a screenshot in git. `--screenshot` images show the test conversation
   (names and chat text), so they go only to the folder you name, which must be
@@ -299,6 +321,9 @@ The Starter's row does the same once per page load with the US-004 code
 (`--call-request-row`, or any Starter visit once it is on `main`), and its
 picker reads the Starter's own Free and Paid Call settings. A row check leaves
 the first-time tip as it was (it never presses Got it) and dismisses nothing.
+`--card-buttons` opens the Brand's Schedule a call chooser once, which reads
+the Starter's call settings and next free slots as a Brand's visit does, then
+closes it; its Decline confirm raises a browser event and writes nothing.
 
 ### How staging loads Messages
 
@@ -426,6 +451,22 @@ Live runs on staging with the owner, 2026-12-15:
 | State-aware `--call-request-row` (new: the row files' query check and the expected state from the conversation's cards), deployed `@main` with the marker live | 27 passed, 1 failed, exit 1. Expected state Request sent for the agreed Thursday 5pm (open request at that time); the row showed exactly that, with Change and Cancel and no suggestion, 0.4 s after the inbox mount; one read-time call on open and none after; no row and no read-time call for the Brand. The 1 failure: `starter: the row files carry the page tag's query: call-request-adapter.js did not carry the page tag's query`. The deployed `messages.js` predates the change that carries its query onto the row files (not merged yet), so the marker does not reach them there. No message sent. |
 | Same: `--local-code --call-request-row` | 31 passed, 0 failed, exit 0. Both row files carried the page tag's query, refresh marker included. Expected state Request sent for the agreed Thursday 5pm; the row showed exactly that, with Change and Cancel and no suggestion, 0.9 s after the inbox mount; one read-time call on open and none after; the four local files served to the Starter, the two Messages files to the Brand; no row and no read-time call for the Brand. No message sent. |
 
+US-006, 2026-12-18 (this branch, read only; nothing booked, paid, sent or
+declined):
+
+| Run | Result |
+| --- | --- |
+| `--canary-only` | 3 passed. |
+| `--local-code --card-buttons` (default theme), before the checker fixes below | 22 passed, 5 failed. The card buttons installed as a Brand (client mode, Schedule a call on the page); all five Messages files served to the Starter, the Brand got the two Messages files, the adapter and the card buttons, never the row. No card was found to press. This was first put down to the default theme; it was the checker, which then still read the page's own session instead of the TalkJS frame and missed TalkJS's scoped class names (see "while fixing"). The default `the-starters-3-0` theme on staging's TalkJS app does draw the card. |
+| `--local-code --theme the-starters-3-0-qa --screenshot` | 25 passed. The Brand's image shows the Thu 17 Dec card with Book this call and Decline. |
+| `--local-code --theme the-starters-3-0-qa --card-buttons`, while fixing | Found three things unit tests could not: the checker looked for the TalkJS frame in the page's own session (fixed: frame targets first); TalkJS draws theme classes scoped by component, `UserMessage__call-card` (fixed: the checker matches the scoped names); and TalkJS's action event carries the conversation at `message.conversation.id`, so the adapter answered `invalid` (fixed in `fromMessageAction`; the card buttons' tests now use the real event shape). |
+| Same, final | 24 passed, 4 failed. **e2e 3 passed live:** Book this call on the Thu 17 Dec card (status open, close time passed) showed "This call request is no longer open." and raised no event, opened no chooser and no dialog. e2e 1 and 2: `not decided`, no open card from the test Starter (the Fri 18 Dec card is declined), so the book, chooser and decline checks did not run. |
+| Orchestrator re-check: `--local-code --card-buttons`, no `--theme` | 23 passed, 4 failed (one line fewer: no theme setup line). Staging's default `the-starters-3-0` theme is byte-identical to `main` and draws the card. e2e 3 passed; the 4 failures are only the missing open card and the three e2e 1 and 2 lines that need it. |
+| US-006 review: `--canary-only`, then `--local-code --card-buttons` (review fixes: conversation ids that disagree are refused, the decline dialog takes the focus, the decline-listener guard) | 3 passed; then 23 passed, 4 failed, the same 4 lines. e2e 3 passed live with the review's `fromMessageAction`, so TalkJS's real event names one conversation. Nothing booked, paid, sent or declined. |
+| 2026-12-22, one owner-approved `--send-test-card` from JP's bookable staging Starter, then `--local-code --card-buttons` with that Starter's session | 27 passed, 1 failed. **e2e 1 passed live:** Book opened the chooser, which was closed again with nothing booked. **Early Book passed live.** e2e 2 passed. The one failure is e2e 3, `not decided`: this new chat has no closed card. It passed the same day with the first test Starter's chat. |
+| Control for early Book: the same checker on the code before the fix (`10b4c8c2`) | Early Book failed with "Booking couldn’t open for this Starter right now." while availability was still loading, the bug JP reported. |
+| 2026-12-24, `--local-code --card-buttons` with the recheck limit (JP's Starter), two runs | **Stuck Book passed live in both:** with the recheck's read held, "Checking availability…" showed, Book gave up with "Booking couldn’t open for this Starter right now.", the late answer opened nothing, and the next press opened the chooser. Early Book and e2e 2 passed in both. e2e 3: `not decided`, no closed card in this chat. e2e 1 passed in the second run. In the first, TalkJS raised no action for the checker's first press, right after the card was drawn, so it never reached the card buttons; the later presses in that run did. |
+
 ## Hand-off contract and adapter
 
 JP builds the booking backend against
@@ -436,8 +477,9 @@ end makes goes through
 [`v3/call-request-adapter.js`](../../v3/call-request-adapter.js).
 
 - **Status:** built and unit tested. Since US-004, `/messages` loads it for
-  Starters on the staging site (with the row); US-006 adds it for the card
-  buttons. JP's endpoints do not exist yet, so the adapter is in client mode.
+  Starters on the staging site (with the row); since US-006 also for Brands,
+  with the [card buttons](#brand-card-buttons). JP's endpoints do not exist
+  yet, so the adapter is in client mode.
   One test card was sent live by `--send-test-card` (below).
 - **Mode:** `CALL_REQUEST_MODE` at the top of the adapter is the only switch.
   `'client'` posts an open card as the Starter through the TalkJS session, on
@@ -645,7 +687,8 @@ Send call request, then Send to the Brand.
   `the-starters-3-0.webflow.io`, `localhost` or `127.0.0.1` (lower-cased, not
   a pattern; `window.STARTERS_DEBUG` cannot widen it) gets the row. For
   everyone else, Brands included and every other host, `messages.js`
-  requests neither file.
+  requests no row file. (Since US-006 a Brand on those hosts gets the adapter
+  and the card buttons; see [Brand card buttons](#brand-card-buttons).)
 - It loads `v3/call-request-adapter.js` and `v3/messages-call-request.js` from
   the folder `messages.js` itself was served from, read from its own
   `document.currentScript.src` while it runs: jsDelivr
@@ -938,7 +981,8 @@ the conversation before running again. Record the result in the
 The card both people see in the chat, drawn by the `the-starters-3-0` TalkJS
 theme from the card's custom data
 ([contract](MESSAGES-CALL-REQUEST-CONTRACT.md#the-card)). The theme part is
-US-005; the buttons' handler is US-006 (filled in below by US-006).
+US-005; the buttons' handler is US-006 (see
+[Brand card buttons](#brand-card-buttons)).
 
 - **Design source:** Jerico's Figma file `QPZC8rJROId5dr19xKosjq`, page
   `11185:37610` "Call Request Updates" (Brand side `11183:1800`, Starter
@@ -946,10 +990,11 @@ US-005; the buttons' handler is US-006 (filled in below by US-006).
   2026-12-18; sizes, colours, icons and copy follow the frames.
 - **Status:** built in
   [`talkjs-themes/the-starters-3-0/UserMessage.template`](../../talkjs-themes/the-starters-3-0/UserMessage.template),
-  template lint clean. The mockup version (commit a7521de1) is on the TalkJS
-  **test-mode** app's clone `the-starters-3-0-qa`; the Figma version is not
-  pushed yet. The live app is not touched until the owner says so. The
-  committed folder is the rollback.
+  template lint clean, merged to `main` in #1231. Since 2026-12-18 the Figma
+  version is the `the-starters-3-0` theme on the TalkJS **test-mode** app
+  that staging uses, byte-identical to `main`, so staging's `/messages` draws
+  the card with its default theme. The live app is not touched until the
+  owner says so. The committed folder is the rollback.
 - **Where it shows:** `/messages` only. The profile modal theme
   (`the-starters-3-0-profile`) has no card and shows the message text.
 
@@ -989,7 +1034,7 @@ Starter's are 272px, as in Starter frames E `11182:1926` and F `11182:1971`
 | "Booked call cancelled" `11191:1976` | No status after `booked` | A cancelled-after-booking status |
 | "Booked call moved" `11191:1988` | The card has no previous start time | A `previousStartUtc` field |
 | Join link 10 minutes before the call | A template has no clock and no link | JP editing the card with the link |
-| "Card declined at booking" `11191:2028` | A booking modal, not a card | US-006 |
+| "Card declined at booking" `11191:2028` | A booking modal, not a card | JP's booking flow (US-006 adds no booking path) |
 | Call length on an open card | Figma's open card shows none | Nothing; only the booked card names it |
 | Hover colours | Not in Figma | Book darkens to `#404040`; Decline fills black |
 
@@ -1031,8 +1076,10 @@ Starter's are 272px, as in Starter frames E `11182:1926` and F `11182:1971`
 Both are message actions, shown only to the Brand on an open card, full width
 and stacked as in Figma (Book filled black, Decline outlined). The controller
 reads the card from the event's message with the adapter's
-`fromMessageAction`, so the buttons carry no data. Until US-006 registers
-them, TalkJS drops the clicks silently.
+`fromMessageAction`, so the buttons carry no data. On the staging site
+`v3/call-request-card-actions.js` registers both (US-006); anywhere else
+nothing registers them and TalkJS drops the clicks silently. See
+[Brand card buttons](#brand-card-buttons).
 
 ### What a theme cannot do
 
@@ -1043,9 +1090,9 @@ them, TalkJS drops the clicks silently.
 - **Tell who sent the card.** The theme's message has no origin field, so a
   card forged from a browser looks real. JP's endpoints, which look up
   `request_id`, are the guard (see the contract). A card forged by the Brand
-  shows Book this call and Decline to the Starter, so US-006 must create the
-  adapter with the viewer's `role`, which answers `not_allowed` to the
-  Starter's click.
+  shows Book this call and Decline to the Starter, so the card buttons
+  (US-006) create the adapter with the viewer's `role`, which answers
+  `not_allowed` to the Starter's click.
 - **Check a timezone.** The theme cannot tell a real IANA zone from a forged
   one. It does not need to: `starterTz` and `brandTz` only take part in the
   completeness check (a card without them stays a plain bubble, as the
@@ -1058,8 +1105,8 @@ them, TalkJS drops the clicks silently.
 
 ### Checking it on staging
 
-After the test-app push (the orchestrator's step, with the TalkJS test key in
-HQ secrets):
+The Figma card is on the test-mode app's default theme since 2026-12-18, so
+the check also runs without `--theme`. With the clone:
 
 ```sh
 node scripts/staging-messages-e2e.mjs --local-code --theme the-starters-3-0-qa --screenshot ~/.starters-staging-qa/screenshots/us-005
@@ -1071,6 +1118,211 @@ person's chat pane (`--screenshot-height` makes the pane taller). The
 staging conversation holds one `replaced` card and one `open` card, so the
 Brand's image should show the grey Replaced card and the open card with Book
 this call and Decline, and the Starter's the same cards with the waiting pill.
+
+## Brand card buttons
+
+What happens when the Brand presses Book this call or Decline on an open call
+request card (US-006). Front end only: JP's booking flow connects later
+through the two browser events. The code is
+[`v3/call-request-card-actions.js`](../../v3/call-request-card-actions.js);
+the events and the adapter are in the
+[contract](MESSAGES-CALL-REQUEST-CONTRACT.md).
+
+| Press | What happens |
+| --- | --- |
+| Book this call, open card | The adapter raises `starters:call-request-book` with `requestId`, `startUtc`, `callTypes`, `conversationId`, `messageId` and `mode`. A listener that calls `preventDefault()` takes the booking over and nothing else happens. Otherwise the existing Schedule a call chooser from `v3/messages-calls.js` opens. If it cannot open (no bookable call type, or no chooser on the page), a note says "Booking couldn’t open for this Starter right now." |
+| Decline, open card | A dialog asks "Decline this call request?" ("This tells the Starter this time doesn’t work for you.") with Keep it and Decline. Keep it takes the focus (the press came from inside the TalkJS frame, which would otherwise keep the keyboard), and the focus goes back to the chat when the dialog closes. Keep it, the x, the scrim and Escape close it. Decline calls `adapter.decline` once, which raises `starters:call-request-decline`. In client mode it then answers `backend_not_connected` and a note says "This goes live when the booking backend is connected."; nothing is written. In server mode it posts to JP's decline endpoint. |
+| Either button, card not open | A note says "This call request is no longer open." and nothing else happens: no event, no chooser, no dialog. Not open means a status other than `open`, or `closesUtc` at or before now (the theme cannot read the clock, so a card past its close time still shows the buttons). |
+| Either button, Starter | The adapter answers `not_allowed` (a card forged by a Brand shows the Brand's buttons to the Starter). Nothing shows. |
+| A card the adapter cannot read | Nothing shows (the theme draws such a card as a plain bubble anyway). |
+| An event with no conversation, or naming two different ones | Nothing shows and the Decline dialog does not open; the adapter answers `invalid` (`conversationId`). |
+
+Notes sit over the chat column for 12 seconds, with an OK button. Notes and
+the dialog are text only: every string is set with `textContent`, never
+HTML. A second press while the first is still running does nothing.
+
+### What loads where
+
+`v3/messages.js` extends its existing host gate (`callRequestScriptBase`)
+rather than adding a second one:
+
+- **Staging site and localhost** (exact hosts `the-starters-3-0.webflow.io`,
+  `localhost`, `127.0.0.1`), `messages.js` served from the repository's
+  jsDelivr `v3/` folder or localhost: the adapter loads once for Brands and
+  Starters. Starters also get the row (`messages-call-request.js`); both get
+  `call-request-card-actions.js`, which carries `messages.js`'s query like the
+  row files. After the inbox mounts, `messages.js` installs it with the
+  inbox, the viewer's role (`brand` or `starter`), the chat container and
+  the Schedule a call controller that `StartersMessagesCalls.install` already
+  returned for the page (Brands; a Starter's is null).
+- **Everywhere else**, thestarters.com and www.thestarters.com included, and
+  any lookalike host: no file is requested, no message action is registered,
+  no timer or listener is added and no global is set, for a Brand, a Starter
+  or a member with no plan. `STARTERS_DEBUG` cannot change that. The card
+  buttons module checks the exact hosts again in `install()`, so even a copy
+  on the page registers nothing off staging.
+- A file that fails to load, or an install that throws, leaves the inbox and
+  the row as they were (one console warning). A stale mount never installs.
+
+**Proof** (unit tests, the same style as the US-004 production differential),
+in `v3/messages.test.js`:
+
+- "on thestarters.com a Brand's page adds nothing: no file, listener,
+  action, timer or install, even with the button code already on the page":
+  for both production hosts, a Brand's, a Starter's and a no-plan run give
+  equal scripts, timers, selection listeners, message actions, mounts,
+  selections and errors, with `STARTERS_DEBUG` on and the adapter, row and
+  card buttons globals planted, and nothing calls them.
+- "thestarters.com and lookalike hosts never request the card buttons for a
+  Brand, not even with STARTERS_DEBUG".
+- The staging tests: a Brand loads the adapter and the card buttons, never
+  the row, and installs them as a Brand with the Schedule a call controller;
+  a Starter gets them as a Starter.
+
+In `v3/call-request-card-actions.test.js`: "install refuses every host but the
+staging site and localhost, and registers nothing".
+
+### Role
+
+The module creates the adapter with the viewer's role, so the adapter's own
+role check runs first. A Starter's Book this call or Decline answers
+`not_allowed`: no event, no chooser, no dialog, no note. The Starter row
+module stays Starters only; the Brand never loads it (checked by the
+messages tests and, with `--local-code`, by the checker's served-files
+line).
+
+### The Schedule a call chooser
+
+Book this call opens the chooser the page already has, through the
+controller `v3/messages-calls.js` returns: the Webflow modal
+`popup-booking-main` with one row per bookable call type, or, with one call
+type, straight into that type's booking popup. Nothing in it is restyled or
+changed.
+
+The card calls `openFor(conversationId)` with its own conversation. The
+page's own Schedule a call button still calls `open()`. `openFor()` answers:
+
+| Answer | When | What the Brand sees |
+| --- | --- | --- |
+| `opened` | The card's chat is the selected one and the Starter is bookable | The chooser |
+| `unavailable` | The Starter takes no calls, the availability read failed, or no answer came in 10 s, for the chat's first answer or for the recheck before opening | "Booking couldn’t open for this Starter right now." |
+| `other_chat` | Another chat is selected, or got selected during the wait | Nothing: the Brand has left this card's chat |
+| `busy` | The chooser is already opening, from the page's own button | "Booking is already opening. Give it a moment." |
+
+Right after a chat opens, its availability is still loading. `openFor()`
+waits for that answer, so an early press opens the chooser a moment later
+and no longer shows the "couldn’t open" note for a bookable Starter (JP's
+review of #1236, 2026-12-22).
+
+Before it opens, the availability is read once more. That recheck has its
+own 10 s, so a hung request ends in the note instead of leaving Book dead on
+every card (JP's review of #1236, 2026-12-23). What the page shows stays as it
+is, a late answer is dropped, and the next press checks again. Selecting
+another chat ends the wait at once; when TalkJS selects the same chat again,
+`openFor()` waits for the new answer and carries on. A press still waiting
+after 0.4 s shows "Checking availability…" until it ends. The page's own
+Schedule a call button, which thestarters.com uses too, passes no limit and
+works as before.
+
+**The card's time is not passed.** `openFor()` takes no time, and the Free and
+Paid booking controllers it starts (`v3/free-call-booking.js`,
+`v3/paid-call-brand-payment.js`) pick a slot from the Starter's Nylas
+scheduler themselves. Passing the card's time would change how those live
+controllers book, so this story leaves it out. JP's booking flow gets the
+time from the book event (`startUtc`).
+
+How the existing chooser differs from Jerico's Figma:
+
+| Figma | Existing chooser |
+| --- | --- |
+| Q4 "Choose a call" `11183:1836`: a modal headed with the agreed time ("Thu, 26 Nov · 6:00 PM, agreed with Kai"), radio options Free Call (30 min intro, Free) and Paid Call (60 min consultation, $150), and Continue | `popup-booking-main`: one row per call type with its next free slot ("Loading...", the slot, or "No available slots"). No agreed time, no radio and no Continue; pressing a row opens the Nylas scheduler (`popup-booking`), where the Brand picks any free slot |
+| Q4: with one call type the step is skipped | The same: with one type the chooser goes straight to that type's scheduler |
+| Q5 "Confirm your Paid Call" `11183:1861`: "60 min with Kai · Thu, 26 Nov · 6:00 PM", the saved card (VISA •••• 4242, Change), a consent line and Confirm booking; Figma marks it "the usual Paid Call step, unchanged" | Paid goes through the scheduler first, then the existing Paid Call payment step in `v3/paid-call-brand-payment.js` (its add-card dialog is `popup-stripe-card`). It is the usual Paid Call flow, as Figma says, but the time comes from the scheduler, not the card |
+
+### Look
+
+Jerico's Figma tokens, as the row and picker use them: black-olive `#1E211E`
+text and buttons, olive `#434B43` body text and the Figma x icon
+(`assets/call-request-row/x20.svg`), silver `#EEE` borders, 30 px small
+buttons (the note's OK) and 46 px primary buttons (the dialog's Keep it and
+Decline, 42 px on a phone). Sunny-melon `#EFFBA8` is not used: no Figma
+frame highlights anything in a note or this dialog. Below 645 px the dialog
+is a bottom sheet with a grabber and a dark scrim, as the picker's.
+
+### Staging check of the buttons
+
+```sh
+node scripts/staging-messages-e2e.mjs --local-code --card-buttons
+```
+
+**The theme.** The run needs no `--theme`. Staging's `messages.js` names
+`the-starters-3-0`, and on the TalkJS test-mode app staging uses that theme
+is byte-identical to `main` and draws the card (re-checked 2026-12-18: e2e 3
+passed with the default theme). `--theme` stays available for trying a
+clone.
+
+Read only by default. All of the full check, then on the Brand's page, after
+the inbox mounts:
+
+1. `brand: card buttons installed as a Brand`, from the module's id-free
+   snapshot.
+2. The checker records the two events on the page (without taking them
+   over), reads the conversation's cards from the test Starter through the
+   page's own TalkJS session, and lists the cards drawn in the chat. TalkJS
+   scopes a theme's classes by component, so the template's `call-card`,
+   `call-book` and `call-decline` are drawn as `UserMessage__call-card`,
+   `UserMessage__call-book` and `UserMessage__call-decline`. The checker reads
+   the page's and each frame target's DOM through DevTools (`DOM.getDocument`
+   with `pierce`, so the out-of-process TalkJS frame and any shadow root are
+   included), by class only, and presses a button by calling that button
+   element's own `click()`. It pairs the drawn cards with
+   the read ones from the newest end and checks that each drawn card has
+   buttons exactly when its status is open. Without a drawn card it says how
+   many cards the conversation holds, how many message rows were drawn and
+   how many documents it read.
+3. **e2e 3**: on a card that still shows its buttons but whose `closesUtc`
+   has passed, it clicks Book this call: the not-open note shows and no
+   event, chooser or dialog follows.
+4. It needs an open card whose booking stays open 10 minutes or more:
+   `brand: an open, bookable card from the Starter: found`, or `: not
+   decided` with the card it needs. Without one, e2e 1 and 2 are not run and
+   fail as not run.
+5. **e2e 1**: clicks Book this call on that card: one book event with the
+   card's `requestId`, a start time and call types; the module says the
+   chooser opened and a booking modal is open on the page. The checker then
+   closes the booking modals the way `messages-calls.js` does, without
+   pressing anything inside them, and waits for their closing animation.
+6. **e2e 2**, client mode only: clicks Decline, checks the dialog asked
+   before any event, presses the dialog's Decline once, then checks one
+   decline event for the card, `backend_not_connected` and the goes-live
+   note. In server mode it stops before the confirm, since that would
+   decline for real. It also stops before pressing Decline unless the
+   checker's own event recorder is the only `starters:call-request-decline`
+   listener on the page (read through DevTools, failing closed): a listener
+   that takes the event over, such as JP's flow once it lands, could decline
+   for real even in client mode. A decline taken over by a listener fails.
+7. **Early Book** (JP's review of #1236): opens the chat again and holds the
+   page's availability read (`profile/starter/calls/v3`, a GET) through
+   DevTools, clicks Book this call, and checks that only "Checking
+   availability…" shows, and no chooser. Then it lets the read through,
+   checks the chooser opens, and closes it.
+8. **Stuck Book** (JP's review of #1236): in the same chat it clicks Book
+   this call again with the recheck's read held for good, and checks that
+   Book gives up with the "couldn’t open" note. Then it lets the read
+   through, checks the late answer opens nothing, clicks Book once more,
+   checks the chooser opens, and closes it.
+
+**The card it needs.** e2e 1 and 2 need one open call request card from the
+test Starter in the shared test conversation, with `closesUtc` at least 10
+minutes ahead. The checker never sends one. One owner-approved
+`--send-test-card` run makes one (its card starts three days ahead). The
+Thu 17 Dec card serves e2e 3 for as long as it stays open with its close
+time passed.
+
+It never books, pays or sends: it presses nothing inside the chooser, the
+Decline confirm runs only in client mode with no other decline listener on
+the page, and the requestIds it reads stay in the checker's process and are
+never printed.
 
 ## PostHog events
 
