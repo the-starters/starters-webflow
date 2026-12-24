@@ -30,6 +30,11 @@
  * They name a reason code only: never a member id, conversation id, request
  * id, token, time or message text. The client-mode host check is separate
  * and tighter: window.STARTERS_DEBUG cannot unlock it.
+ *
+ * It also holds the call request PostHog events both sides send (US-007,
+ * trackAction and analyticsProps): the row and the card buttons already load
+ * this file, so the property allowlist lives in one place. They are not part
+ * of JP's contract.
  */
 ;(function (global) {
   'use strict'
@@ -295,6 +300,81 @@
       conversationId: named.every((id) => id === named[0]) && named.length ? named[0] : '',
       messageId: String(message.id || ''),
       custom: message.custom || null,
+    }
+  }
+
+  /* ------------------------------ analytics ------------------------------ */
+
+  // US-007. The PostHog events for call requests. The Starter's row
+  // (v3/messages-call-request.js) and the card buttons
+  // (v3/call-request-card-actions.js) call trackAction() once per action,
+  // after the action's own work, and it sends through utils/posthog-track.js
+  // (window.StartersTrack.track, which adds `platform`). The properties are
+  // built here from ANALYTICS_KEYS only, each value checked against what it
+  // may be: anything else a caller passes (names, emails, member,
+  // conversation or request ids, message text, start times) never reaches
+  // PostHog, and the start time leaves only as whole hours from now.
+  const ANALYTICS_EVENTS = Object.freeze({
+    suggestionShown: 'call_request_suggestion_shown',
+    suggestionDismissed: 'call_request_suggestion_dismissed',
+    sent: 'call_request_sent',
+    cancelled: 'call_request_cancelled',
+    bookClicked: 'call_request_book_clicked',
+    declineClicked: 'call_request_decline_clicked',
+  })
+  const ANALYTICS_KEYS = Object.freeze(['role', 'call_types', 'status', 'source', 'hours_until_call'])
+  // Where the row's suggested time came from: read-time (ai) or the text match.
+  const ANALYTICS_SOURCES = Object.freeze(['ai', 'text'])
+  // A call more than a year and a day out is not a real call time.
+  const MAX_HOURS_UNTIL_CALL = 366 * 24
+
+  /**
+   * The properties of one call request event.
+   * @param {{role?: string, callTypes?: string[]|string, status?: string, source?: string, startUtc?: string|Date}} details
+   * @param {number} nowMs
+   * @returns {object} ANALYTICS_KEYS only, each present only with a known
+   *   value: role 'starter' | 'brand', call_types ['free'] | ['paid'] |
+   *   ['free', 'paid'], status one of STATUSES, source 'ai' | 'text', and
+   *   hours_until_call a whole number of hours from 0 to MAX_HOURS_UNTIL_CALL
+   */
+  function analyticsProps(details, nowMs) {
+    const input = details && typeof details === 'object' ? details : {}
+    const props = {}
+    if (ROLES.includes(input.role)) props.role = input.role
+    const callTypes = callTypesOf(input.callTypes)
+    if (callTypes) props.call_types = callTypes
+    if (STATUSES.includes(input.status)) props.status = input.status
+    if (ANALYTICS_SOURCES.includes(input.source)) props.source = input.source
+    const start = Date.parse(utcInstantOf(input.startUtc))
+    if (Number.isFinite(start) && Number.isFinite(nowMs)) {
+      const hours = Math.round((start - nowMs) / HOUR_MS)
+      props.hours_until_call = Math.min(MAX_HOURS_UNTIL_CALL, Math.max(0, hours))
+    }
+    return props
+  }
+
+  /**
+   * Send one call request event through window.StartersTrack. Never throws
+   * and never waits, so a tracker that is missing or fails changes nothing
+   * about the action. Exact staging hosts only, like client mode: a second
+   * lock, since v3/messages.js loads this file nowhere else.
+   * @param {string} name one of ANALYTICS_EVENTS
+   * @param {object} details see analyticsProps
+   * @param {object} [env] test seams: window, now
+   * @returns {boolean} true when the tracker was called
+   */
+  function trackAction(name, details, env) {
+    try {
+      if (!Object.values(ANALYTICS_EVENTS).includes(name)) return false
+      const win = env && env.window !== undefined ? env.window : (typeof window !== 'undefined' ? window : null)
+      if (!win || !clientModeAllowed(win.location && win.location.hostname)) return false
+      const tracker = win.StartersTrack
+      if (!tracker || typeof tracker.track !== 'function') return false
+      const nowMs = env && typeof env.now === 'function' ? env.now() : Date.now()
+      tracker.track(name, analyticsProps(details, nowMs))
+      return true
+    } catch (error) {
+      return false
     }
   }
 
@@ -782,6 +862,11 @@
     cardText,
     fromMessageAction,
     clientModeAllowed,
+    analyticsProps,
+    trackAction,
+    ANALYTICS_EVENTS,
+    ANALYTICS_KEYS,
+    MAX_HOURS_UNTIL_CALL,
     CALL_REQUEST_MODE,
     MODES,
     ENDPOINTS,

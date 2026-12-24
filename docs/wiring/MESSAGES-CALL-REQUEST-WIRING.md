@@ -41,6 +41,15 @@ TalkJS session owner in [`v3/talkjs-auth-session.js`](../../v3/talkjs-auth-sessi
   Schedule a call chooser for a bookable Starter, also when pressed while
   availability was still loading, and Decline and the not-open note passed.
   See [Brand card buttons](#brand-card-buttons).
+- PostHog events for call requests (US-007) are built and unit tested,
+  staging only: six events through `utils/posthog-track.js`, with the
+  properties built from an allowlist. The staging checker records them in
+  its own Chrome and never sends them to PostHog. Live on staging with this
+  branch's code (2026-12-21, after an owner-approved re-seed and one
+  suggested send): `call_request_suggestion_shown`, `call_request_sent`,
+  `call_request_book_clicked` and `call_request_decline_clicked` each passed
+  with their allowed keys and values, and no event fired while the row
+  showed Request sent. See [PostHog events](#posthog-events).
 - Staging `/messages` loads the Messages scripts from `main` since
   2026-12-15, with a per-load refresh marker on both tags so browsers never
   run a cached copy; thestarters.com still loads releases with the old tags
@@ -236,6 +245,12 @@ records results on a non-enumerable `window.__startersMessagesE2E`. Every
 wrapper returns the original result and rethrows the original error. It never
 patches TalkJS internals and only runs in the top frame of the staging origin.
 
+The same way, every signed-in `/messages` page also gets the PostHog capture
+recorder (US-007): it wraps `window.posthog.capture`, keeps `call_request_*`
+captures in the page as names, property keys and the keys whose value is
+not allowed (never a value), and never forwards them. See
+[PostHog events](#posthog-events).
+
 ### Modes
 
 | Mode | What it does | Checks |
@@ -249,6 +264,7 @@ patches TalkJS internals and only runs in the top frame of the staging origin.
 | `--read-time` | The full check, then, in the Starter's page with its own Xano bearer, calls the US-003 read-time endpoint for the shared conversation twice and for a made-up conversation id once. Sends no message. The first call may make one OpenAI call on Xano and add one `call_time_read` row. See [Xano endpoint: agreed call time](#xano-endpoint-agreed-call-time). | All of the full check, plus `starter: read-time answers 200 with a valid status for the shared conversation`, `starter: read-time answers again from the cache` (same status and start time), `starter: read-time refuses a made-up conversation with 403`. |
 | `--read-time --expect-thursday-5pm` | `--read-time`, plus: before the calls, reads when the Starter's Thursday seed message was sent; the two shared-conversation calls send the page's timezone as both `starter_tz` and `brand_tz`; and the first answer must be `agreed` for the coming Thursday 17:00. Sends no message. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of `--read-time`, plus `starter: the Thursday seed messages are in the conversation` and `starter: read-time answers agreed for the coming Thursday 5pm`. |
 | `--seed-thursday-5pm` | Owner-approved, once. The full check, then sends two chat messages: the test Starter's question, then the test Brand's reply, each read back. See [Thursday 5pm live scenario](#thursday-5pm-live-scenario-owner-approved-once). | All of the full check, plus `starter: Thursday seed message sent`, `starter: Thursday seed message shows in the conversation`, `brand: the Starter's Thursday seed message shows for the Brand`, `brand: Thursday seed message sent`, `brand: Thursday seed message shows in the conversation`. |
+| `--seed-thursday-5pm --reseed` | Owner's go only, once per go. Sends the same two messages again, but first, in the Starter's page, reads the seed pair and the conversation's cards and sends nothing unless the conversation already has the pair, the newest pair's Thursday 17:00 (in the page's timezone) has passed, and with a fresh pair the row check would expect the next Thursday's suggestion. Each page's send guard then lets the earlier pair through and still refuses any newer seed message. See [Re-seed](#re-seed-owner-approved-once-per-go). | All of `--seed-thursday-5pm`, plus first `starter: re-seed allowed: the newest seed's Thursday 5pm has passed and the row would suggest the next one`. |
 | `--local-code` | Goes with the full check, `--call-request-row`, `--send-suggested-request` or `--card-buttons`. In the checker's own Chrome only, DevTools Fetch interception serves this checkout's `v3/messages.js`, `messages-calls.js`, `messages-call-request.js`, `call-request-adapter.js` and `call-request-card-actions.js` in place of `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/<file>` (any query). Only those five URLs are paused; nothing else is intercepted or changed. | `setup: local code files`, and per role `<role>: this checkout's Messages code served` (the Starter's page loads all five; the Brand's page the two Messages files, the adapter and the card buttons, never the row). |
 | `--call-request-row` | US-004 e2e 1, 2 and 4. The full check, then on the Starter's page: the row, whether both row files carried the page tag's query, the one state the conversation's cards call for (the suggestion with its timing and the picker, opened through the row's own button and then closed; or Request sent for the agreed time with Change and Cancel), and the read-time count from DevTools Network events; on the Brand's page, after 10 s: no row and no read-time call. Sends nothing; the first read-time call may make one OpenAI call on Xano. See [Staging check of the row](#staging-check-of-the-row). | All of the full check, plus `starter: the Thursday seed messages are in the conversation`, `starter: call request row shows`, `starter: the row files carry the page tag's query`, `starter: expected row state: <state>`, then for the suggestion `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send`, or for an open request `starter: call request row shows Request sent for the agreed Thursday 5pm`, `starter: the row offers Change and Cancel, and no suggestion showed`, `starter: Request sent for shows within 5 s of the inbox mount`; then `starter: read-time called once on open, then not again without a new message`, `brand: no call request row`, `brand: no read-time call`. |
 | `--send-suggested-request` | Owner's go only. US-004 e2e 3. `--call-request-row`, then sends the suggested time once through the picker's own Send button. See [Suggested send check](#suggested-send-check-owner-go-needed). | All of `--call-request-row`, plus `starter: suggested request sent through the row`, `starter: the row shows Request sent for the suggested time`, `starter: the sent card is the newest open card at the suggested time`. |
@@ -297,6 +313,8 @@ profiles, never a saved session.
 - Book a call, pay, or decline for real. `--card-buttons` closes the Schedule
   a call chooser without pressing anything in it, and confirms Decline only
   when the adapter is in client mode, where it writes nothing.
+- Send a `call_request_*` event to PostHog: the recorder keeps them in its own
+  Chrome (see [PostHog events](#posthog-events)).
 - Open any host other than `the-starters-3-0.webflow.io`, or touch production.
   `--local-code` (and `--theme` with it) only changes what this checker's own
   Chrome receives for five jsDelivr URLs; it changes nothing that anyone else
@@ -467,6 +485,31 @@ declined):
 | Control for early Book: the same checker on the code before the fix (`10b4c8c2`) | Early Book failed with "Booking couldn’t open for this Starter right now." while availability was still loading, the bug JP reported. |
 | 2026-12-24, `--local-code --card-buttons` with the recheck limit (JP's Starter), two runs | **Stuck Book passed live in both:** with the recheck's read held, "Checking availability…" showed, Book gave up with "Booking couldn’t open for this Starter right now.", the late answer opened nothing, and the next press opened the chooser. Early Book and e2e 2 passed in both. e2e 3: `not decided`, no closed card in this chat. e2e 1 passed in the second run. In the first, TalkJS raised no action for the checker's first press, right after the card was drawn, so it never reached the card buttons; the later presses in that run did. |
 
+US-007, 2026-12-21 (this branch, `--local-code`; the checker's recorder
+kept every `call_request_*` capture in its own Chrome, so nothing reached
+PostHog; nothing booked, paid, sent or declined):
+
+| Run | Result |
+| --- | --- |
+| `--local-code --card-buttons` | 28 passed, 1 failed. `brand: one call_request_book_clicked recorded per Book this call press, allowed keys only` passed for 2 presses (the closed Thu 17 Dec card and the open card), keys `call_types, hours_until_call, platform, role, status`. `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys only` passed with the same keys. The 1 failure is the known test data: the chooser stayed shut because the test Starter's call availability could not be confirmed (Schedule a call hidden). |
+| `--local-code --call-request-row` | 26 passed, 6 failed. `starter: expected row state: not decided: the agreed Thursday 5pm has passed`, so the suggestion, its timing, the read-time count, `starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys only` and the picker printed `not run`. The seeded time (Thu 17 Dec) is over; a fresh agreed time needs a new owner-approved seed before the row check can decide again. Row files served with the tag's query, no row and no read-time call for the Brand. |
+| US-007 review: `--local-code --card-buttons` (the recorder now checks values in the page) | 28 passed, 1 failed. `brand: one call_request_book_clicked recorded per Book this call press, allowed keys and values only` passed for 2 presses and `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys and values only` passed: role `brand`, `platform` `v3`, a known status and call type list, whole hours in range, and no other `call_request_*` event on the Brand's page. The 1 failure is the same known chooser test data. |
+
+US-007 live, 2026-12-21, 16:25 to 16:35 UTC (this branch; the owner approved
+exactly one re-seed, two chat messages, and one suggested call request card
+for this; the recorder kept every `call_request_*` capture in the checker's
+Chrome, so nothing reached PostHog; nothing booked, paid or declined):
+
+| Run | Result |
+| --- | --- |
+| `--local-code --call-request-row`, before sending | 26 passed, 6 failed: `not decided: the agreed Thursday 5pm has passed` (Thu 17 Dec), as above. Nothing sent. |
+| `--seed-thursday-5pm --reseed` (owner's go, once) | 24 passed, 0 failed, exit 0. `starter: re-seed allowed` passed: the Thu 17 Dec seed's time had passed, and with a fresh pair the row check would expect the suggestion (detail: the open request is at another time, older than the agreed time; the test Starter's Mon 21 Dec card was still open). The Starter's question and the Brand's reply were each sent once from their own page and show for both people. **2 chat messages sent.** |
+| `--read-time --expect-thursday-5pm` | 23 passed, 0 failed, exit 0. `agreed` for the coming Thursday 17:00 in the Starter's timezone (Thu 24 Dec), the same from the cache; made-up conversation 403. Nothing sent. |
+| `--local-code --call-request-row` | 32 passed, 0 failed, exit 0. Expected state the agreed Thursday 5pm suggestion; the row suggested it 4.7 s after the inbox mount; one read-time call on open and none after; picker ready (`free`). **`starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys and values only` passed live** (keys `hours_until_call, platform, role, source`). No row and no read-time call for the Brand. Nothing sent. |
+| `--local-code --send-suggested-request` (owner's go, once) | 36 passed, 0 failed, exit 0. Suggestion after 2.4 s, `call_request_suggestion_shown` passed again, then the row's own Send posted the card, the row showed Request sent for that time, and the sent card is the newest open card at it. **US-007 e2e 1 passed live: `starter: exactly one call_request_sent recorded for the send, allowed keys and values only`** (keys `call_types, hours_until_call, platform, role, source, status`). **1 call request card sent.** |
+| `--local-code --call-request-row`, after the send | 32 passed, 0 failed, exit 0. Expected state Request sent for the agreed Thursday 5pm; the row showed it with Change and Cancel and no suggestion, 0.8 s after the inbox mount; one read-time call on open and none after. **`starter: no call_request_* event recorded while the row shows Request sent` passed** (US-007 e2e 2). Nothing sent. |
+| `--local-code --card-buttons` | 28 passed, 1 failed. `call_request_book_clicked` (2 presses) and `call_request_decline_clicked` passed with keys `call_types, hours_until_call, platform, role, status`. The 1 failure is the known chooser test data (the test Starter's call availability could not be confirmed). Nothing sent, booked or declined. |
+
 ## Hand-off contract and adapter
 
 JP builds the booking backend against
@@ -625,6 +668,34 @@ never prints message text or ids. **TalkJS may email or notify either test
 member.** The messages stay in the conversation; this mode cannot delete them.
 If a send fails with a timeout, the message may still have been sent: look at
 the conversation before running again.
+
+#### Re-seed (owner-approved, once per go)
+
+An agreed Thursday that has passed cannot be checked: the row check stops at
+`not decided: the agreed Thursday 5pm has passed`. On 2026-12-21 the owner
+approved sending the same two messages once more. `--seed-thursday-5pm
+--reseed` does that, and only when all of these hold (`decideReseed`), read in
+the Starter's page before any send:
+
+1. The conversation has the pair: the Starter's question and the Brand's
+   reply after it.
+2. The coming Thursday 17:00 of the newest Starter question, in the page's
+   timezone, has passed. While it is ahead the run prints `not sent: the
+   newest seed's Thursday 5pm is still ahead` and sends nothing.
+3. With a fresh pair sent now, `expectedRowState` would expect the
+   suggestion for the next Thursday 17:00. An open request already at that
+   time (Request sent), a booked call at it, or a chat message newer than an
+   open request refuses with the reason.
+
+Then each page's send guard lets the earlier pair through (seed messages sent
+at or before the newest one when the re-seed was allowed) and still refuses
+any newer seed message, so a second `--reseed` run sends nothing until the new
+Thursday has passed. Everything else is as above: one send per page, never
+retried, the Brand only answers once it sees the new question. The checker
+reads the newest pair (`--expect-thursday-5pm` and the row check take the
+newest Starter question's time), and `expectedRowState` compares cards with
+the newest pair only, as the row pins its suggestion to the newest message
+holding the AI's quote.
 
 **`--read-time --expect-thursday-5pm`** runs `--read-time` with three more
 rules:
@@ -888,7 +959,8 @@ members' own messages: system messages and `call_request` cards do not count.
 
 - Sends a TalkJS message or card itself: the only write is the adapter's,
   after the Starter presses Send.
-- Sends PostHog events (US-007 adds them).
+- Sends a PostHog property beyond the five allowed ones, or any id, name,
+  time or text (see [PostHog events](#posthog-events)).
 - Calls a booking endpoint, checks a calendar or applies a notice rule (JP's).
 - Logs ids, times or message text: staging console lines name codes only.
 
@@ -936,7 +1008,7 @@ open, because the row (Figma G) keeps it in view:
 
 | The conversation holds | Expected state | Checks |
 | --- | --- | --- |
-| No open, still-bookable card and no booked call that has not ended from this Starter; or the newest such card (an open one first) is at another time and older than both seed messages | The Thursday 5pm suggestion | `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send` |
+| No open, still-bookable card and no booked call that has not ended from this Starter; or the newest such card (an open one first) is at another time and older than both messages of the newest seed pair (a re-seed leaves the earlier pair behind) | The Thursday 5pm suggestion | `starter: call request row suggests the agreed Thursday 5pm`, `starter: the suggestion shows within 5 s of the inbox mount`, `starter: the picker opens with the suggested time, ready to send` |
 | This Starter's newest open, still-bookable card is at the agreed Thursday 5pm, and no chat message newer than it except the seed messages | Request sent for the agreed Thursday 5pm | `starter: call request row shows Request sent for the agreed Thursday 5pm` (on the panel or overlay, and in the row's own state, exactly that time), `starter: the row offers Change and Cancel, and no suggestion showed` (Change and Cancel there, no Send call request or dismiss, and no suggestion at any point in this page load), `starter: Request sent for shows within 5 s of the inbox mount` |
 | Anything else: a booked call at the agreed time (the row shows the booked call, which no check reads), a newer chat message that might settle another time, an open or booked card at another time newer than the agreed time, the agreed time already past, or a conversation that cannot be read | Not decided | `starter: expected row state: not decided` fails with the reason, and the three state checks print `not run` |
 
@@ -1329,7 +1401,101 @@ never printed.
 
 ## PostHog events
 
-Filled in by US-007.
+US-007. Six events tell the team how often suggestions show and turn into
+requests, and what Brands do with the card. Staging only: they live in
+files `v3/messages.js` loads only on the exact staging host and localhost,
+and `trackAction` refuses every other host as well.
+
+`trackAction` reuses client mode's exact host list (`clientModeAllowed`).
+When call requests go live on thestarters.com, the events stay off there
+until that check is split from client mode on purpose: adding the live
+host to `CLIENT_MODE_HOSTS` would also let client mode post cards as the
+member there.
+
+### The events
+
+| Event | Fires | Properties |
+| --- | --- | --- |
+| `call_request_suggestion_shown` | Once when the Starter's row draws a suggested time for a conversation: the panel's own "rendered" message, or the overlay once it is built. A redraw, a new read of the same time, a panel reload or coming back to the conversation sends nothing more; another conversation or another time counts again (per page load). | `role`, `source`, `hours_until_call` |
+| `call_request_suggestion_dismissed` | Once when the Starter presses the suggestion's x. | `role`, `source`, `hours_until_call` |
+| `call_request_sent` | Once after the adapter reports a new request sent. A Change (a new time for an open request) is not counted, nor is a send the adapter refuses. | `role`, `call_types`, `status`, `hours_until_call`, and `source` when the picker opened from a suggestion |
+| `call_request_cancelled` | Once after the adapter reports a cancel (server mode; client mode answers `backend_not_connected` and nothing is sent). | `role`, `call_types`, `status`, `hours_until_call` |
+| `call_request_book_clicked` | Once per Brand press on Book this call, after the press's own work (the event, the chooser or the note). | `role`, `call_types`, `status`, `hours_until_call` |
+| `call_request_decline_clicked` | Once per Brand press on Decline, on the press, before the confirm; the confirm and Keep it send nothing more. | `role`, `call_types`, `status`, `hours_until_call` |
+
+A Starter's press on a card a Brand forged, a press the buttons ignore
+(one already in flight, or Decline while its dialog is open), a card that
+does not parse and an action event with no conversation send nothing.
+
+### Properties
+
+`trackAction` in [`v3/call-request-adapter.js`](../../v3/call-request-adapter.js)
+builds the properties from `ANALYTICS_KEYS` only, and each value must be
+one it may be; anything else a caller passes is dropped.
+
+| Property | Values |
+| --- | --- |
+| `role` | `starter` or `brand` |
+| `call_types` | The call types the card or request offers: `["free"]`, `["paid"]` or `["free", "paid"]` |
+| `status` | The card's or request's status when the action happened: one of the card statuses. An open card whose booking has closed counts as `expired`. |
+| `source` | Where the suggested time came from: `ai` (read-time) or `text` (the text match after read-time did not read the chat) |
+| `hours_until_call` | Whole hours from now to the call's start, rounded; 0 when the start has passed, capped at a year and a day |
+
+`utils/posthog-track.js` adds `platform` (`v3` on staging). Never sent:
+names, emails, member, conversation, request or message ids, message text,
+timezones, start times or times of day.
+
+The PostHog SDK still adds its own `$` properties to every capture, these
+included, the same as for the page's `$pageview`: `$current_url` keeps the
+page's query, so on a `/messages?with=<member id>` or
+`?conversation=<id>` deep link that id reaches PostHog with these events
+too, unless the site's PostHog setup strips the query. Changing that is a
+site-wide PostHog setting, outside these six events.
+
+Each event goes after the action's own work, inside a try/catch. A
+tracker that is missing or throws changes nothing about the action; the
+row and the buttons then warn `tracking failed` on the staging console
+only when `trackAction` itself throws.
+
+Staging's PostHog posts to `https://ph.thestarters.com`, the real project,
+so events from people using staging are real analytics data (PostHog's own
+`$host` tells them apart). An event's timestamp plus `hours_until_call`
+gives the call's start to within an hour.
+
+### Staging check
+
+Every signed-in `/messages` page the staging checker opens, in every mode,
+wraps `window.posthog.capture` before any page script runs. Captures whose
+name starts `call_request_` are kept in the page as their name, their
+sorted property keys and the sorted keys whose value is not one it may be
+(checked in the page; the value itself is never kept), and are not
+forwarded, so a check run never reaches PostHog. Every other capture goes
+through unchanged. The checks print names and keys only:
+
+| Run | Check |
+| --- | --- |
+| `--call-request-row` | `starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys and values only` (after the 6 s quiet wait, nothing else recorded on the Starter's page); with Request sent instead, `starter: no call_request_* event recorded while the row shows Request sent` |
+| `--send-suggested-request` (owner's go only) | `starter: exactly one call_request_sent recorded for the send, allowed keys and values only` (US-007 e2e 1) |
+| `--card-buttons` | `brand: one call_request_book_clicked recorded per Book this call press, allowed keys and values only` (presses as the buttons count them) and `brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys and values only` (read while the dialog asks, and again after the confirm); nothing but those two events on the Brand's page |
+
+"Allowed keys" means exactly the keys that event carries in these runs,
+plus `platform`, and nothing outside `ANALYTICS_KEYS`. "Allowed values"
+means each value is one the Properties table above allows, with `role`
+the side that sends the event (`starter` for the row's four, `brand` for
+the two presses), `platform` exactly `v3`, `call_types` one of the three
+lists in that order, and `hours_until_call` a whole number from 0 to 8784
+(`CALL_REQUEST_EVENT_ROLES`, `CALL_REQUEST_EVENT_VALUES` and
+`CALL_REQUEST_MAX_HOURS` in the checker; a unit test fails when they drift
+from the adapter). A recorder that is not on `window.posthog.capture` (no
+PostHog on the page) fails the check.
+
+Unit tests: `node --test v3/call-request-adapter.test.js
+v3/messages-call-request.test.js v3/call-request-card-actions.test.js`
+(the allowlist, each event once with its properties, and US-007 e2e 2: with
+the tracker missing or throwing, the send still goes through the adapter and
+the row shows Request sent), and `node --test
+scripts/staging-messages-e2e.test.mjs` (the recorder, with the real
+`utils/posthog-track.js`, and the checks).
 
 ## Staging proof and hand-off to JP
 

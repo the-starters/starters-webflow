@@ -25,6 +25,13 @@
  *   button on a card a Brand forged gets not_allowed: no event, no chooser,
  *   no dialog, no note.
  *
+ * - PostHog (US-007): a Brand's press sends call_request_book_clicked or
+ *   call_request_decline_clicked once, through the adapter's trackAction
+ *   (role, call types, the card's status, whole hours until the call; never
+ *   ids or times). Decline counts on the press, before its confirm. Each
+ *   goes after the press's own work, and a missing or failing tracker
+ *   changes nothing.
+ *
  * It sends no message and calls no endpoint itself. Notes and the dialog
  * are drawn by this page over the chat (a TalkJS card cannot host them),
  * with text set as text only. Diagnostics name codes only, never ids,
@@ -48,6 +55,8 @@
   // A Book press that is still waiting after this says so. A shorter wait
   // shows nothing, so a normal press does not flash a note.
   const CHECKING_MS = 400
+  // US-007: the Brand's PostHog events (the adapter's ANALYTICS_EVENTS).
+  const TRACK_EVENTS = Object.freeze({ book: 'call_request_book_clicked', decline: 'call_request_decline_clicked' })
   // The 3.0 theme shows the list and the chat side by side from 645 px up.
   const TWO_COLUMN_MIN_WIDTH = 645
   // The TalkJS chat header is 84 px tall (ChatHeader.template: 5.25rem,
@@ -321,6 +330,23 @@
       return { card, open: card.status === 'open' && Date.parse(card.closesUtc) > now() }
     }
 
+    // US-007. One event per Brand press on a card, after the press's own
+    // work. The card's status as the Brand saw it: an open card whose
+    // booking has closed counts as expired. The adapter's trackAction keeps
+    // only the allowed properties; a tracker that is missing or throws
+    // changes nothing.
+    function trackPress(name, input) {
+      try {
+        if (role !== 'brand' || !input || !input.conversationId || !api || typeof api.trackAction !== 'function') return
+        const check = openCard(input.custom)
+        if (!check.card) return
+        const status = check.card.status === 'open' && !check.open ? 'expired' : check.card.status
+        api.trackAction(name, { role, callTypes: check.card.callTypes, status, startUtc: check.card.startUtc }, { window: win, now })
+      } catch (error) {
+        warn('tracking failed')
+      }
+    }
+
     /* ---------- Book this call ---------- */
 
     async function onBook(event) {
@@ -329,8 +355,9 @@
       if (!adapter) return warn('adapter-missing')
       busy.book = true
       hideNote()
+      let input = null
       try {
-        const input = api.fromMessageAction(event)
+        input = api.fromMessageAction(event)
         let result
         try {
           result = await adapter.book(input)
@@ -363,6 +390,7 @@
         if (chooser === 'other_chat' || chooser === 'busy') warn('chooser not opened (' + chooser + ')')
       } finally {
         busy.book = false
+        trackPress(TRACK_EVENTS.book, input)
       }
     }
 
@@ -373,6 +401,15 @@
       counts.decline += 1
       if (!adapter) return warn('adapter-missing')
       const input = api.fromMessageAction(event)
+      try {
+        await declinePress(input)
+      } finally {
+        // On the press: the confirm, if one opened, sends nothing more.
+        trackPress(TRACK_EVENTS.decline, input)
+      }
+    }
+
+    async function declinePress(input) {
       hideNote()
       if (role !== 'brand') {
         // The adapter refuses the Starter (not_allowed) before anything else.
