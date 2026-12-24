@@ -341,21 +341,25 @@
   }
 
   // A TalkJS message snapshot list (newest first) as the row sees it: chat
-  // messages (newest first, no system messages, no call request cards) and
-  // this Starter's call request cards (newest first).
+  // messages (newest first, no system messages, no call request cards),
+  // this Starter's call request cards (newest first), and the ids of their
+  // requests that are no longer open, whatever the status is called.
   function readMessages(list, myId, parseCard) {
     const chat = []
     const cards = []
+    const ended = []
     for (const message of Array.isArray(list) ? list : []) {
       if (!message || typeof message !== 'object') continue
       const senderId = message.sender && typeof message.sender.id === 'string' ? message.sender.id : ''
       const createdAt = typeof message.createdAt === 'number' ? message.createdAt : 0
       const custom = message.custom && typeof message.custom === 'object' ? message.custom : null
       if (custom && custom.type === 'call_request') {
+        if (!senderId || senderId !== myId) continue
         const card = typeof parseCard === 'function' ? parseCard(custom) : null
-        if (card && senderId && senderId === myId) {
-          cards.push(Object.assign({}, card, { messageId: String(message.id || ''), createdAt }))
-        }
+        if (card) cards.push(Object.assign({}, card, { messageId: String(message.id || ''), createdAt }))
+        // TalkJS custom data holds strings only.
+        const { requestId, status } = custom
+        if (requestId && status && status !== 'open') ended.push(requestId)
         continue
       }
       if (message.type === 'SystemMessage' || !senderId) continue
@@ -366,7 +370,7 @@
     const newestFirst = (a, b) => b.createdAt - a.createdAt
     chat.sort(newestFirst)
     cards.sort(newestFirst)
-    return { chat, cards }
+    return { chat, cards, ended }
   }
 
   // read-time's JSON as { ok: true, status, at, timezone, quote } or
@@ -433,7 +437,9 @@
   }
 
   // The Starter's open request: the newest card from them that is open and
-  // still bookable, or the request this page just sent.
+  // still bookable, or the request this page just sent, until its card shows
+  // up in the chat. `closed` holds the requests that have ended: here, or by
+  // their card's status.
   function openRequest(cards, now, sent, closed) {
     let open = null
     for (const card of cards || []) {
@@ -1065,6 +1071,9 @@
       const read = readMessages(list, myId, parseCard)
       state.chat = read.chat
       state.cards = read.cards
+      // A request never opens again, so this also holds when the card closed
+      // before the send that made it has answered.
+      for (const requestId of read.ended) state.closed.add(requestId)
       if (current && current.conversationId === id) maybeRead(state)
       render()
     }
