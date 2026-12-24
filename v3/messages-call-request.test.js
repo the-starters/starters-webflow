@@ -521,7 +521,7 @@ test('the snapshot names this Starter\'s requests that are no longer open, in an
     cardMessage('c2', THURSDAY_5PM, NOW - 2000, { status: 'declined' }),
     cardMessage('c3', THURSDAY_5PM, NOW - 3000, { status: 'booked', callType: 'free' }),
     // A status this page cannot read is not a card for the row, but it is not open either.
-    cardMessage('c4', THURSDAY_5PM, NOW - 4000, { status: 'slot_taken' }),
+    cardMessage('c4', THURSDAY_5PM, NOW - 4000, { status: 'something_new' }),
     Object.assign(cardMessage('c5', THURSDAY_5PM, NOW - 5000, { status: 'declined' }), { sender: { id: BRAND } }),
     cardMessage('c6', THURSDAY_5PM, NOW - 6000, { status: 'declined', requestId: '' }),
     cardMessage('c7', THURSDAY_5PM, NOW - 7000, { status: undefined }),
@@ -1056,8 +1056,8 @@ test('e2e 3: the picker opens with the suggested time and sends it through the a
 // card. Once the card is there, the card decides, as after a reload.
 test('after sending, the row follows the card: it leaves Request sent when the card is no longer open, without a reload', async () => {
   const cardIn = (status) => [cardMessage('msg_card_new', THURSDAY_5PM, NOW + 10, Object.assign({ requestId: 'req-new-1', status }, status === 'booked' ? { callType: 'free' } : {}))].concat(SEED)
-  // The last two come from JP's backend; this page does not read them yet.
-  for (const status of ['booked', 'declined', 'expired', 'cancelled', 'replaced', 'slot_taken', 'call_cancelled']) {
+  // The last one is a status this page does not know.
+  for (const status of ['booked', 'declined', 'expired', 'cancelled', 'replaced', 'slot_taken', 'call_cancelled', 'something_new']) {
     const p = await overlayPage()
     rowButton(p, 'open-picker').click()
     await settle()

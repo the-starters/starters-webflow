@@ -1,9 +1,10 @@
 /**
  * Call request card buttons (US-006). Staging only.
  *
- * The card's two Brand buttons, Book this call and Decline, are TalkJS
- * message actions (starters-call-request-book, starters-call-request-decline,
- * drawn by talkjs-themes/the-starters-3-0/UserMessage.template). v3/messages.js
+ * The card's two Brand buttons, Book this call and Decline, and Join on a
+ * confirmed call (both people), are TalkJS message actions
+ * (starters-call-request-book, -decline and -join, drawn by
+ * talkjs-themes/the-starters-3-0/UserMessage.template). v3/messages.js
  * loads this file, with v3/call-request-adapter.js, for Brand and Starter
  * members on the exact staging host or localhost only, and calls install()
  * after the inbox is mounted. Nothing here exists on thestarters.com.
@@ -19,6 +20,10 @@
  * - Decline: asks first, then adapter.decline(), which raises
  *   starters:call-request-decline; client mode answers backend_not_connected
  *   and this shows its note.
+ * - Join: opens the call's link in a new tab, from 10 minutes before the
+ *   call (Figma's rule; a TalkJS card has no clock). Anyone in the chat can
+ *   forge a card, so the link is the adapter's checked joinUrl, never the
+ *   raw card data.
  * - A card that is not open (another status, or its closesUtc has passed)
  *   gets a plain note and nothing else.
  * - The adapter is created with the viewer's role, so a Starter pressing a
@@ -44,7 +49,11 @@
   // Exact hosts, compared after lower-casing; STARTERS_DEBUG cannot widen it.
   // v3/messages.js gates the load the same way; this is the second lock.
   const HOSTS = Object.freeze(['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1'])
-  const ACTIONS = Object.freeze({ book: 'starters-call-request-book', decline: 'starters-call-request-decline' })
+  const ACTIONS = Object.freeze({
+    book: 'starters-call-request-book',
+    decline: 'starters-call-request-decline',
+    join: 'starters-call-request-join',
+  })
   const ROLES = Object.freeze(['brand', 'starter'])
   const LAYER_ATTRIBUTE = 'data-starters-call-request-actions'
   const STYLE_ATTRIBUTE = 'data-starters-call-request-actions-style'
@@ -55,6 +64,8 @@
   // A Book press that is still waiting after this says so. A shorter wait
   // shows nothing, so a normal press does not flash a note.
   const CHECKING_MS = 400
+  // Join opens this long before the call.
+  const JOIN_EARLY_MS = 10 * 60 * 1000
   // US-007: the Brand's PostHog events (the adapter's ANALYTICS_EVENTS).
   const TRACK_EVENTS = Object.freeze({ book: 'call_request_book_clicked', decline: 'call_request_decline_clicked' })
   // The 3.0 theme shows the list and the chat side by side from 645 px up.
@@ -77,6 +88,9 @@
     checking: 'Checking availability…',
     chooserUnavailable: 'Booking couldn’t open for this Starter right now.',
     chooserBusy: 'Booking is already opening. Give it a moment.',
+    joinEarly: 'Join opens 10 minutes before the call.',
+    joinUnavailable: 'The call link isn’t available right now.',
+    joinBlocked: 'Your browser blocked the call. Allow pop-ups, then press Join again.',
     declineTitle: 'Decline this call request?',
     declineBody: 'This tells the Starter this time doesn’t work for you.',
     keep: 'Keep it',
@@ -166,7 +180,7 @@
     let checkingEl = null
     let dialog = null
     let last = null
-    const counts = { book: 0, decline: 0 }
+    const counts = { book: 0, decline: 0, join: 0 }
 
     function warn(code) {
       const host = win && win.location ? win.location.hostname : ''
@@ -483,6 +497,33 @@
       })
     }
 
+    /* ---------- Join ---------- */
+
+    // Synchronous up to the open, so the browser still counts it as the
+    // person's own click.
+    function onJoin(event) {
+      if (!live()) return
+      counts.join += 1
+      hideNote()
+      const input = api && typeof api.fromMessageAction === 'function' ? api.fromMessageAction(event) : {}
+      const { card } = openCard(input.custom)
+      const refuse = (reason, note) => {
+        remember('join', { ok: false, reason })
+        showNote(note)
+      }
+      if (!card || card.status !== 'booked' || card.bookingState !== 'confirmed' || !card.joinUrl) {
+        return refuse('unavailable', TEXT.joinUnavailable)
+      }
+      if (now() < Date.parse(card.startUtc) - JOIN_EARLY_MS) return refuse('early', TEXT.joinEarly)
+      let tab = null
+      try {
+        tab = win.open(card.joinUrl, '_blank')
+        if (tab) tab.opener = null
+      } catch (error) {}
+      if (!tab) return refuse('blocked', TEXT.joinBlocked)
+      remember('join', { ok: true })
+    }
+
     function onKeydown(event) {
       if (event && event.key === 'Escape' && dialog) closeDialog()
     }
@@ -523,6 +564,7 @@
       if (inbox && typeof inbox.onCustomMessageAction === 'function') {
         subscribe(ACTIONS.book, onBook)
         subscribe(ACTIONS.decline, onDecline)
+        subscribe(ACTIONS.join, onJoin)
       }
       if (doc && typeof doc.addEventListener === 'function') {
         doc.addEventListener('keydown', onKeydown)
@@ -552,7 +594,7 @@
     }
 
     start()
-    return { destroy, snapshot, onBook, onDecline }
+    return { destroy, snapshot, onBook, onDecline, onJoin }
   }
 
   /* ------------------------------ page entry ------------------------------ */
@@ -595,6 +637,7 @@
     CONFIRM_ATTRIBUTE,
     NOTE_MS,
     CHECKING_MS,
+    JOIN_EARLY_MS,
     NOTE_TOP_PX,
   })
 

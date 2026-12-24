@@ -398,10 +398,11 @@ frame for each status.
 | --- | --- |
 | Book this call | action `starters-call-request-book` |
 | Decline | action `starters-call-request-decline` |
+| Join | action `starters-call-request-join` |
 | parameters | none: the controller reads the card from `event.message` (the adapter's `fromMessageAction`) |
 | channel | message action (`inbox.onCustomMessageAction`), wired by the Messages controller in US-006 |
 
-Until the controller handles them, TalkJS drops both actions silently.
+Until the controller handles them, TalkJS drops the actions silently.
 
 ### State map
 
@@ -413,13 +414,24 @@ cannot tell).
 | --- | --- | --- | --- |
 | `open` | Ready to book `11183:1807`; Starter: E `11182:1926` | calendar icon, "Call request", date, "6:00 PM · your time", video icon "Video call · link sent when booked", **Book this call**, **Decline**, "Book by {time}" | sky-blue border, "Call request sent", date, time, the video line, yellow pill "Waiting for {name} to book", "Closes {time}" |
 | `booked` | Booked `11183:1880` | green "ok" calendar, green "Call booked", date, time, "Free Call · 30 min · Video call" or "Paid Call · 60 min · Video call" from `callType` ("Video call" without it) | the same |
+| `booked` + `bookingState` `pending` | none (the open card's pill) | the booked card, yellow pill "Waiting for {name} to confirm" | "Waiting for you to confirm" |
+| `booked` + `bookingState` `confirmed` + `joinUrl` | none (Booked's "Add to calendar" button) | the booked card and **Join** | the same |
+| `booked` + `previousStartUtc` | Booked call moved `11191:1988` | "Call moved", the new time, "Was {old time}" struck out | the same |
+| `slot_taken` | Slot taken `11183:1971` | "Call request", date, time, silver pill with the alert icon "This time is no longer free", "We let {name} know so they can send a new time." | "Send {name} a new time." |
+| `call_cancelled` | Booked call cancelled `11191:1976` | "Call · Cancelled", struck-through date, who cancelled it (`cancelledBy`), and for a Paid Call "Refunds follow the usual booking policy." | the same without the refund line |
 | `replaced` | Replaced `11183:1932` | "Call request · Replaced", struck-through date, "{name} sent a new time below." | "You sent a new time below." |
 | `cancelled` | Starter cancelled `11183:1901` | "Call request · Cancelled", "{name} cancelled this request." | "You cancelled this request." |
 | `declined` | Brand declined `11183:1913` | "Call request · Declined", "You declined this time." | "{name} declined this time." |
 | `expired` | Closed: Brand `11183:1960`, Starter F `11182:1971` | "Call request · Closed", "Booking closed 24 hours before the call. Ask {name} for a new time." | "Booking closed 24 hours before the call. {name} didn't book." |
 
-Closed cards (`replaced`, `cancelled`, `declined`, `expired`) strike through
-the date and fade the date and time. "24 hours" is JP's notice rule
+The words with no Figma frame wait for Jerico's OK; the list is in the wiring
+guide, "What each person sees". `tools/render-card.mjs` runs the card's own
+markup without TalkJS, and `tools/call-card.test.mjs` uses it to check every
+row above for both people. It accepts only the template language already
+proven on TalkJS, so a new filter or operator fails there first.
+
+Closed cards (`replaced`, `cancelled`, `declined`, `expired`,
+`call_cancelled`) strike through the date and fade the date and time. "24 hours" is JP's notice rule
 (2026-12-22); Figma draws "2 hours". It appears only when the card's own
 `closesUtc` is at the same clock time on the weekday before `startUtc`;
 otherwise the copy reads "Booking closed before the call", so a card sent under
@@ -437,12 +449,10 @@ G `11191:2163` draws no card). The Starter always sends the card, so the
   card's "Add to calendar", "Reschedule" and "Cancel". Drawing them would give
   buttons that do nothing. The Starter's Change and Cancel stay in the row
   above the message field (US-004).
-- **States the card data cannot express:** "This time is no longer free"
-  (slot taken, Q3 bottom; needs a slot-taken status or flag), "Booked call
-  cancelled" `11191:1976` (needs a cancelled-after-booking status), "Booked
-  call moved" `11191:1988` (needs the previous start time), the join link
-  10 minutes before the call (needs a clock and the link), and "Card declined
-  at booking" `11191:2028` (a booking modal, US-006, not a card).
+- **Join only from 10 minutes before the call:** a template has no clock. Join
+  shows once the call is confirmed, and the page says when it opens. It is an
+  action, not a link to `joinUrl`, because anyone in the chat can forge a card.
+- **"Card declined at booking"** `11191:2028`: a booking modal, not a card.
 - **Call length on an open card:** the Figma open card has none; only the
   booked card names the call type and length.
 - **Hover colours:** not in Figma. Book this call darkens to `#404040`;
@@ -451,9 +461,10 @@ G `11191:2163` draws no card). The Starter always sends the card, so the
 
 ### Icons
 
-The three icons are Jerico's Figma SVGs, kept in
+The four icons are Jerico's Figma SVGs, kept in
 `talkjs-themes/assets/call-request-card/` (`icon-cal.svg` 12px,
-`icon-calok.svg` 12px, `icon-video.svg` 14px). A theme cannot host files, so
+`icon-calok.svg` 12px, `icon-video.svg` 14px, `icon-alert.svg` 14px). A theme
+cannot host files, so
 the CSS draws each as a percent-encoded `data:image/svg+xml` background on a
 span the size of the SVG, never scaled. `tools/call-card.test.mjs` decodes
 each data URL and checks it matches its asset file, so change the SVG file

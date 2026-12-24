@@ -61,12 +61,25 @@
   })
 
   const CARD_TYPE = 'call_request'
-  const STATUSES = Object.freeze(['open', 'replaced', 'cancelled', 'declined', 'expired', 'booked'])
-  const CALL_TYPES = Object.freeze(['free', 'paid'])
-  // The order of the custom data keys a card carries (callType only once booked).
-  const CARD_FIELDS = Object.freeze([
-    'type', 'requestId', 'status', 'startUtc', 'closesUtc', 'starterTz', 'brandTz', 'callTypes', 'callType',
+  const STATUSES = Object.freeze([
+    'open', 'replaced', 'cancelled', 'declined', 'expired', 'booked', 'slot_taken', 'call_cancelled',
   ])
+  const CALL_TYPES = Object.freeze(['free', 'paid'])
+  // Where a booking stands: the Starter still has to confirm a pending one.
+  const BOOKING_STATES = Object.freeze(['pending', 'confirmed', 'completed'])
+  // Who ended a booked call. 'starter' is also a Starter who turned the
+  // booking down; 'expired' is one nobody confirmed in time.
+  const CANCELLED_BY = Object.freeze(['starter', 'brand', 'expired'])
+  // Card data can be forged by anyone in the chat, so a join link counts only
+  // on the service the site books calls with (Google Meet,
+  // v3/scheduling-availability-writer.js).
+  const JOIN_HOSTS = Object.freeze(['meet.google.com'])
+  // The order of the custom data keys a card carries. The last five come only
+  // after a booking.
+  const BOOKING_FIELDS = Object.freeze(['callType', 'bookingState', 'previousStartUtc', 'joinUrl', 'cancelledBy'])
+  const CARD_FIELDS = Object.freeze([
+    'type', 'requestId', 'status', 'startUtc', 'closesUtc', 'starterTz', 'brandTz', 'callTypes',
+  ].concat(BOOKING_FIELDS))
 
   // The booking notice rule: a call is booked at least 24 hours before it
   // starts (JP, 2026-12-22). Client mode, so staging only, applies it here. In
@@ -203,13 +216,25 @@
     return CALL_TYPES.filter((type) => seen.has(type))
   }
 
+  // The link of a booked call, or ''.
+  function joinUrlOf(value) {
+    try {
+      const url = new URL(text(value))
+      const plain = url.protocol === 'https:' && !url.username && !url.password && !url.port
+      return plain && JOIN_HOSTS.includes(url.hostname) ? url.href : ''
+    } catch (error) {
+      return ''
+    }
+  }
+
   /* ------------------------------- the card ------------------------------- */
 
   /**
    * Read a TalkJS message's custom data as a call request card.
    * @param {object} custom message.custom (string values only)
-   * @returns {object|null} the card with callTypes as an array, or null when
-   *   the message is not a well-formed call_request card
+   * @returns {object|null} the card with callTypes as an array and each
+   *   BOOKING_FIELDS value '' when absent or not valid, or null when the
+   *   message is not a well-formed call_request card
    */
   function parseCard(custom) {
     if (!custom || typeof custom !== 'object' || custom.type !== CARD_TYPE) return null
@@ -222,12 +247,19 @@
     const callTypes = callTypesOf(custom.callTypes)
     if (!requestId || !status || !startUtc || !closesUtc || !starterTz || !brandTz || !callTypes) return null
     const callType = CALL_TYPES.includes(custom.callType) ? custom.callType : ''
-    return { type: CARD_TYPE, requestId, status, startUtc, closesUtc, starterTz, brandTz, callTypes, callType }
+    const bookingState = BOOKING_STATES.includes(custom.bookingState) ? custom.bookingState : ''
+    const previousStartUtc = utcInstantOf(custom.previousStartUtc)
+    const joinUrl = joinUrlOf(custom.joinUrl)
+    const cancelledBy = CANCELLED_BY.includes(custom.cancelledBy) ? custom.cancelledBy : ''
+    return {
+      type: CARD_TYPE, requestId, status, startUtc, closesUtc, starterTz, brandTz, callTypes,
+      callType, bookingState, previousStartUtc, joinUrl, cancelledBy,
+    }
   }
 
   /**
    * The card as TalkJS custom data: string values only, callTypes joined
-   * with commas, callType only when set.
+   * with commas, BOOKING_FIELDS only when set.
    */
   function toCustomData(card) {
     const custom = {
@@ -240,7 +272,7 @@
       brandTz: String(card.brandTz),
       callTypes: (callTypesOf(card.callTypes) || []).join(','),
     }
-    if (CALL_TYPES.includes(card.callType)) custom.callType = card.callType
+    for (const field of BOOKING_FIELDS) if (card[field]) custom[field] = String(card[field])
     return custom
   }
 
@@ -584,6 +616,10 @@
         brandTz: target.brandTz,
         callTypes: target.callTypes,
         callType: '',
+        bookingState: '',
+        previousStartUtc: '',
+        joinUrl: '',
+        cancelledBy: '',
       }
       if (!requestIdOf(card.requestId)) return failure('unavailable')
       let messageId = ''
@@ -670,6 +706,10 @@
         brandTz: request.brand_tz,
         callTypes: request.call_types,
         callType: request.call_type,
+        bookingState: request.booking_state,
+        previousStartUtc: request.previous_start_utc,
+        joinUrl: request.join_url,
+        cancelledBy: request.cancelled_by,
       })
       if (!card) return null
       return requestView(card, conversationIdOf(request.conversation_id), messageIdOf(request.message_id))

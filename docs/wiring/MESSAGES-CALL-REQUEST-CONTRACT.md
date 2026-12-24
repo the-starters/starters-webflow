@@ -11,13 +11,21 @@ Install steps and staging checks live in the
 
 ## Status
 
-- Contract version 1, written in US-002 on 2026-12-15.
+- Contract version 2, 2026-12-24: version 1 (US-002, 2026-12-15) brought in
+  line with what JP built. New: the statuses `slot_taken` and
+  `call_cancelled`, the card's booking fields, `check` and `set_timezone`.
+  Gone: the `booked` and `expire` endpoints.
 - The adapter is built and unit tested, in client mode. Since US-004,
   `/messages` loads it for Starters on the staging site with the Starter row;
   since US-006 it also loads it for Brands, with the card buttons
   ([`v3/call-request-card-actions.js`](../../v3/call-request-card-actions.js)).
-- JP's endpoints do not exist yet. Until they do, client mode posts open cards
-  on staging and every other write answers `backend_not_connected`.
+- JP's endpoints are in Xano since 2026-12-24, for test members on the staging
+  site only. JP has not tested them with a signed-in member yet, and the job
+  that closes old cards is off. The front end is still in client mode: it
+  posts open cards on staging, and every other write answers
+  `backend_not_connected`.
+- The card already draws every status and field below. `check` and
+  `set_timezone` are not called by the page yet.
 - Client mode has sent cards live on staging. The first live send (US-002
   e2e test 1) ran with the owner's go on 2026-12-15: one card sent as the
   test Starter, read back by both people with `call_request` custom data and
@@ -29,7 +37,7 @@ Install steps and staging checks live in the
 | Part | Owner |
 | --- | --- |
 | Starter row, time picker, AI time reading, the card's look (theme), the adapter | This project (front end) |
-| `call_request` table, the six endpoints below, the calendar check, every card edit after the first send, the expiry job | JP |
+| The call request table, the endpoints below, the calendar check, every card edit after the first send, matching a booking to its request, the closing job | JP |
 | The booking flow from the card: call type choice, payment, the booking itself | JP |
 | The booking notice rule: how close to the call a request can still be booked, and so `closesUtc` and `too_soon` | JP. Decided on 2026-12-22: 24 hours. |
 | The AI read-time endpoint (US-003) | This project, outside this contract |
@@ -57,13 +65,17 @@ A call request is one TalkJS message in the two-person conversation.
 | --- | --- |
 | `type` | Always `call_request`. The theme and the adapter ignore any other message. |
 | `requestId` | Opaque id, 1 to 128 characters from `A-Z a-z 0-9 _ -`. A random UUID in client mode, JP's `call_request` id in server mode. |
-| `status` | `open`, `replaced`, `cancelled`, `declined`, `expired` or `booked`. |
+| `status` | `open`, `replaced`, `cancelled`, `declined`, `expired`, `booked`, `slot_taken` or `call_cancelled`. |
 | `startUtc` | The call start, ISO 8601 in UTC, for example `2026-12-18T09:00:00.000Z`. |
 | `closesUtc` | When booking closes, same format. 24 hours before `startUtc`: JP's notice rule (2026-12-22), which replaced the 2 hours from the mockup review (decision Q3). Client mode writes it on staging; in server mode JP's backend does. |
 | `starterTz` | The Starter's IANA timezone, for example `Asia/Manila`. |
 | `brandTz` | The Brand's IANA timezone, for example `America/New_York`. |
-| `callTypes` | The call types the Starter offers, comma-separated in this order: `free`, `paid` or `free,paid`. The Brand picks one when booking (decision Q4). |
-| `callType` | Only on a booked card: `free` or `paid`. Absent otherwise. |
+| `callTypes` | Comma-separated in this order: `free`, `paid` or `free,paid`. In server mode only the types that could be booked at that exact time when the card was sent. The Brand picks one when booking (decision Q4). |
+| `callType` | Only after a booking (`booked`, `call_cancelled`): `free` or `paid`. |
+| `bookingState` | Only after a booking: `pending` (the Starter still has to confirm it in the usual flow), `confirmed` or `completed`. |
+| `previousStartUtc` | Only on a booked call that moved: the start before the move, same format as `startUtc`, which holds the new one. |
+| `joinUrl` | The call's link, once the booking is confirmed. The page opens it only when it is an `https://meet.google.com/` address (see [below](#custom-data-from-a-browser-is-not-trusted)). |
+| `cancelledBy` | Only on `call_cancelled`: `brand`, `starter` (cancelled it, or turned the booking down) or `expired` (nobody confirmed it in time). |
 
 The card holds no member ids, names, emails or message text. The sender is the
 Starter, and JP's `call_request` table keeps both people.
@@ -85,18 +97,34 @@ An open card:
 
 ### Statuses
 
-Only `open` changes. Every other status is final. A status edit keeps
-`requestId`, the times, the timezones and `callTypes`; it changes `status`, the
-text, and on `booked` adds `callType`.
+A member can act only on an `open` request. A status edit keeps `requestId`,
+`closesUtc`, the timezones and `callTypes`. It changes `status` and the text,
+and after a booking it adds the booking fields above. `startUtc` changes only
+when a booked call moves.
 
-| Status | Meaning | Set by | Card shows (from the mockup and the staging test) |
+A status other than `open` is not always the last one:
+
+- A booking wins. A request that just closed (`expired`, `cancelled`,
+  `declined`, `replaced` or `slot_taken`) can still become `booked` for a few
+  minutes, when the booking was made at the same moment.
+- A `booked` card follows its booking: confirmed, moved, completed, or
+  `call_cancelled`.
+
+No request goes back to `open`.
+
+| Status | Meaning | Set by | Card shows |
 | --- | --- | --- | --- |
 | `open` | Waiting for the Brand | `send`, `change` | Brand: Book this call and Decline. Starter: waiting for the Brand to book, with the closing time. |
-| `replaced` | The Starter sent a new time | `change` | Greyed. "Starter sent a new time below." |
-| `cancelled` | The Starter cancelled | `cancel` | Greyed. "Starter cancelled this request." |
+| `replaced` | The Starter sent a new time | `send`, `change` | Greyed. "Starter sent a new time below." |
+| `cancelled` | The Starter cancelled the request | `cancel` | Greyed. "Starter cancelled this request." |
 | `declined` | The Brand declined | `decline` | Greyed. "Brand declined this time." |
-| `expired` | `closesUtc` passed before a booking | `expire` | Greyed. "Booking closed before the brand booked. Ask Starter for a new time." |
-| `booked` | The Brand booked the call | `booked` | The call type (Free Call 30 min or Paid Call 60 min) and Confirmed. |
+| `expired` | `closesUtc` passed before a booking | The closing job, or any call that finds it past | Greyed. "Booking closed 24 hours before the call. Ask Starter for a new time." |
+| `booked` | The Brand booked the call | The server, when it finds the booking | The call type, then "Waiting for Starter to confirm" while `pending`, or Join once `confirmed`. "Call moved" with the old time struck out after a move. |
+| `slot_taken` | The time was taken before the Brand booked | `check`, called by the Brand | "This time is no longer free" |
+| `call_cancelled` | The booked call was cancelled, turned down, or never confirmed | The server, from the booking | Greyed. Who cancelled it, and for the Brand's Paid Call that refunds follow the usual booking policy. |
+
+The exact words for each person are in the
+[wiring guide](MESSAGES-CALL-REQUEST-WIRING.md#what-each-person-sees).
 
 JP's backend writes the card through the TalkJS REST API with the secret key
 kept in Xano, as the staging test did: send with
@@ -183,13 +211,17 @@ browser, in client mode or not, so a forged card can look like a real one.
   table, check the caller against it, and never trust card fields sent by a
   browser. A forged card's buttons then end in `not_found` or `not_allowed`.
 - Client mode is refused on every host except the staging site and localhost.
+- The card never links to `joinUrl` itself. Join is a button; the page opens
+  the link only when `parseCard` accepts it: `https`, `meet.google.com` (the
+  service the site books calls with), no port and no user name. If bookings
+  ever use another service, add its host to `JOIN_HOSTS` in the adapter.
 - US-005 checked whether the theme can tell a card JP's backend sent (TalkJS
   records the message origin, `rest` for the REST API and `web` for a
   browser). It cannot: the theme's message has no origin field, so a forged
   card draws the same buttons, and the endpoint checks above stay the only
   guard.
 
-## Endpoints JP builds
+## Endpoints JP built
 
 ### Common rules
 
@@ -207,10 +239,13 @@ browser, in client mode or not, so a forged card can look like a real one.
   Talent member, the Brand is the Brand member. These are the same checks as
   `talkjs/conversation/v3`.
 - Success: `200` with `{ "request": <CallRequest> }`.
-- Failure: a `4xx` status with `{ "reason": "<reason>" }`, using a reason from
-  [Error reasons](#error-reasons). A Xano precondition whose message is the
-  reason also works, for example
-  `{ "code": "ERROR_CODE_ACCESS_DENIED", "message": "not_allowed" }`.
+- Failure: a Xano error whose `message` is a reason from
+  [Error reasons](#error-reasons), for example
+  `{ "code": "ERROR_CODE_ACCESS_DENIED", "message": "not_allowed" }`. The HTTP
+  codes are 400, 403, 404 and 500; never 409 or 422. The adapter also reads a
+  `reason` key.
+- Test members on the staging site only, until a later release. Production
+  members are refused.
 - An endpoint that changes a request also edits the card in TalkJS in the same
   call, before it answers. The card is what both people see.
 - An endpoint that meets an open request whose `closes_utc` has passed expires
@@ -225,17 +260,22 @@ The `CallRequest` object:
   "message_id": "<TalkJS id of the card message>",
   "status": "open",
   "start_utc": "2026-12-18T09:00:00.000Z",
-  "closes_utc": "2026-12-18T07:00:00.000Z",
+  "closes_utc": "2026-12-17T09:00:00.000Z",
   "starter_tz": "Asia/Manila",
   "brand_tz": "America/New_York",
   "call_types": ["free", "paid"],
-  "call_type": null
+  "call_type": null,
+  "booking_state": null,
+  "previous_start_utc": null,
+  "join_url": null,
+  "cancelled_by": null
 }
 ```
 
 The adapter accepts the response only when `request_id`, `status`, both times,
 both timezones and `call_types` are valid. `conversation_id` and `message_id`
-are optional.
+are optional. The last five keys are the card's booking fields; a value the
+adapter does not know is dropped, not refused.
 
 ### Who may call each endpoint
 
@@ -245,14 +285,14 @@ are optional.
 | change | `talkjs/call-request/change/v3` | The Starter who sent the request, from the browser |
 | cancel | `talkjs/call-request/cancel/v3` | The Starter who sent the request, from the browser |
 | decline | `talkjs/call-request/decline/v3` | The Brand in the conversation, from the browser |
-| booked | `talkjs/call-request/booked/v3` | JP's booking backend only, once the booking is confirmed. Never the browser. |
-| expire | `talkjs/call-request/expire/v3` | JP's scheduled expiry job only. Never the browser. |
+| check | `talkjs/call-request/check/v3` | Either person in the conversation, from the browser. Not called by the page yet. |
+| set_timezone | `member/set_timezone/v3` | Any signed-in member, from the browser. Not called by the page yet. |
 
-`booked` and `expire` must refuse a member's bearer token, the Starter's and
-the Brand's alike: otherwise a member could mark their own request booked
-without a booking. How JP's backend calls them (an internal Xano function
-instead of a public endpoint, or a server-only key) is JP's choice. The paths
-above only name them.
+There is no `booked` and no `expire` endpoint. The server finds the booking
+itself: a pending or confirmed booking between the same two members, at the
+card's exact start time, made after the request. So Book must use the card's
+exact start time; any other time leaves the card open. A job closes old
+requests every 2 minutes (off for now).
 
 ### send
 
@@ -268,22 +308,25 @@ Request:
 }
 ```
 
-`call_types` and `brand_tz` are hints from the page. JP's backend takes the
-call types from the Starter's active call settings and may take the Brand's
-timezone from its own records.
+`call_types` is ignored: the server works out which types can be booked at
+that exact time. `brand_tz` is a hint; the zone saved with `set_timezone` is
+used when there is one.
 
 What it does:
 
 1. Checks the Starter has a calendar connected (`calendar_not_connected`) and
    at least one call type on (`no_call_types`).
 2. Checks the time against the 24-hour notice rule (`too_soon`) and against the
-   Starter's calendar for the longest call type offered (`calendar_clash`,
-   decision Q4).
+   Starter's bookable slots (`calendar_clash`). A time outside the Starter's
+   posted hours, or off the booking slots' grid, is a `calendar_clash` too.
 3. Marks any open request in the conversation `replaced` and edits its card.
 4. Creates the `call_request` row and posts the card as the Starter with
    status `open`.
 
-Response: `200` with the new request, status `open`.
+Response: `200` with the new request, status `open`. It can take some seconds
+(the calendar check, then TalkJS), inside the adapter's 15 s. Pressing Send
+again after a timeout can make a second card; the server then keeps one open
+and closes the other.
 Errors: `invalid`, `not_allowed`, `calendar_not_connected`, `no_call_types`,
 `too_soon`, `calendar_clash`.
 
@@ -319,31 +362,33 @@ What it does: an open request becomes `declined`, and its card is edited.
 Response: `200` with the request, status `declined`. Errors: `invalid`,
 `not_allowed`, `not_found`, `not_open`.
 
-### booked
+### check
 
-Called by JP's booking backend after the booking is confirmed. The adapter has
-no method for it. Request:
+Request: `{ "request_id": "...", "conversation_id": "..." }`.
+
+What it does: brings the card up to date with its booking. Call it once after
+the Brand books, and the card shows Booked at once instead of waiting for the
+job. For the Brand on an open card it also checks that the time is still free,
+and the card becomes `slot_taken` when it is not.
+
+Response: `200` with the request, and for the Brand on an open card the call
+types to book:
 
 ```json
-{ "request_id": "...", "call_type": "free", "booking_id": "<JP's booking id>" }
+{
+  "request": {},
+  "services": [
+    { "call_type": "free", "config_id": "...", "duration": 30, "price_cents": 0, "currency": "USD" }
+  ]
+}
 ```
 
-What it does: an open request becomes `booked`, and its card gets
-`callType`. What happens to a booking made on a request that closed at the same
-moment is up to JP's booking flow.
+### set_timezone
 
-Response: `200` with the request, status `booked`. Errors: `invalid`,
-`not_found`, `not_open`.
-
-### expire
-
-Called by JP's scheduled job for open requests whose `closes_utc` has passed.
-Request: `{ "request_id": "..." }`.
-
-What it does: an open request becomes `expired`, and its card is edited.
-
-Response: `200` with the request, status `expired`. Errors: `not_found`,
-`not_open`.
+`POST member/set_timezone/v3` with `{ "timezone": "America/New_York" }`: the
+browser's own zone (`Intl.DateTimeFormat().resolvedOptions().timeZone`), sent
+after sign-in. It gives `brand_tz` on that Brand's next card. This is where the
+Brand's timezone comes from (JP, 2026-12-22).
 
 ## Error reasons
 
@@ -354,11 +399,11 @@ Reasons JP's endpoints return:
 
 | Reason | HTTP status | When | Text the page shows |
 | --- | --- | --- | --- |
-| `calendar_clash` | 409 | The time clashes with the Starter's calendar | That time clashes with your calendar. Pick another time. |
-| `too_soon` | 422 | The time is less than 24 hours away (JP's notice rule), or already past | That time is too soon. Pick a later time. |
-| `not_open` | 409 | The request is replaced, cancelled, declined, expired or booked, or its booking closed | This call request is no longer open. |
-| `calendar_not_connected` | 409 | The Starter has no calendar connected | Connect your calendar before you send a call request. |
-| `no_call_types` | 409 | The Starter has no Free Call or Paid Call on | Turn on a Free Call or a Paid Call before you send a call request. |
+| `calendar_clash` | 400 | The time is not one of the Starter's bookable slots: their calendar is busy, it is outside their posted hours, or off the slots' grid | That time clashes with your calendar. Pick another time. |
+| `too_soon` | 400 | The time is less than 24 hours away (JP's notice rule), or already past | That time is too soon. Pick a later time. |
+| `not_open` | 400 | The request has any status but `open`, or its booking closed | This call request is no longer open. |
+| `calendar_not_connected` | 400 | The Starter has no calendar connected | Connect your calendar before you send a call request. |
+| `no_call_types` | 400 | The Starter has no Free Call or Paid Call on | Turn on a Free Call or a Paid Call before you send a call request. |
 | `not_allowed` | 403 | The caller is not in the conversation or has the wrong role | You can’t do that with this call request. |
 | `not_found` | 404 | No such request in this conversation | This call request could not be found. |
 | `invalid` | 400 | A field is missing or malformed | Something in this call request isn’t right. Pick the time again. |
@@ -398,9 +443,10 @@ cancelable `CustomEvent`s with a frozen `detail`:
 ### `starters:call-request-book`
 
 Raised by `adapter.book()` when the Brand clicks Book this call on an open
-card. The adapter calls no endpoint. JP's booking flow listens, runs the
-booking with the call types in `detail`, and its backend calls `booked` once
-the booking is confirmed.
+card. The adapter calls no endpoint. The booking flow listens and books the
+card's exact start time (`startUtc`) with one of the call types in `detail`.
+The server then finds the booking and the card becomes `booked`; `check` makes
+that immediate. Who builds that booking step is still open.
 
 A listener that takes the booking calls `event.preventDefault()`, and
 `adapter.book()` answers `handled: true`. When no listener does,
@@ -484,13 +530,8 @@ the same file.
 
 ## Left to JP
 
-- Building the 24-hour booking notice rule into `send` and `change`
-  (`closesUtc` and `too_soon` in server mode). JP decided it on 2026-12-22.
-  It replaced the mockup review's "skip the 24-hour rule, close 2 hours
-  before".
-- The booking flow: call type choice and payment. The mockup's open question
-  about charging a Paid Call booked 2 hours before it starts no longer comes
-  up: booking closes 24 hours before.
-- The table, where the endpoints live, and when the expiry job runs.
-- The final card text for each status. The texts in
-  [Statuses](#statuses) are suggestions from the staging test.
+- Testing the endpoints with a signed-in member, and switching on the job that
+  closes old requests.
+- The booking step from the card: call type choice, payment, and booking the
+  card's exact start time. Not agreed yet who builds it.
+- Letting production members in, at a later release.
