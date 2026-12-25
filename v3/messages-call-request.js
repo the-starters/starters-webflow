@@ -521,6 +521,7 @@
         label: format(new Date(booked.startUtc), starterTz),
         startUtc: new Date(booked.startUtc).toISOString(),
         callType: CALL_TYPE_NAMES[booked.callType] ? booked.callType : '',
+        pending: booked.bookingState === 'pending',
       }
     }
     return { mode: 'default' }
@@ -639,6 +640,10 @@
         row.innerHTML = '<span class="wrap clock">' + icon('clock20') + '</span>' + info('Request sent', view.label) +
           '<button type="button" class="btn outline" data-a="change">Change</button>' +
           '<button type="button" class="btn outline cancel" data-a="cancel">Cancel</button>'
+      } else if (view.mode === 'booked' && view.pending) {
+        // The Brand booked it and the Starter still has to say yes: the
+        // card's own words, not "Call booked".
+        row.innerHTML = '<span class="wrap clock">' + icon('clock20') + '</span>' + info('Waiting for you to confirm', view.label)
       } else if (view.mode === 'booked') {
         row.innerHTML = '<span class="wrap ok">' + icon('calok20') + '</span>' +
           info(KINDS[view.callType] ? 'Call booked · ' + KINDS[view.callType] : 'Call booked', view.label)
@@ -1355,6 +1360,9 @@
         row.appendChild(info('Request sent', view.label))
         row.appendChild(h('button', { type: 'button', class: 'btn outline', 'data-a': 'change', text: 'Change' }))
         row.appendChild(h('button', { type: 'button', class: 'btn outline cancel', 'data-a': 'cancel', text: 'Cancel' }))
+      } else if (view.mode === 'booked' && view.pending) {
+        row.appendChild(h('span', { class: 'wrap clock' }, [ico('clock20')]))
+        row.appendChild(info('Waiting for you to confirm', view.label))
       } else if (view.mode === 'booked') {
         row.appendChild(h('span', { class: 'wrap ok' }, [ico('calok20')]))
         row.appendChild(info(CALL_TYPE_NAMES[view.callType] ? 'Call booked · ' + CALL_TYPE_NAMES[view.callType] : 'Call booked', view.label))

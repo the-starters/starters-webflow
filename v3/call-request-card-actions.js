@@ -22,8 +22,8 @@
  *   and this shows its note.
  * - Join: opens the call's link in a new tab, from 10 minutes before the
  *   call (Figma's rule; a TalkJS card has no clock). Anyone in the chat can
- *   forge a card, so the link is the adapter's checked joinUrl, never the
- *   raw card data.
+ *   forge a card, so the link comes from the backend (adapter.check), never
+ *   from the card. Client mode has no backend to ask: a note says so.
  * - A card that is not open (another status, or its closesUtc has passed)
  *   gets a plain note and nothing else.
  * - The adapter is created with the viewer's role, so a Starter pressing a
@@ -37,10 +37,11 @@
  *   goes after the press's own work, and a missing or failing tracker
  *   changes nothing.
  *
- * It sends no message and calls no endpoint itself. Notes and the dialog
- * are drawn by this page over the chat (a TalkJS card cannot host them),
- * with text set as text only. Diagnostics name codes only, never ids,
- * times or message text, behind the shared staging console gate.
+ * It sends no message, and every endpoint call goes through the adapter.
+ * Notes and the dialog are drawn by this page over the chat (a TalkJS card
+ * cannot host them), with text set as text only. Diagnostics name codes
+ * only, never ids, times or message text, behind the shared staging console
+ * gate.
  * Wiring: docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#brand-card-buttons
  */
 ;(function (global) {
@@ -91,6 +92,7 @@
     slotTaken: 'This time is no longer free.',
     alreadyBooked: 'This call is already booked.',
     joinEarly: 'Join opens 10 minutes before the call.',
+    joinOpening: 'Opening your call…',
     joinUnavailable: 'The call link isn’t available right now.',
     joinBlocked: 'Your browser blocked the call. Allow pop-ups, then press Join again.',
     declineTitle: 'Decline this call request?',
@@ -173,7 +175,7 @@
     const adapter = api && typeof api.create === 'function' && role ? api.create({ role }) : null
     const reasons = (api && api.REASONS) || {}
     const cleanups = []
-    const busy = { book: false, decline: false }
+    const busy = { book: false, decline: false, join: false }
     let destroyed = false
     let layer = null
     let styleEl = null
@@ -556,29 +558,74 @@
 
     /* ---------- Join ---------- */
 
-    // Synchronous up to the open, so the browser still counts it as the
-    // person's own click.
-    function onJoin(event) {
-      if (!live()) return
-      counts.join += 1
-      hideNote()
-      const input = api && typeof api.fromMessageAction === 'function' ? api.fromMessageAction(event) : {}
-      const { card } = openCard(input.custom)
-      const refuse = (reason, note) => {
-        remember('join', { ok: false, reason })
-        showNote(note)
+    // Why a call cannot be joined now, as { reason, note }, or null. Asked of
+    // the card, then again of the backend's answer.
+    function joinRefusal(call) {
+      if (!call || call.status !== 'booked' || call.bookingState !== 'confirmed') {
+        return { reason: 'unavailable', note: TEXT.joinUnavailable }
       }
-      if (!card || card.status !== 'booked' || card.bookingState !== 'confirmed' || !card.joinUrl) {
-        return refuse('unavailable', TEXT.joinUnavailable)
-      }
-      if (now() < Date.parse(card.startUtc) - JOIN_EARLY_MS) return refuse('early', TEXT.joinEarly)
+      if (now() < Date.parse(call.startUtc) - JOIN_EARLY_MS) return { reason: 'early', note: TEXT.joinEarly }
+      return null
+    }
+
+    // An empty tab that cannot reach back to this page, or null when the
+    // browser blocks it.
+    function openTab() {
       let tab = null
       try {
-        tab = win.open(card.joinUrl, '_blank')
-        if (tab) tab.opener = null
+        tab = win.open('', '_blank')
+        if (tab) {
+          tab.opener = null
+          tab.document.title = TEXT.joinOpening
+          tab.document.body.textContent = TEXT.joinOpening
+        }
       } catch (error) {}
-      if (!tab) return refuse('blocked', TEXT.joinBlocked)
-      remember('join', { ok: true })
+      return tab || null
+    }
+
+    // The link and the time that count are the backend's: anyone in the chat
+    // can forge a card, and a Join that opened a card's own link could lead
+    // anywhere. The tab opens on the press itself, while the browser still
+    // counts it as the person's own click, and gets its address once check
+    // answers. Without an address it closes again.
+    async function onJoin(event) {
+      if (!live() || busy.join) return
+      counts.join += 1
+      if (!adapter) return warn('adapter-missing')
+      hideNote()
+      const refuse = ({ reason, note }) => {
+        remember('join', { ok: false, reason })
+        if (!destroyed) showNote(note)
+      }
+      const input = api.fromMessageAction(event)
+      const { card } = openCard(input.custom)
+      const notNow = joinRefusal(card)
+      if (notNow) return refuse(notNow)
+      if (adapter.mode !== 'server') return refuse({ reason: 'backend_not_connected', note: reasonText('backend_not_connected') })
+      const tab = openTab()
+      if (!tab) return refuse({ reason: 'blocked', note: TEXT.joinBlocked })
+      busy.join = true
+      let refusal = { reason: 'unavailable', note: TEXT.joinUnavailable }
+      try {
+        const checked = await adapter.check({ conversationId: input.conversationId, requestId: card.requestId })
+        if (!checked || checked.ok !== true) {
+          const reason = (checked && checked.reason) || 'unavailable'
+          // Not this person's call, or not a call at all: no more than that.
+          if (!SILENT_REASONS.includes(reason)) refusal = { reason, note: (checked && checked.message) || reasonText(reason) }
+        } else {
+          refusal = joinRefusal(checked.request) || (checked.request.joinUrl ? null : refusal)
+          if (!refusal) tab.location.replace(checked.request.joinUrl)
+        }
+      } catch (error) {
+        refusal = { reason: 'unavailable', note: TEXT.joinUnavailable }
+      } finally {
+        busy.join = false
+      }
+      if (!refusal) return remember('join', { ok: true })
+      try {
+        tab.close()
+      } catch (error) {}
+      refuse(refusal)
     }
 
     function onKeydown(event) {
