@@ -26,8 +26,11 @@
     'July', 'August', 'September', 'October', 'November', 'December'];
   const normalize = (path) => path.replace(/\/+$/, '') || '/';
   const currentPath = () => normalize(window.location.pathname);
+  // The setup pop-up (v3/starter-setup-gate.js) does not block a campaign: the campaign gets ready
+  // behind it and opens once it has closed. Any other open dialog still stops the campaign.
+  const setupOpen = () => Boolean(document.querySelector('dialog[data-setup-gate][open]'));
   const blocked = () => SKIP_PATHS.some((path) => currentPath() === path || currentPath().startsWith(path + '/')) ||
-    Boolean(document.querySelector('dialog[open]'));
+    Array.from(document.querySelectorAll('dialog[open]')).some((dialog) => !dialog.hasAttribute('data-setup-gate'));
 
   function dateBoundary(value, end) {
     if (!value) return end ? Infinity : -Infinity;
@@ -158,6 +161,17 @@
     return record('shown');
   }
 
+  // Waits for the next modal-close, which modal.js fires after the fade. Resolves true when this
+  // tab was hidden meanwhile: Connect Stripe opens a new tab and returns to the dashboard there,
+  // so the campaign may already have been shown in that tab.
+  function modalClosed() {
+    return new Promise((resolve) => {
+      let wasHidden = false;
+      document.addEventListener('visibilitychange', () => { wasHidden = true; }, { once: true });
+      window.addEventListener('modal-close', () => resolve(wasHidden), { once: true });
+    });
+  }
+
   async function choose(sourceUrl) {
     try {
       if (blocked()) return null;
@@ -198,6 +212,11 @@
       const selected = unseen[0];
       if (!selected || blocked()) return null;
       const entry = await modal.load(sourceUrl, selected.key, { open: false });
+      while (entry && setupOpen()) {
+        const wasHidden = await modalClosed();
+        if (await modal.audience() !== audience) return null;
+        if (wasHidden && await modal.history.hasShown(selected.key) !== false) return null;
+      }
       if (!entry || blocked() || currentPath() !== path || selected.start > Date.now() || selected.end < Date.now() || behaviour(selected, audience, signals)) return null;
       openOffsiteLinksInNewTab(entry.el);
       entry.open();

@@ -15,6 +15,10 @@
  * shows on the next visit once the first is done.
  * Any authored [data-modal-close] closes it for this visit only.
  *
+ * Pop-ups take turns (Kaeser 2026-12-24): when a site pop-up such as Refer &
+ * Earn is already open, the dialog waits and opens once that one has closed.
+ * global-embeds/modal/modal-campaigns.js waits for this dialog the same way.
+ *
  * /starter-dashboard#stripe (the Edit Profile v2 paid-call Stripe link, JP
  * 2026-11-17): the dialog stays closed; the page scrolls to the Stripe card
  * once it has loaded, and the hash is removed so a reload works as usual.
@@ -70,6 +74,8 @@
   const STRIPE_START = '[data-stripe-connect-action="start"]'
   const STRIPE_LOADING = '[data-stripe-connect-element="loading"]'
   const STRIPE_HASH = '#stripe'
+  // Set by global-embeds/modal/modal-loader.js on every pop-up it adds to a page.
+  const SITE_POPUP = '[data-popup-loaded]'
   // The shared modal fades out for 300 ms, holds the page scroll until then and
   // fires window "modal-close"; the timer only covers a missing event.
   const CLOSE_FALLBACK_MS = 1000
@@ -140,6 +146,15 @@
           }
         }, 100)
       })
+    }
+
+    function sitePopupOpen() {
+      return Array.prototype.some.call(win.document.querySelectorAll(SITE_POPUP), function (popup) { return popup.open === true })
+    }
+
+    // The next "modal-close". No timer here: the Starter decides when to close a pop-up.
+    function modalClosed() {
+      return new Promise(function (resolve) { win.addEventListener('modal-close', resolve, { once: true }) })
     }
 
     function showStep(dialog, step) {
@@ -362,6 +377,10 @@
       if (!missing.length) return 'complete'
       const system = await waitForModal()
       if (!system) return 'skipped:no-modal-system'
+      while (sitePopupOpen()) {
+        await modalClosed()
+        if (!bootAllowed(win)) return 'skipped:page-changed'
+      }
       fill(dialog, missing)
       bind(dialog, system)
       system.open(MODAL_ID)
