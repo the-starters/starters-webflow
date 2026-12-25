@@ -42,8 +42,9 @@
   // from the production callback page.
   const APP_DASHBOARD_RETURN_URL = 'https://app.thestarters.com/starter-dashboard'
   // The app opens Stripe in a new tab from these pages and keeps the first
-  // tab open, so the callback tab closes itself (as for a Webflow Build
-  // Profile start) and goes to the address only if the browser keeps it open.
+  // tab open, so a completed callback tab closes itself and goes to the
+  // address only if the browser keeps it open. Any other mode goes to the
+  // address at once, because only its query tells the app about the refusal.
   const APP_NEW_TAB_RETURN_URLS = [
     'https://app.thestarters.com/build-profile/consult',
     'https://app.thestarters.com/build-profile/full-profile',
@@ -2130,7 +2131,8 @@
         mode === 'completed' ? 'connected' : mode,
       )
       const closesTab = appReturnUrl
-        ? APP_NEW_TAB_RETURN_URLS.indexOf(appReturnUrl) !== -1
+        ? mode === 'completed' &&
+          APP_NEW_TAB_RETURN_URLS.indexOf(appReturnUrl) !== -1
         : Boolean(originPath)
       if (closesTab && typeof global.close === 'function') {
         // The page that started Stripe is still open behind this tab and

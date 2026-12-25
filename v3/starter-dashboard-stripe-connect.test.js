@@ -7858,6 +7858,32 @@ test('callback closes its tab for an app page that opened Stripe in a new tab, t
   }
 })
 
+test('callback keeps its tab and goes to the app page at once when a new-tab Connect is refused', async () => {
+  for (const return_url of [
+    'https://app.thestarters.com/build-profile/consult',
+    'https://app.thestarters.com/build-profile/full-profile',
+    'https://app.thestarters.com/starter-edit-profile',
+  ]) {
+    const effects = { closes: [], delays: [] }
+    assert.deepEqual(
+      await runCallbackWithExchangeResult(
+        'https://www.thestarters.com',
+        {
+          connected: false,
+          mode: 'reconciliation_required',
+          reason: 'account_owner_conflict',
+          return_url,
+        },
+        effects,
+      ),
+      [return_url + '?stripe_connect=reconciliation_required'],
+      return_url,
+    )
+    assert.deepEqual(effects.closes, [], return_url)
+    assert.deepEqual(effects.delays, [], return_url)
+  }
+})
+
 test('callback keeps its tab for the app dashboard and for a look-alike of an app page', async () => {
   const effects = { closes: [], delays: [] }
   assert.deepEqual(

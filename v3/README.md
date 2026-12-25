@@ -4553,9 +4553,11 @@ has a `return_url` that is exactly one of four React app addresses
 `/build-profile/full-profile`, `/starter-edit-profile`) and the callback page is on
 `https://thestarters.com` or `https://www.thestarters.com`, the callback redirects to
 that address with the same `stripe_connect=<mode>` query. For the three addresses
-other than the dashboard, the app opened Stripe in a new tab, so the callback calls
-`window.close()` first and assigns the address after 500 ms in case the tab stays open. This takes priority over the Build
-Profile case. Any other `return_url` value is ignored, and
+other than the dashboard, the app opened Stripe in a new tab, so when the mode is
+`completed` the callback calls `window.close()` first and assigns the address after
+500 ms in case the tab stays open. For any other mode the tab stays open and is
+assigned the address at once, so the app page can show the refusal. This takes
+priority over the Build Profile case. Any other `return_url` value is ignored, and
 callbacks on other origins (including staging) never redirect to the app.
 Second, a start from Build Profile: `v3/onboarding-v2-stripe.js`
 writes a 30-minute `localStorage` marker `starters:stripe-connect-origin:v1`
