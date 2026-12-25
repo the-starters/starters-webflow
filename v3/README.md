@@ -4548,11 +4548,14 @@ callback tab then redirects to the matching
 `/starter-dashboard?stripe_connect=<mode>` URL, where the dashboard re-reads
 canonical status. The callback never reflects the reason into the URL.
 Two cases change that destination. First, when the `oauth_exchange/v3` result
-has a `return_url` that is exactly `https://app.thestarters.com/starter-dashboard`
-and the callback page is on `https://thestarters.com` or
-`https://www.thestarters.com`, the callback redirects to that React app address
-with the same `stripe_connect=<mode>` query. This takes priority over the Build
-Profile case, and the tab stays open. Any other `return_url` value is ignored, and
+has a `return_url` that is exactly one of four React app addresses
+(`https://app.thestarters.com/starter-dashboard`, `/build-profile/consult`,
+`/build-profile/full-profile`, `/starter-edit-profile`) and the callback page is on
+`https://thestarters.com` or `https://www.thestarters.com`, the callback redirects to
+that address with the same `stripe_connect=<mode>` query. For the three addresses
+other than the dashboard, the app opened Stripe in a new tab, so the callback calls
+`window.close()` first and assigns the address after 500 ms in case the tab stays open. This takes priority over the Build
+Profile case. Any other `return_url` value is ignored, and
 callbacks on other origins (including staging) never redirect to the app.
 Second, a start from Build Profile: `v3/onboarding-v2-stripe.js`
 writes a 30-minute `localStorage` marker `starters:stripe-connect-origin:v1`

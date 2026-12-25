@@ -7696,8 +7696,10 @@ test('callback tells the Build Profile tab about an owner conflict, and only the
   )
 })
 
-async function runCallbackWithExchangeResult(origin, exchangeResult) {
+async function runCallbackWithExchangeResult(origin, exchangeResult, effects) {
   const previous = {
+    close: global.close,
+    setTimeout: global.setTimeout,
     BroadcastChannel: global.BroadcastChannel,
     document: global.document,
     fetch: global.fetch,
@@ -7717,6 +7719,13 @@ async function runCallbackWithExchangeResult(origin, exchangeResult) {
     querySelectorAll: () => [root],
   }
   global.history = { replaceState() {} }
+  if (effects) {
+    global.close = () => effects.closes.push(assigned.length)
+    global.setTimeout = (run, delay) => {
+      effects.delays.push(delay)
+      run()
+    }
+  }
   global.location = {
     href:
       origin +
@@ -7740,6 +7749,8 @@ async function runCallbackWithExchangeResult(origin, exchangeResult) {
     await api.mountCallback()
     return assigned
   } finally {
+    global.close = previous.close
+    global.setTimeout = previous.setTimeout
     global.BroadcastChannel = previous.BroadcastChannel
     global.document = previous.document
     global.fetch = previous.fetch
@@ -7752,7 +7763,12 @@ async function runCallbackWithExchangeResult(origin, exchangeResult) {
 const APP_DASHBOARD = 'https://app.thestarters.com/starter-dashboard'
 
 test('callback sends a Starter back to the React app when the exchange returns its return address', async () => {
-  assert.deepEqual(api.APP_RETURN_URLS, [APP_DASHBOARD])
+  assert.deepEqual(api.APP_RETURN_URLS, [
+    APP_DASHBOARD,
+    'https://app.thestarters.com/build-profile/consult',
+    'https://app.thestarters.com/build-profile/full-profile',
+    'https://app.thestarters.com/starter-edit-profile',
+  ])
   for (const origin of ['https://www.thestarters.com', 'https://thestarters.com']) {
     assert.deepEqual(
       await runCallbackWithExchangeResult(origin, {
@@ -7819,4 +7835,54 @@ test('the staging callback page never sends anyone to the React app', async () =
     api.resolveAppReturnUrl({ return_url: APP_DASHBOARD }, 'https://evil.example'),
     '',
   )
+})
+
+test('callback closes its tab for an app page that opened Stripe in a new tab, then goes there if the tab stays open', async () => {
+  for (const return_url of [
+    'https://app.thestarters.com/build-profile/consult',
+    'https://app.thestarters.com/build-profile/full-profile',
+    'https://app.thestarters.com/starter-edit-profile',
+  ]) {
+    const effects = { closes: [], delays: [] }
+    assert.deepEqual(
+      await runCallbackWithExchangeResult(
+        'https://www.thestarters.com',
+        { connected: true, mode: 'completed', return_url },
+        effects,
+      ),
+      [return_url + '?stripe_connect=connected'],
+      return_url,
+    )
+    assert.deepEqual(effects.closes, [0], 'the tab closes before any navigation')
+    assert.deepEqual(effects.delays, [500])
+  }
+})
+
+test('callback keeps its tab for the app dashboard and for a look-alike of an app page', async () => {
+  const effects = { closes: [], delays: [] }
+  assert.deepEqual(
+    await runCallbackWithExchangeResult(
+      'https://www.thestarters.com',
+      { connected: true, mode: 'completed', return_url: APP_DASHBOARD },
+      effects,
+    ),
+    [APP_DASHBOARD + '?stripe_connect=connected'],
+  )
+  for (const return_url of [
+    'https://app.thestarters.com/build-profile/select-profile',
+    'https://app.thestarters.com/starter-edit-profile#calls',
+    'https://app.thestarters.com/build-profile/consult/',
+  ]) {
+    assert.deepEqual(
+      await runCallbackWithExchangeResult(
+        'https://www.thestarters.com',
+        { connected: true, mode: 'completed', return_url },
+        effects,
+      ),
+      ['https://www.thestarters.com/starter-dashboard?stripe_connect=connected'],
+      return_url,
+    )
+  }
+  assert.deepEqual(effects.closes, [])
+  assert.deepEqual(effects.delays, [])
 })
