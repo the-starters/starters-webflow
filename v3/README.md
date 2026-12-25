@@ -4547,12 +4547,19 @@ reason and a Build Profile origin marker (below) also posts
 callback tab then redirects to the matching
 `/starter-dashboard?stripe_connect=<mode>` URL, where the dashboard re-reads
 canonical status. The callback never reflects the reason into the URL.
-The one exception is a start from Build Profile: `v3/onboarding-v2-stripe.js`
+Two cases change that destination. First, when the `oauth_exchange/v3` result
+has a `return_url` that is exactly `https://app.thestarters.com/starter-dashboard`
+and the callback page is on `https://thestarters.com` or
+`https://www.thestarters.com`, the callback redirects to that React app address
+with the same `stripe_connect=<mode>` query. This takes priority over the Build
+Profile case, and the tab stays open. Any other `return_url` value is ignored, and
+callbacks on other origins (including staging) never redirect to the app.
+Second, a start from Build Profile: `v3/onboarding-v2-stripe.js`
 writes a 30-minute `localStorage` marker `starters:stripe-connect-origin:v1`
 (`{path, exp}`) there, and every other start (dashboard, setup dialog,
 onboarding, Edit Profile v2) and every failed exchange removes it. A callback that gets an
 exchange result reads and removes the marker; when it is unexpired and its path is one
-of the four `/build-profile/*` paths, the callback calls `window.close()` so the
+of the four `/build-profile/*` paths, and no app return applies, the callback calls `window.close()` so the
 Starter is back on the still-open Build Profile tab, and after 500 ms assigns
 that Build Profile path with the same `stripe_connect=<mode>` query in case the
 browser keeps the tab open.
