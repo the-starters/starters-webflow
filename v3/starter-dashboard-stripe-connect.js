@@ -36,6 +36,15 @@
   const EXCHANGE_PATH = '/stripe_connect/oauth_exchange/v3'
   const RETURN_CHANNEL_NAME = 'starters-stripe-connect-return'
   const DASHBOARD_PATH = '/starter-dashboard'
+  // The React app starts Connect with its own return address. Stripe still
+  // redirects to this Webflow callback page, and oauth_exchange returns the
+  // stored return address. Only these exact addresses are followed, and only
+  // from the production callback page.
+  const APP_RETURN_URLS = ['https://app.thestarters.com/starter-dashboard']
+  const APP_RETURN_CALLBACK_ORIGINS = [
+    'https://thestarters.com',
+    'https://www.thestarters.com',
+  ]
   // Kaeser 2026-11-18: written by v3/onboarding-v2-stripe.js when Build
   // Profile opens the Stripe tab. The callback then closes that tab so the
   // Starter is back on Build Profile, instead of landing on the dashboard.
@@ -770,6 +779,14 @@
           ? ACCOUNT_OWNER_CONFLICT_REASON
           : '',
     }
+  }
+
+  function resolveAppReturnUrl(result, callbackOrigin) {
+    if (!result || typeof result !== 'object') return ''
+    if (APP_RETURN_CALLBACK_ORIGINS.indexOf(callbackOrigin) === -1) return ''
+    return APP_RETURN_URLS.indexOf(result.return_url) === -1
+      ? ''
+      : result.return_url
   }
 
   function isStripeUrl(value) {
@@ -2093,12 +2110,15 @@
       ) {
         signalStripeReturn(memberId, 'owner_conflict')
       }
-      const dashboardUrl = new URL(originPath || DASHBOARD_PATH, global.location.origin)
+      const appReturnUrl = resolveAppReturnUrl(result, global.location.origin)
+      const dashboardUrl = appReturnUrl
+        ? new URL(appReturnUrl)
+        : new URL(originPath || DASHBOARD_PATH, global.location.origin)
       dashboardUrl.searchParams.set(
         'stripe_connect',
         mode === 'completed' ? 'connected' : mode,
       )
-      if (originPath && typeof global.close === 'function') {
+      if (!appReturnUrl && originPath && typeof global.close === 'function') {
         // The Build Profile tab is still open behind this one and re-reads
         // Stripe when this tab closes. If the browser refuses to close a tab,
         // send this one back to Build Profile instead of the dashboard.
@@ -2138,6 +2158,7 @@
   }
 
   const testApi = {
+    APP_RETURN_URLS,
     CALLBACK_PATH,
     DASHBOARD_ACCESS_PATH,
     DASHBOARD_PATH,
@@ -2182,6 +2203,7 @@
     isStripeUrl,
     loadDashboardStatus,
     mountCallback,
+    resolveAppReturnUrl,
     mountDashboard,
     renderRoots,
     renderEarningsTiles,

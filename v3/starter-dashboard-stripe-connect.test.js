@@ -7695,3 +7695,128 @@ test('callback tells the Build Profile tab about an owner conflict, and only the
     [{ memberId: 'mem-live', type: 'connected' }],
   )
 })
+
+async function runCallbackWithExchangeResult(origin, exchangeResult) {
+  const previous = {
+    BroadcastChannel: global.BroadcastChannel,
+    document: global.document,
+    fetch: global.fetch,
+    history: global.history,
+    location: global.location,
+    memberstack: global.$memberstackDom,
+  }
+  const { root } = stripeRoot()
+  const assigned = []
+  global.BroadcastChannel = class {
+    postMessage() {}
+
+    close() {}
+  }
+  global.document = {
+    title: 'Stripe callback',
+    querySelectorAll: () => [root],
+  }
+  global.history = { replaceState() {} }
+  global.location = {
+    href:
+      origin +
+      '/stripe-connect-callback?code=code-123&state=opaque-state-1234567890',
+    origin,
+    assign: (url) => assigned.push(url),
+  }
+  global.$memberstackDom = {
+    getCurrentMember: async () => ({ data: { id: 'mem-live' } }),
+    getMemberCookie: async () => 'ms-cookie',
+    onAuthChange: () => ({ unsubscribe() {} }),
+  }
+  global.fetch = async (url) => {
+    if (String(url).includes('/auth/trade-token/v3')) {
+      return response({ authToken: 'xano-token' })
+    }
+    return response(exchangeResult)
+  }
+  try {
+    api.__resetXanoToken()
+    await api.mountCallback()
+    return assigned
+  } finally {
+    global.BroadcastChannel = previous.BroadcastChannel
+    global.document = previous.document
+    global.fetch = previous.fetch
+    global.history = previous.history
+    global.location = previous.location
+    global.$memberstackDom = previous.memberstack
+  }
+}
+
+const APP_DASHBOARD = 'https://app.thestarters.com/starter-dashboard'
+
+test('callback sends a Starter back to the React app when the exchange returns its return address', async () => {
+  assert.deepEqual(api.APP_RETURN_URLS, [APP_DASHBOARD])
+  for (const origin of ['https://www.thestarters.com', 'https://thestarters.com']) {
+    assert.deepEqual(
+      await runCallbackWithExchangeResult(origin, {
+        connected: true,
+        mode: 'completed',
+        return_url: APP_DASHBOARD,
+      }),
+      [APP_DASHBOARD + '?stripe_connect=connected'],
+    )
+  }
+})
+
+test('callback sends a refused Connect return back to the React app with the refused marker', async () => {
+  assert.deepEqual(
+    await runCallbackWithExchangeResult('https://www.thestarters.com', {
+      connected: false,
+      mode: 'reconciliation_required',
+      reason: 'account_owner_conflict',
+      return_url: APP_DASHBOARD,
+    }),
+    [APP_DASHBOARD + '?stripe_connect=reconciliation_required'],
+  )
+})
+
+test('callback stays on the Webflow dashboard for any other return address', async () => {
+  const webflow = 'https://www.thestarters.com/starter-dashboard?stripe_connect=connected'
+  const others = [
+    undefined,
+    '',
+    null,
+    42,
+    'https://www.thestarters.com/starter-dashboard',
+    'https://app.thestarters.com/starter-dashboard/',
+    'https://app.thestarters.com/starter-dashboard?next=https://evil.example',
+    'https://app.thestarters.com/brand-dashboard',
+    'https://app.thestarters.com.evil.example/starter-dashboard',
+    'http://app.thestarters.com/starter-dashboard',
+    'javascript:alert(1)',
+  ]
+  for (const return_url of others) {
+    assert.deepEqual(
+      await runCallbackWithExchangeResult('https://www.thestarters.com', {
+        connected: true,
+        mode: 'completed',
+        return_url,
+      }),
+      [webflow],
+      String(return_url),
+    )
+  }
+})
+
+test('the staging callback page never sends anyone to the React app', async () => {
+  assert.deepEqual(
+    await runCallbackWithExchangeResult('https://the-starters-3-0.webflow.io', {
+      connected: true,
+      mode: 'completed',
+      return_url: APP_DASHBOARD,
+    }),
+    ['https://the-starters-3-0.webflow.io/starter-dashboard?stripe_connect=connected'],
+  )
+  assert.equal(api.resolveAppReturnUrl(null, 'https://www.thestarters.com'), '')
+  assert.equal(
+    api.resolveAppReturnUrl({ return_url: APP_DASHBOARD }, 'https://evil.example'),
+    '',
+  )
+})
