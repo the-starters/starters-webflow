@@ -224,9 +224,15 @@ function page(options = {}) {
       return !event.defaultPrevented
     },
     getComputedStyle: () => ({ position: 'static' }),
+    // An empty tab: `url` is what it was opened with, then where it was sent.
     open(url, target) {
-      const tab = options.popupBlocked ? null : { url, target, opener: win }
-      if (tab) calls.tabs.push(tab)
+      if (options.popupBlocked) return null
+      const tab = {
+        url, target, opener: win, closed: false, document: { title: '', body: { textContent: '' } },
+        location: { replace(next) { tab.url = next } },
+        close() { tab.closed = true },
+      }
+      calls.tabs.push(tab)
       return tab
     },
   }
@@ -707,61 +713,185 @@ test('a malformed card (the theme would draw it as a bubble) shows nothing', asy
 const LINK = 'https://meet.google.com/abc-defg-hij'
 const startsIn = (ms) => new Date(NOW + ms).toISOString()
 const confirmed = (extra) => card(Object.assign({ status: 'booked', callType: 'free', bookingState: 'confirmed', joinUrl: LINK, startUtc: startsIn(5 * 60000) }, extra))
-const joinPress = (p, custom) => p.calls.actions.get(ACTIONS.join)(actionEvent(ACTIONS.join, custom))
+const CHECK_PATH = '/talkjs/call-request/check/v3'
 
-test('Join opens the call in a new tab for either person, from 10 minutes before', () => {
+// JP's answer to check, for the confirmed call unless `request` says otherwise.
+function checkAnswer(request) {
+  return {
+    status: 200, ok: true, json: async () => ({
+      request: Object.assign({
+        request_id: 'req_c1', conversation_id: CONVERSATION, status: 'booked', start_utc: startsIn(5 * 60000), closes_utc: startsIn(5 * 60000 - 24 * 3600000),
+        starter_tz: 'Europe/Berlin', brand_tz: 'America/New_York', call_types: ['free'], call_type: 'free', booking_state: 'confirmed', join_url: LINK,
+      }, request),
+    }),
+  }
+}
+
+// A page in server mode. `answer` is check's response, or a function giving it.
+function joinPage(answer, options) {
+  return page(Object.assign({
+    adapterOptions: { mode: 'server' },
+    serverFetch: async (url) => (url.endsWith(CHECK_PATH) ? (typeof answer === 'function' ? answer() : answer) : { status: 200, ok: true, json: async () => ({}) }),
+  }, options))
+}
+
+async function joinPress(p, custom) {
+  await p.calls.actions.get(ACTIONS.join)(actionEvent(ACTIONS.join, custom))
+  await settle()
+}
+
+const checksOf = (p) => p.calls.fetches.filter((call) => call.url.endsWith(CHECK_PATH)).map((call) => call.body)
+const tabOf = (p) => p.calls.tabs.map(({ url, target, opener, closed }) => ({ url, target, opener, closed }))
+
+test('Join opens the backend\'s link in a new tab for either person, from 10 minutes before', async () => {
   assert.equal(JOIN_EARLY_MS, 10 * 60 * 1000)
   for (const role of ['brand', 'starter']) {
     for (const startUtc of [startsIn(JOIN_EARLY_MS), startsIn(0), startsIn(-30 * 60000)]) {
-      const p = page({ role })
-      joinPress(p, confirmed({ startUtc }))
-      assert.deepEqual(p.calls.tabs, [{ url: LINK, target: '_blank', opener: null }], startUtc)
+      const p = joinPage(checkAnswer({ start_utc: startUtc }), { role })
+      await joinPress(p, confirmed({ startUtc }))
+      assert.deepEqual(tabOf(p), [{ url: LINK, target: '_blank', opener: null, closed: false }], startUtc)
+      assert.deepEqual(checksOf(p), [{ conversation_id: CONVERSATION, request_id: 'req_c1' }])
       assert.equal(p.note(), '')
       assert.deepEqual(p.controller.snapshot().last, { action: 'join', result: 'ok', handled: false })
     }
   }
 })
 
-test('Join before that says when it opens, and opens nothing', () => {
+test('Join opens any https link the backend gives, whatever the call service', async () => {
+  for (const url of ['https://us02web.zoom.us/j/123456789?pwd=abc', 'https://rooms.example/r/42']) {
+    const p = joinPage(checkAnswer({ join_url: url }))
+    await joinPress(p, confirmed({ joinUrl: url }))
+    assert.deepEqual(p.calls.tabs.map((tab) => tab.url), [url])
+    assert.equal(p.note(), '')
+  }
+})
+
+test('Join never opens the card\'s own link: a forged one changes nothing, and its host is never logged', async () => {
+  // A copy of the real card with another link: the real call opens.
+  const p = joinPage(checkAnswer())
+  await joinPress(p, confirmed({ joinUrl: 'https://evil.example/login' }))
+  assert.deepEqual(p.calls.tabs.map((tab) => tab.url), [LINK])
+  // A made-up request: the backend does not know it, so nothing opens.
+  const made = joinPage({ status: 404, ok: false, json: async () => ({ message: 'not_found' }) })
+  await joinPress(made, confirmed({ requestId: 'req_made_up', joinUrl: 'https://evil.example/login' }))
+  assert.deepEqual(tabOf(made), [{ url: '', target: '_blank', opener: null, closed: true }])
+  assert.equal(made.note(), adapterApi.REASONS.not_found)
+  for (const each of [p, made]) assert.equal(JSON.stringify([each.calls.warnings, each.controller.snapshot(), checksOf(each)]).includes('evil'), false)
+})
+
+test('the tab opens on the press itself, before the backend answers, and says what it waits for', async () => {
+  let answer
+  const p = joinPage(() => new Promise((resolve) => { answer = resolve }))
+  const pressed = p.calls.actions.get(ACTIONS.join)(actionEvent(ACTIONS.join, confirmed()))
+  // Synchronous: a later open would be blocked as a pop-up.
+  assert.deepEqual(tabOf(p), [{ url: '', target: '_blank', opener: null, closed: false }])
+  assert.equal(p.calls.tabs[0].document.title, TEXT.joinOpening)
+  assert.equal(p.calls.tabs[0].document.body.textContent, TEXT.joinOpening)
+  await settle()
+  // A second press while it waits opens nothing more.
+  await joinPress(p, confirmed())
+  assert.equal(p.calls.tabs.length, 1)
+  answer(checkAnswer())
+  await pressed
+  assert.deepEqual(p.calls.tabs.map((tab) => tab.url), [LINK])
+  // And the next one works again.
+  const again = p.calls.actions.get(ACTIONS.join)(actionEvent(ACTIONS.join, confirmed()))
+  await settle()
+  answer(checkAnswer())
+  await again
+  assert.equal(p.calls.tabs.length, 2)
+})
+
+test('Join before that says when it opens, asks nothing and opens nothing', async () => {
   for (const startUtc of [startsIn(JOIN_EARLY_MS + 1000), startsIn(3 * 24 * 3600 * 1000)]) {
-    const p = page()
-    joinPress(p, confirmed({ startUtc }))
+    const p = joinPage(checkAnswer())
+    await joinPress(p, confirmed({ startUtc }))
     assert.equal(p.note(), TEXT.joinEarly)
     assert.equal(p.calls.tabs.length, 0)
+    assert.equal(checksOf(p).length, 0)
     assert.equal(p.controller.snapshot().last.result, 'early')
   }
 })
 
-test('Join never opens a forged link, or a call that is not confirmed', () => {
+test('Join on a card that is not a confirmed call opens nothing and asks nothing', async () => {
   for (const custom of [
-    confirmed({ joinUrl: 'https://evil.example/login' }), confirmed({ joinUrl: 'javascript:alert(1)' }), confirmed({ joinUrl: undefined }),
     confirmed({ bookingState: 'pending' }), confirmed({ bookingState: 'completed' }), confirmed({ status: 'call_cancelled' }),
     confirmed({ status: 'open' }), confirmed({ type: 'other' }), null,
   ]) {
-    const p = page()
-    joinPress(p, custom)
+    const p = joinPage(checkAnswer())
+    await joinPress(p, custom)
     assert.equal(p.calls.tabs.length, 0, JSON.stringify(custom))
+    assert.equal(checksOf(p).length, 0)
     assert.equal(p.note(), TEXT.joinUnavailable)
-    // No card data in what the console or the checker reads.
-    assert.equal(JSON.stringify([p.calls.warnings, p.controller.snapshot()]).includes('evil'), false)
   }
 })
 
-test('Join says so when the browser blocks the new tab', () => {
-  const p = page({ popupBlocked: true })
-  joinPress(p, confirmed())
+test('the backend\'s answer decides: a call moved, cancelled, unconfirmed or without a usable link closes the tab with a note', async () => {
+  for (const [request, note, result] of [
+    [{ start_utc: startsIn(3 * 3600000) }, TEXT.joinEarly, 'early'],
+    [{ status: 'call_cancelled', cancelled_by: 'brand' }, TEXT.joinUnavailable, 'unavailable'],
+    [{ booking_state: 'pending' }, TEXT.joinUnavailable, 'unavailable'],
+    [{ join_url: null }, TEXT.joinUnavailable, 'unavailable'],
+    [{ join_url: 'http://meet.google.com/abc' }, TEXT.joinUnavailable, 'unavailable'],
+    [{ join_url: 'javascript:alert(1)' }, TEXT.joinUnavailable, 'unavailable'],
+  ]) {
+    const p = joinPage(checkAnswer(request))
+    await joinPress(p, confirmed())
+    assert.deepEqual(tabOf(p), [{ url: '', target: '_blank', opener: null, closed: true }], JSON.stringify(request))
+    assert.equal(p.note(), note)
+    assert.equal(p.controller.snapshot().last.result, result)
+  }
+})
+
+test('Join closes the tab and says why when the backend refuses or does not answer', async () => {
+  const refused = (status, message) => ({ status, ok: false, json: async () => ({ message }) })
+  for (const [answer, note] of [
+    [refused(403, 'not_allowed'), TEXT.joinUnavailable],
+    [refused(400, 'invalid'), TEXT.joinUnavailable],
+    [refused(401, ''), adapterApi.REASONS.auth],
+    [refused(500, ''), adapterApi.REASONS.unavailable],
+    [() => { throw new Error('offline') }, adapterApi.REASONS.unavailable],
+  ]) {
+    const p = joinPage(answer)
+    await joinPress(p, confirmed())
+    assert.deepEqual(p.calls.tabs.map((tab) => [tab.url, tab.closed]), [['', true]], note)
+    assert.equal(p.note(), note)
+  }
+})
+
+test('Join says so when the browser blocks the new tab, and asks nothing', async () => {
+  const p = joinPage(checkAnswer(), { popupBlocked: true })
+  await joinPress(p, confirmed())
   assert.equal(p.note(), TEXT.joinBlocked)
+  assert.equal(checksOf(p).length, 0)
   assert.equal(p.controller.snapshot().last.result, 'blocked')
 })
 
-test('Join raises no event, calls no endpoint and opens no chooser; a stale mount does nothing', () => {
+test('in client mode Join has no backend to ask: a note, no tab and no call', async () => {
   const p = page()
-  const handler = p.calls.actions.get(ACTIONS.join)
-  handler(actionEvent(ACTIONS.join, confirmed()))
-  assert.deepEqual([p.calls.events.length, p.calls.fetches.length, p.calls.sessions, p.calls.chooserOpens], [0, 0, 0, 0])
-  p.isCurrent.value = false
-  handler(actionEvent(ACTIONS.join, confirmed()))
-  assert.equal(p.calls.tabs.length, 1)
+  await joinPress(p, confirmed())
+  assert.equal(p.note(), adapterApi.REASONS.backend_not_connected)
+  assert.equal(p.calls.tabs.length, 0)
+  assert.equal(p.calls.fetches.length, 0)
+})
+
+test('Join raises no event and opens no chooser; a page closed while it waits draws nothing, and a stale mount does nothing', async () => {
+  let answer
+  const p = joinPage(() => new Promise((resolve) => { answer = resolve }))
+  const pressed = p.calls.actions.get(ACTIONS.join)(actionEvent(ACTIONS.join, confirmed()))
+  await settle()
+  p.controller.destroy()
+  answer(checkAnswer({ status: 'call_cancelled' }))
+  await pressed
+  assert.equal(p.calls.tabs[0].closed, true)
+  assert.equal(p.container.querySelector('[' + LAYER_ATTRIBUTE + ']'), null)
+  assert.deepEqual([p.calls.events.length, p.calls.sessions, p.calls.chooserOpens], [0, 0, 0])
+
+  const stale = joinPage(checkAnswer())
+  const handler = stale.calls.actions.get(ACTIONS.join)
+  stale.isCurrent.value = false
+  await handler(actionEvent(ACTIONS.join, confirmed()))
+  assert.equal(stale.calls.tabs.length, 0)
 })
 
 /* ------------------------------ text and look ------------------------------ */

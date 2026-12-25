@@ -5474,9 +5474,9 @@ adapter's client mode.
   `starters:call-request-decline`. In client mode it writes nothing and
   shows "This goes live when the booking backend is connected."
 - **Join** (both people) opens the call in a new tab, from 10 minutes before
-  the start. It opens only the adapter's checked `joinUrl`
-  (`https://meet.google.com/`), never the raw card data, because anyone in
-  the chat can forge a card.
+  the start. It asks JP's `check` and opens the `https` link that answers,
+  never the link on the card, because anyone in the chat can forge a card.
+  In client mode it shows the same "goes live" note as Decline.
 - **Not open.** A card whose status is not open, or whose `closesUtc` has
   passed, shows "This call request is no longer open." and nothing else.
 
