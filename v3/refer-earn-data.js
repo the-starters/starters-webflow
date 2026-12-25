@@ -31,19 +31,22 @@
  *   R.CODE   the member's code
  *   R.LINK   their link without https://www. ("thestarters.com/?via=maya"); the page adds https://
  *   R.RULES  the program rules from /join (reward, hold, payout day, bonus tiers)
- *   R.DATA   { referrals: [{ name, sub, status, date, amt }], payouts: [], stats: {...} }
- *            in the shape the section embeds draw; status is trial, counted, paid or out
+ *   R.DATA   { referrals: [{ name, sub, status, date, amt }], payouts: [{ name, sub, status, amt }],
+ *            stats: {...} } in the shape the section embeds draw; a referral's status is trial,
+ *            counted, paid or out, a payout's is always paid
  *   R.D      'empty' when nobody has signed up with the code yet, 'error' when the code
  *            could not be loaded (the page then shows its error notes)
  *
- * There is no payout history to list yet, so payouts is empty; "Paid out" in the
- * totals comes from the rewards marked paid.
+ * Payout history: the paid payouts in the /stats answer, newest first, as /stats orders
+ * them. name is the date and sub is "Stripe" or "PayPal". With none, or from a backend
+ * that does not send them, payouts is [] and the page says "No payouts yet". "Paid out"
+ * in the totals comes from the rewards marked paid.
  *
  * Backend: the aff-api Supabase edge function in the-starters/marketplace-ops.
  * Only the Memberstack member token is sent. POST /join {auto: true} returns the
  * code and link (and enrols a Starter when the rules enrol Starters
- * automatically, as the site pop-up does); POST /stats returns the referrals,
- * totals and bonus progress. The section embeds escape everything they draw.
+ * automatically, as the site pop-up does); POST /stats returns the referrals, paid
+ * payouts, totals and bonus progress. The section embeds escape everything they draw.
  *
  * When the rules don't enrol Starters automatically, /join answers "none" and the
  * code card's note offers the terms box and Get my code; that joins here with
@@ -219,6 +222,27 @@
         }
     }
 
+    /** /stats payout method to the page's words. */
+    var PAYOUT_METHOD = { paypal: 'PayPal', stripe: 'Stripe' }
+
+    /**
+     * The paid payouts as the payout history draws them: { name, sub, status, amt }, with the date
+     * ("22 Dec 2026", in the visitor's time zone) as the name. Any other status is left out: the
+     * section embed would show it as "Scheduled".
+     */
+    var payoutRows = function (payouts) {
+        if (!Array.isArray(payouts)) return []
+        return payouts.filter(function (p) { return p && p.status === 'paid' }).map(function (p) {
+            var paidAt = toDate(p.paidAt)
+            return {
+                name: paidAt ? shortDate(paidAt) + ' ' + paidAt.getFullYear() : 'Payout',
+                sub: PAYOUT_METHOD[p.method] || '',
+                status: 'paid',
+                amt: dollars(p.amountCents) || '—',
+            }
+        })
+    }
+
     /** The earliest payout date among counted rewards not paid yet, or null. */
     var nextPayout = function (referrals, rules) {
         var next = null
@@ -283,7 +307,7 @@
             rules: rules,
             data: {
                 referrals: referrals.map(function (row) { return referralRow(row, rules, now) }),
-                payouts: [],
+                payouts: payoutRows(stats && stats.payouts),
                 stats: statsFor(stats, rules),
             },
             empty: referrals.length === 0,
@@ -948,6 +972,7 @@
         trialText: trialText,
         tierReward: tierReward,
         referralRow: referralRow,
+        payoutRows: payoutRows,
         statsFor: statsFor,
         payoutTiming: payoutTiming,
         fillText: fillText,
