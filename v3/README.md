@@ -3444,7 +3444,11 @@ Webflow markup contract:
 
 - The first-time and saved-schedule controls use `[init-availability]` and
   `[update-availability]`, respectively.
-- The Dashboard Calendar action row uses `[calendar-connection-action]` and its
+- The Dashboard Calendar action row that links to Edit Profile › Calls is shown
+  and hidden by `v3/starter-setup-gate.js`; see
+  [Setup gate frontend](SETUP-GATE-WIRING.md).
+  The rest of this item covers the older row that this initializer matches.
+  That row uses `[calendar-connection-action]` and its
   clickable component can carry the legacy
   `data-modal-trigger="set-availability"`. When the page contains the canonical
   `[data-availability-element="section"]`, the initializer removes that modal
