@@ -36,6 +36,8 @@
  *   availability_configured + calendar_connected (any calendar) -> "availability"
  *   stripe_connect_linked                                         -> "stripe"
  * Google Calendar is optional and never opens the gate.
+ * The same status hides the dashboard "Connect your calendar" action item once
+ * hours and a calendar are set (Kaeser 2026-12-29).
  *
  * Markup (Webflow, dashboard): the shared modal dialog
  *   <dialog class="modal_dialog" data-modal-target="starter-setup-required" data-setup-gate>
@@ -74,6 +76,12 @@
   const STRIPE_START = '[data-stripe-connect-action="start"]'
   const STRIPE_LOADING = '[data-stripe-connect-element="loading"]'
   const STRIPE_HASH = '#stripe'
+  // The dashboard "Connect your calendar" action item (Kaeser 2026-12-29). The
+  // authored item has no marker: its button links to Edit Profile > Calls. A
+  // [calendar-connection-action] marker on the button also works. The setup
+  // dialog's own Calls link is not inside an action item, so it never matches.
+  const CALENDAR_ACTION = '[calendar-connection-action], [href="' + EDIT_PROFILE_CALLS_LIVE + '"], [href="' + EDIT_PROFILE_CALLS + '"]'
+  const ACTION_ITEM = '[data-action-element="item"], .dash-hero_action-item'
   // Set by global-embeds/modal/modal-loader.js on every pop-up it adds to a page.
   const SITE_POPUP = '[data-popup-loaded]'
   // The shared modal fades out for 300 ms, holds the page scroll until then and
@@ -127,6 +135,37 @@
       }))
       if (!response.ok) return null
       return response.json().catch(function () { return null })
+    }
+
+    // The Calendar action item follows the same readiness as the dialog's
+    // availability screen: it shows only while hours or a calendar are missing.
+    // Before 2026-12-29 no script matched the item (its link moved from
+    // #calendar to Edit Profile > Calls), so it stayed after the setup was done.
+    // v3/dashboard-action-items.js counts the items again when one hides.
+    function renderCalendarItem(missing) {
+      const done = !missing.includes('availability')
+      for (const action of win.document.querySelectorAll(CALENDAR_ACTION)) {
+        const item = typeof action.closest === 'function' ? action.closest(ACTION_ITEM) : null
+        if (!item) continue
+        item.hidden = done
+        if (item.style) item.style.display = done ? 'none' : ''
+      }
+    }
+
+    // Readiness -> missing items (null when the read fails). A failed read
+    // changes nothing: the action item stays as authored.
+    async function readMissing() {
+      let value = null
+      try {
+        value = await readReadiness()
+      } catch (error) {
+        warn('readiness read failed', error && error.message)
+      }
+      const missing = missingFrom(value)
+      if (missing) {
+        try { renderCalendarItem(missing) } catch (error) { warn('calendar action item not updated', error && error.message) }
+      }
+      return missing
     }
 
     function waitForModal() {
@@ -362,17 +401,13 @@
       if (win.location.hash === STRIPE_HASH) {
         dropHash()
         await scrollToStripeWhenReady()
+        // No dialog on this visit, but the Calendar action item still needs the status.
+        await readMissing()
         return 'stripe-link'
       }
       const dialog = win.document.querySelector(DIALOG)
       if (!dialog) return 'skipped:no-dialog'
-      let value = null
-      try {
-        value = await readReadiness()
-      } catch (error) {
-        warn('readiness read failed', error && error.message)
-      }
-      const missing = missingFrom(value)
+      const missing = await readMissing()
       if (!missing) return 'skipped:no-readiness'
       if (!missing.length) return 'complete'
       const system = await waitForModal()

@@ -24,6 +24,11 @@ screen per missing item, availability first, then Stripe:
 - **Status:** `GET api:tCpV3oqd/starter/paid-call-settings/get/v3` → `readiness`. `availability` is missing when
   `availability_configured` or `calendar_connected` is not true; `stripe` when `stripe_connect_linked` is not true.
   Google Calendar is optional and never opens the gate. A failed read opens nothing.
+- **Calendar action item:** the same read also controls the dashboard "Connect your calendar" action item. The
+  module finds the button by `[calendar-connection-action]` or by its link to Edit Profile › Calls
+  (`href="/starter-edit-profile#calls"` or the `-test` address), takes the closest `[data-action-element="item"]` or
+  `.dash-hero_action-item`, and hides it when `availability` is not missing. It shows the item when `availability`
+  is missing. A failed read leaves the item as authored. This also runs on a `#stripe` visit.
 - **Dialog:** `dialog.modal_dialog[data-modal-target="starter-setup-required"][data-setup-gate]` on the dashboard,
   opened with `lumos.modal.open('starter-setup-required')` (`global-embeds/modal/modal.js`, live on all pages).
 - **Taking turns with site pop-ups (Kaeser 2026-12-24):** when a pop-up added by `global-embeds/modal/modal-loader.js`

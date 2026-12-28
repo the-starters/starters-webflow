@@ -17,7 +17,7 @@ function readiness(over = {}) {
 // walk, closest(), and click delegation through addEventListener.
 class El {
   constructor(attrs = {}, tag = 'DIV', children = []) {
-    this.attrs = { ...attrs }; this.tagName = tag; this.hidden = false; this.children = children; this.parent = null
+    this.attrs = { ...attrs }; this.tagName = tag; this.hidden = false; this.style = {}; this.children = children; this.parent = null
     this.listeners = {}; this.focused = false; this.scrolled = null; this.scrolls = 0
     for (const c of children) c.parent = this
   }
@@ -25,6 +25,8 @@ class El {
   setAttribute(n, v) { this.attrs[n] = String(v) }
   matches(sel) {
     return sel.split(',').some((one) => {
+      const cls = /^\s*\.([\w-]+)\s*$/.exec(one)
+      if (cls) return String(this.attrs.class || '').split(/\s+/).includes(cls[1])
       const m = /^\s*\[([\w-]+)(?:="([^"]*)")?\]\s*$/.exec(one)
       return Boolean(m) && m[1] in this.attrs && (m[2] === undefined || this.attrs[m[1]] === m[2])
     })
@@ -344,7 +346,7 @@ test('#stripe (Edit Profile paid link): staff land on the Stripe card, the dialo
   const result = await createGate(page.win).run()
   assert.equal(result, 'stripe-link')
   assert.deepEqual(page.opened, [], 'no setup dialog on this visit')
-  assert.equal(page.calls.length, 0, 'no readiness read needed')
+  assert.equal(page.calls.filter((c) => c.url === READINESS).length, 1, 'one readiness read, for the Calendar action item only')
   assert.deepEqual(page.stripeCard.scrolled, { behavior: 'smooth', block: 'center' })
   assert.equal(page.startVisible.focused, true)
   assert.deepEqual(page.win.history.replaced, ['/starter-dashboard'])
@@ -574,4 +576,77 @@ test('take turns: a Starter with everything set up does not wait for the site po
   const page = withSitePopup(makePage(), true)
   assert.equal(await createGate(page.win).run(), 'complete')
   assert.equal(page.windowListeners['modal-close'], undefined)
+})
+
+// Kaeser 2026-12-29: "Connect Calendar" stayed in the dashboard action items
+// after the calendar and hours were set. The authored item has no marker; its
+// button links to Edit Profile > Calls (live page 2026-12-29).
+function withCalendarItem(page, { href = EDIT_PROFILE_CALLS_LIVE, marker = false, legacy = true } = {}) {
+  const link = new El(marker ? { 'calendar-connection-action': '' } : { href }, 'A')
+  const item = new El(legacy ? { class: 'dash-hero_action-item' } : { 'data-action-element': 'item' }, 'DIV', [link])
+  const stripeItem = new El({ class: 'dash-hero_action-item' }, 'DIV', [new El({ href: '#Stripe' }, 'A')])
+  for (const node of [item, stripeItem]) { node.parent = page.body; page.body.children.push(node) }
+  return { ...page, calendarItem: item, stripeItem }
+}
+
+test('Calendar action item: hidden once hours and a calendar are set, and the Stripe item is not touched', async () => {
+  const page = withCalendarItem(makePage({ released: true, flag: false, ready: readiness({ stripe_connect_linked: false }) }))
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(page.calendarItem.hidden, true)
+  assert.equal(page.calendarItem.style.display, 'none')
+  assert.equal(page.stripeItem.hidden, false)
+  assert.equal(page.stripeItem.style.display, undefined)
+})
+
+test('Calendar action item: hidden for a Starter with everything set up (no dialog opens)', async () => {
+  const page = withCalendarItem(makePage({ released: true, flag: false }))
+  assert.equal(await createGate(page.win).run(), 'complete')
+  assert.equal(page.calendarItem.hidden, true)
+})
+
+test('Calendar action item: stays while hours or the calendar are missing', async () => {
+  for (const over of [{ availability_configured: false }, { calendar_connected: false }]) {
+    const page = withCalendarItem(makePage({ released: true, flag: false, ready: readiness(over) }))
+    assert.equal(await createGate(page.win).run(), 'opened')
+    assert.equal(page.calendarItem.hidden, false, JSON.stringify(over))
+    assert.equal(page.calendarItem.style.display, '', JSON.stringify(over))
+  }
+})
+
+test('Calendar action item: a failed readiness read leaves it as authored', async () => {
+  const page = withCalendarItem(makePage({ released: true, flag: false, readyStatus: 500 }))
+  assert.equal(await createGate(page.win).run(), 'skipped:no-readiness')
+  assert.equal(page.calendarItem.hidden, false)
+  assert.equal(page.calendarItem.style.display, undefined)
+})
+
+test('Calendar action item: the marker attribute, the item attribute and the staff test link all work', async () => {
+  for (const options of [{ marker: true }, { legacy: false }, { href: EDIT_PROFILE_CALLS }]) {
+    const page = withCalendarItem(makePage({ released: true, flag: false }), options)
+    await createGate(page.win).run()
+    assert.equal(page.calendarItem.hidden, true, JSON.stringify(options))
+  }
+})
+
+test('Calendar action item: also updated on a #stripe visit, where no dialog opens', async () => {
+  const page = withCalendarItem(makePage({ released: true, flag: false, hash: '#stripe' }))
+  assert.equal(await createGate(page.win).run(), 'stripe-link')
+  assert.equal(page.calendarItem.hidden, true)
+  assert.deepEqual(page.opened, [])
+})
+
+test('Calendar action item: the setup dialog link to Edit Profile is not an action item and stays', async () => {
+  const page = withScreens(withCalendarItem(makePage({ released: true, flag: false, ready: readiness({ stripe_connect_linked: false }) })))
+  page.goCalendar.attrs.href = EDIT_PROFILE_CALLS_LIVE
+  page.body.children.push(page.dlg); page.dlg.parent = page.body
+  await createGate(page.win).run()
+  assert.equal(page.dlg.hidden, false)
+  assert.equal(page.goCalendar.hidden, false)
+  assert.equal(page.calendarItem.hidden, true)
+})
+
+test('Calendar action item: a non-staff visitor on a page without the release marker changes nothing', async () => {
+  const page = withCalendarItem(makePage({ staff: false }))
+  assert.equal(await createGate(page.win).run(), 'skipped:not-staff')
+  assert.equal(page.calendarItem.hidden, false)
 })
