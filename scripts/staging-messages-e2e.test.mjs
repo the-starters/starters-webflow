@@ -1275,7 +1275,20 @@ function fakeOwner(receipt = { conversationId: CONVERSATION_ID, counterpartId: B
   };
 }
 
-// Drives the probe the way v3/messages.js drives the real objects.
+// Drives the probe the way v3/messages.js drives the real objects when Xano
+// answers within the head start: the select comes before the mount, and TalkJS
+// reports the conversation once its frame has loaded.
+async function bootWithHeadStart(win) {
+  const owner = win.StartersTalkJsSessionOwner;
+  const session = await owner.openSession({ clientOwner: MESSAGES_CLIENT_OWNER });
+  const inbox = session.createInbox({ theme: { name: 'x' } });
+  const receipt = await owner.authorizeConversation({ clientOwner: MESSAGES_CLIENT_OWNER, counterpartId: BRAND_ID });
+  await inbox.select(receipt.conversationId);
+  await inbox.mount({ id: 'talkjs-container' });
+  return { inbox, receipt };
+}
+
+// The same when Xano answers later: the inbox mounts first and switches.
 async function bootLikeMessagesJs(win) {
   const owner = win.StartersTalkJsSessionOwner;
   const session = await owner.openSession({ clientOwner: MESSAGES_CLIENT_OWNER });
@@ -1312,6 +1325,80 @@ test('probe records mount, authorization and selection along the messages.js pat
 
 // Reads the probe the way pageMessagesState hands it to Node.
 const stateFrom = (win) => pageState({}, { ...win[PROBE_KEY] });
+
+// An inbox whose select() before the mount only sets what the frame will open,
+// like TalkJS: nothing is reported until the test says so.
+class QuietInbox extends FakeInbox {
+  async select() {}
+}
+
+test('probe: a select before the mount counts, and still needs TalkJS to report that conversation', async () => {
+  const win = fakeWindow();
+  install(win);
+  const owner = fakeOwner();
+  owner.session.createInbox = () => new QuietInbox();
+  win.StartersTalkJsSessionOwner = owner;
+  const { inbox } = await bootWithHeadStart(win);
+
+  assert.equal(win[PROBE_KEY].selectCalls, 1);
+  assert.equal(win[PROBE_KEY].selectRequestedId, CONVERSATION_ID);
+  assert.equal(win[PROBE_KEY].selectFailed, false);
+  assert.equal(selectionSettled(stateFrom(win)), false);
+  assert.equal(evaluateSelected('brand', stateFrom(win)).reason, 'inbox.select() ran but the inbox reported no selected conversation');
+
+  inbox.emit(CONVERSATION_ID);
+  assert.equal(selectionSettled(stateFrom(win)), true);
+  assert.equal(evaluateSelected('brand', stateFrom(win)).ok, true);
+
+  // Asking once more, as the page does when TalkJS stays silent, is one more call.
+  await inbox.select(CONVERSATION_ID);
+  assert.equal(win[PROBE_KEY].selectCalls, 2);
+  assert.equal(evaluateSelected('brand', stateFrom(win)).ok, true);
+});
+
+test('probe: a select before the mount that was refused, or named another conversation, fails', async () => {
+  const boot = async (select, id) => {
+    const win = fakeWindow();
+    install(win);
+    const owner = fakeOwner();
+    owner.session.createInbox = () => {
+      const inbox = new FakeInbox();
+      inbox.select = select;
+      return inbox;
+    };
+    win.StartersTalkJsSessionOwner = owner;
+    const session = await win.StartersTalkJsSessionOwner.openSession({});
+    const inbox = session.createInbox({});
+    await win.StartersTalkJsSessionOwner.authorizeConversation({ clientOwner: MESSAGES_CLIENT_OWNER, counterpartId: BRAND_ID });
+    try {
+      await inbox.select(id);
+    } catch (error) {
+      // The page logs it and mounts the inbox anyway.
+    }
+    await inbox.mount({ id: 'talkjs-container' });
+    inbox.emit(CONVERSATION_ID);
+    return evaluateSelected('starter', stateFrom(win)).reason;
+  };
+  assert.equal(await boot(async () => { throw new Error('select'); }, CONVERSATION_ID), 'inbox.select() rejected');
+  assert.equal(await boot(() => { throw new Error('select'); }, CONVERSATION_ID), 'inbox.select() rejected');
+  assert.equal(await boot(async () => {}, 'conv_other'), 'inbox.select() was not called with the authorized conversation');
+});
+
+test('probe: another inbox\'s select never counts for the page\'s own', async () => {
+  const win = fakeWindow();
+  install(win);
+  const owner = fakeOwner();
+  win.StartersTalkJsSessionOwner = owner;
+  const session = await win.StartersTalkJsSessionOwner.openSession({});
+  const other = session.createInbox({});
+  await other.select(CONVERSATION_ID);
+  const inbox = session.createInbox({});
+  await win.StartersTalkJsSessionOwner.authorizeConversation({ clientOwner: MESSAGES_CLIENT_OWNER, counterpartId: BRAND_ID });
+  await inbox.mount({ id: 'talkjs-container' });
+  inbox.emit(CONVERSATION_ID);
+  assert.equal(win[PROBE_KEY].selectCalls, 0);
+  assert.equal(evaluateSelected('starter', stateFrom(win)).reason, 'the page did not call inbox.select()');
+});
 
 test('probe: an auto-selected shared conversation without the deep-link select does not pass', async () => {
   const win = fakeWindow();

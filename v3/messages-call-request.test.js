@@ -436,6 +436,28 @@ test('text match: weekdays, 24 hour clocks, bare "at 3", day and month names', (
   }
 })
 
+test('text match: a weekday named on that same weekday means today until its hour has passed, then the same weekday next week', () => {
+  // Sent Wed 25 Nov 2026, 14:00 in Berlin.
+  const read = (text, sentAt = SENT, tz = 'Europe/Berlin') => format(spot(text, sentAt, tz), tz)
+  assert.equal(read('Wednesday at 5pm?'), 'Wed, 25 Nov · 5:00 PM')
+  assert.equal(read('Wednesday at 2:01pm?'), 'Wed, 25 Nov · 2:01 PM')
+  assert.equal(read('Wednesday at 2pm?'), 'Wed, 2 Dec · 2:00 PM')
+  assert.equal(read('Wednesday at 10am?'), 'Wed, 2 Dec · 10:00 AM')
+  assert.equal(read('can you do this Wed at 11?'), 'Wed, 2 Dec · 11:00 AM')
+  // "next Wednesday" is already next week: it never moves a second week.
+  assert.equal(read('next Wednesday at 5pm?'), 'Wed, 2 Dec · 5:00 PM')
+  assert.equal(read('next Wednesday at 10am?'), 'Wed, 2 Dec · 10:00 AM')
+  // Another weekday, "today" and a date say which day: they never move.
+  assert.equal(read('Thursday at 10am?'), 'Thu, 26 Nov · 10:00 AM')
+  assert.equal(read('Tuesday at 10am?'), 'Tue, 1 Dec · 10:00 AM')
+  assert.equal(read('today at 10am'), 'Wed, 25 Nov · 10:00 AM')
+  assert.equal(read('Wednesday 25 Nov at 10am'), 'Wed, 25 Nov · 10:00 AM')
+  // The sender's own day and hour decide: 14:00 in Berlin is 08:00 in New York.
+  assert.equal(read('Wednesday at 10am?', SENT, 'America/New_York'), 'Wed, 25 Nov · 10:00 AM')
+  // Over a year end.
+  assert.equal(read('Thursday at 9am works', Date.UTC(2026, 11, 31, 16, 0), 'UTC'), 'Thu, 7 Jan · 9:00 AM')
+})
+
 test('picker inputs round trip across a DST change, and reject impossible times', () => {
   const t = fromInputs('2027-03-28', '09:00', 'Europe/London')
   assert.equal(t.toISOString(), '2027-03-28T08:00:00.000Z')

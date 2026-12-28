@@ -44,8 +44,9 @@
  * clears without using it to mutate a TalkJS participant. Xano authorizes or
  * provisions the exact thread, and the browser selects only the returned id.
  * Without either deep-link parameter no conversation authorization request
- * runs; the inbox still mounts normally. A deep link resolves after the inbox
- * is mounted, so a failure leaves a working inbox.
+ * runs; the inbox still mounts normally. The linked conversation is selected
+ * before the mount when Xano answers in time, and after it otherwise. A failure
+ * leaves a working inbox either way. See createDeepLinkOpener for the reason.
  *
  * Clickable Identity: the 3.0 chat theme wraps the chat-header photo and name,
  * and the avatar beside a received message, in TalkJS ActionButtons carrying
@@ -129,6 +130,13 @@
   const DEEP_LINK_PARAM = 'with'
   const CONVERSATION_PARAM = 'conversation'
   const MAX_CONVERSATION_ID_LENGTH = 1024
+  // How long the mount waits for Xano to authorize the linked conversation.
+  const DEEP_LINK_HEAD_START_MS = 2500
+  // After a slower answer: how long to wait for the mounted inbox to report its
+  // first conversation before switching it to the linked one.
+  const DEEP_LINK_INBOX_READY_MS = 5000
+  // How long TalkJS has to report an open conversation before it is asked once more.
+  const DEEP_LINK_REPORT_MS = 10000
   const HANDOFF_KEY = 'starters:hire-message-handoff'
   // Memberstack ids are `mem_` + an alphanumeric cuid, with an extra `sb_`
   // segment for Test Mode (sandbox) members. Anything else is a hand-edited or
@@ -1019,38 +1027,132 @@
   }
 
   /**
-   * Ask Xano to authorize an existing thread or provision a two-person thread,
-   * then select only the returned id. Conversation and participant mutation is
-   * server-owned because TalkJS browser conversation synchronization is off.
+   * What the URL asks for: an existing conversation, a member, or null.
+   * `?conversation=` wins over `?with=`. A self-link would produce a degenerate
+   * conversation with one participant, so it counts as no link.
+   * @returns {{conversationId: string}|{counterpartId: string}|null}
    */
-  async function openDeepLinkConversation(inbox, myId, identity) {
+  function deepLinkIntent(myId) {
     const conversationId = deepLinkConversationId()
-    if (conversationId) {
-      const receipt = await window.StartersTalkJsSessionOwner.authorizeConversation({
-        clientOwner: 'messages-v3',
-        conversationId,
-      })
-      if (identity) identity.prefetch(receipt.counterpartId)
-      await inbox.select(receipt.conversationId)
-      return
-    }
+    if (conversationId) return { conversationId }
+    const counterpartId = deepLinkMemberId()
+    return counterpartId && counterpartId !== myId ? { counterpartId } : null
+  }
 
-    const otherId = deepLinkMemberId()
-    // A self-link would produce a degenerate conversation with one participant.
-    if (!otherId || otherId === myId) return
-
+  /**
+   * Ask Xano to authorize an existing thread or provision a two-person thread,
+   * and return only the id it answers with. Conversation and participant
+   * mutation is server-owned because TalkJS browser conversation
+   * synchronization is off.
+   */
+  async function authorizeDeepLink(intent, identity) {
     // Prime the Clickable Identity cache from the id we already hold, rather
     // than waiting for the selection event this call is about to cause. Cheap
     // (the controller de-duplicates) and it removes one race from the path a
     // member arriving from a /hire page is most likely to click.
-    if (identity) identity.prefetch(otherId)
+    if (intent.counterpartId) {
+      if (identity) identity.prefetch(intent.counterpartId)
+      consumeHandoff(intent.counterpartId)
+    }
+    const receipt = await window.StartersTalkJsSessionOwner.authorizeConversation(
+      Object.assign({ clientOwner: 'messages-v3' }, intent),
+    )
+    if (intent.conversationId && identity) identity.prefetch(receipt.counterpartId)
+    return receipt.conversationId
+  }
 
-    consumeHandoff(otherId)
-    const receipt = await window.StartersTalkJsSessionOwner.authorizeConversation({
-      clientOwner: 'messages-v3',
-      counterpartId: otherId,
+  // The promise's own outcome, or undefined once `ms` have passed.
+  function withinTime(promise, ms) {
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => resolve(undefined), ms)
+      promise.then(
+        (value) => {
+          window.clearTimeout(timer)
+          resolve(value)
+        },
+        (error) => {
+          window.clearTimeout(timer)
+          reject(error)
+        },
+      )
     })
-    await inbox.select(receipt.conversationId)
+  }
+
+  /**
+   * Opens the linked conversation. Authorization starts at once; call
+   * beforeMount() and then, once the inbox is mounted, afterMount().
+   *
+   * Why before the mount: TalkJS resolves `inbox.mount()` on the first line its
+   * frame runs, before the frame is connected to the page. A `select()` in that
+   * gap makes TalkJS throw the half-loaded frame away and load a new one. That
+   * costs time, takes the call request panel down with the old frame, and is the
+   * likely reason the inbox sometimes never reported which conversation was open,
+   * which leaves Schedule a call hidden. A `select()` before the mount only sets
+   * which conversation the one frame load opens.
+   *
+   * When Xano needs longer than DEEP_LINK_HEAD_START_MS, the inbox mounts as
+   * usual and switches after it has reported its first conversation: by then the
+   * frame is connected and switches in place.
+   *
+   * If TalkJS reports no open conversation at all, it is asked once more. Any
+   * report cancels that, so a conversation the member opened is never replaced.
+   */
+  function createDeepLinkOpener(inbox, intent, identity, isCurrent) {
+    const reports = typeof inbox.onConversationSelected === 'function'
+    const authorized = authorizeDeepLink(intent, identity)
+    // Both steps below await it; this only stops an early refusal from being
+    // reported as unhandled in between.
+    authorized.catch(() => {})
+
+    let selectedId = ''
+    let shownId = ''
+    let markReady = () => {}
+    let markReported = () => {}
+    const ready = new Promise((resolve) => {
+      markReady = resolve
+    })
+    let reported = Promise.resolve(true)
+
+    // Registered before the mount: a late listener misses the first report.
+    if (reports) {
+      inbox.onConversationSelected((event) => {
+        markReady(true)
+        const conversation = event && event.conversation
+        if (!conversation) return
+        shownId = conversation.id
+        markReported(true)
+      })
+    }
+
+    async function select(id) {
+      if (reports) {
+        reported = new Promise((resolve) => {
+          markReported = resolve
+        })
+      }
+      await inbox.select(id)
+      selectedId = id
+    }
+
+    return {
+      async beforeMount() {
+        const id = await withinTime(authorized, DEEP_LINK_HEAD_START_MS)
+        if (id && isCurrent()) await select(id)
+      },
+      async afterMount() {
+        if (!selectedId) {
+          const id = await authorized
+          if (reports) await withinTime(ready, DEEP_LINK_INBOX_READY_MS)
+          if (!isCurrent()) return
+          await select(id)
+        }
+        if (!reports || shownId === selectedId) return
+        if (await withinTime(reported, DEEP_LINK_REPORT_MS)) return
+        if (!isCurrent()) return
+        warn('TalkJS reported no open conversation; asking for the linked one once more')
+        await inbox.select(selectedId)
+      },
+    }
   }
 
   /* --------------------------- call request row ---------------------------- */
@@ -1251,6 +1353,13 @@
     }
   }
 
+  function warnDeepLink(error) {
+    console.warn(
+      '[messages-3.0] Unable to open the requested conversation',
+      error,
+    )
+  }
+
   async function mountMessages() {
     const openingGeneration = ++messagesGeneration
     const container = document.getElementById('talkjs-container')
@@ -1293,6 +1402,23 @@
         inbox, member, container, identity,
       })
       const startCallRequest = watchCallRequest(callRequestLoad, inbox)
+
+      // A deep-link failure degrades to "your normal inbox" instead of taking
+      // the page down with it: it is logged, and the mount goes on.
+      const intent = deepLinkIntent(member.id)
+      let deepLink = intent && createDeepLinkOpener(
+        inbox, intent, identity, () => messagesGeneration === openingGeneration,
+      )
+      if (deepLink) {
+        try {
+          await deepLink.beforeMount()
+        } catch (error) {
+          deepLink = null
+          warnDeepLink(error)
+        }
+        if (messagesGeneration !== openingGeneration) return
+      }
+
       await inbox.mount(container)
       if (messagesGeneration !== openingGeneration) return
       clearTalkJsRecoveryReload()
@@ -1309,16 +1435,8 @@
         window.attachContactReminder(inbox, roleFamily(member) === 'talent' ? 'starter' : 'brand')
       }
 
-
-      // Deliberately after mount and deliberately not awaited: the inbox is already
-      // usable, so a deep-link failure degrades to "your normal inbox" instead of
-      // taking the page down with it.
-      openDeepLinkConversation(inbox, member.id, identity).catch((error) => {
-        console.warn(
-          '[messages-3.0] Unable to open the requested conversation',
-          error,
-        )
-      })
+      // Deliberately not awaited: the inbox is already usable.
+      if (deepLink) deepLink.afterMount().catch(warnDeepLink)
     } catch (error) {
       if (messagesGeneration !== openingGeneration) return
       throw error

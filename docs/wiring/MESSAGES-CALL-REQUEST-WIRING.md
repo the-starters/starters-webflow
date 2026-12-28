@@ -982,7 +982,9 @@ The browser checks read the page through a test-only probe. Before `/messages`
 loads, the script installs it with `Page.addScriptToEvaluateOnNewDocument`. It
 waits for the page to assign `window.StartersTalkJsSessionOwner`, then wraps
 `openSession`, `authorizeConversation`, the session's `createInbox`, and the
-inbox's `mount` and `select`, and listens to `inbox.onConversationSelected`. It
+inbox's `mount` and `select`, and listens to `inbox.onConversationSelected`. The
+page selects a linked conversation before the mount, so the probe keeps each
+inbox's `select` and counts it once that inbox mounts in `#talkjs-container`. It
 records results on a non-enumerable `window.__startersMessagesE2E`. Every
 wrapper returns the original result and rethrows the original error. It never
 patches TalkJS internals and only runs in the top frame of the staging origin.
@@ -1292,6 +1294,33 @@ and card buttons, the card in a frame from another origin, and stand-in
 backend's link and not the forged one on the card. For a call the backend did
 not know, the tab closed and the note showed. Not checked: on staging, where
 Join needs server mode and a booked card.
+
+The conversation that never opened, and the slow first suggestion, 2026-12-28.
+On 2026-12-24 the full check failed four times with `brand: shared conversation
+selected: inbox.select() ran but the inbox reported no selected conversation`,
+and one run showed the first suggestion after 5.5 s. TalkJS's own scripts show
+a weak spot that fits both. `inbox.mount()` resolves on the first line the
+TalkJS frame runs, before the frame is connected to the page. A `select()` in
+that gap makes TalkJS drop the half-loaded frame and load a new one, and the
+row's panel goes with it. `messages.js` called `select()` right after Xano
+authorized the link, which on staging takes 0.7 to 1.0 s (25 requests), so most
+opened links hit the gap.
+
+`messages.js` now selects the linked conversation before the mount, and waits
+at most 2.5 s for Xano to authorize it. See `createDeepLinkOpener` for the slow
+answer and for the one repeat when TalkJS reports no open conversation.
+
+On a local page in Chrome, with the real `talk.js`, the real `messages.js` and a
+stand-in frame that connects 1.2 s after its first line:
+
+| Authorization | Before | After |
+| --- | --- | --- |
+| 0.4 s | The frame loaded twice: the most recent conversation, then the linked one | The frame loaded once, on the linked conversation |
+| 3.5 s | One load, then a switch in place | The same, with the inbox shown up to 2.5 s later |
+
+Not checked: signed in on staging. The missing report could not be reproduced,
+so this removes its likely cause and adds the repeat; it does not prove the
+cause. `--call-request-row` measures the suggestion's time.
 
 ## Hand-off contract and adapter
 
@@ -1697,7 +1726,10 @@ members' own messages: system messages and `call_request` cards do not count.
   and on the "did not read" codes `ai_unavailable`, `switched_off`,
   `cap_reached`, `ai_error`, `ai_refused` and `ai_bad_answer`, the row
   suggests the newest date and time in the last 6 chat messages, each read in
-  its sender's timezone. The chat is never blocked or told about it.
+  its sender's timezone. The chat is never blocked or told about it. A weekday
+  named on that same weekday means today until its hour has passed, then the
+  same weekday next week, as in the AI's own rule. "Today at 5pm" and a date
+  never move.
 - The time shows in the Starter's timezone. It is not shown when it is past,
   dismissed, or the open request's own time. A time less than 24 hours away
   still shows; sending it answers `too_soon` in the picker.
