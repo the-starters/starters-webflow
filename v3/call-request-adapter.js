@@ -72,10 +72,6 @@
   // Who ended a booked call. 'starter' is also a Starter who turned the
   // booking down; 'expired' is one nobody confirmed in time.
   const CANCELLED_BY = Object.freeze(['starter', 'brand', 'expired'])
-  // Card data can be forged by anyone in the chat, so a join link counts only
-  // on the service the site books calls with (Google Meet,
-  // v3/scheduling-availability-writer.js).
-  const JOIN_HOSTS = Object.freeze(['meet.google.com'])
   // The order of the custom data keys a card carries. The last five come only
   // after a booking.
   const BOOKING_FIELDS = Object.freeze(['callType', 'bookingState', 'previousStartUtc', 'joinUrl', 'cancelledBy'])
@@ -219,12 +215,15 @@
     return CALL_TYPES.filter((type) => seen.has(type))
   }
 
-  // The link of a booked call, or ''.
+  // The link of a booked call, or '': any https address (JP, 2026-12-24: the
+  // backend does not promise Google Meet), without a user name or password in
+  // it. This says nothing about who wrote it. Anyone in the chat can forge a
+  // card, so the page opens only the link JP's check answers, never a card's
+  // (onJoin in v3/call-request-card-actions.js).
   function joinUrlOf(value) {
     try {
       const url = new URL(text(value))
-      const plain = url.protocol === 'https:' && !url.username && !url.password && !url.port
-      return plain && JOIN_HOSTS.includes(url.hostname) ? url.href : ''
+      return url.protocol === 'https:' && !url.username && !url.password ? url.href : ''
     } catch (error) {
       return ''
     }

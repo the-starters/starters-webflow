@@ -75,7 +75,7 @@ A call request is one TalkJS message in the two-person conversation.
 | `callType` | Only after a booking (`booked`, `call_cancelled`): `free` or `paid`. |
 | `bookingState` | Only after a booking: `pending` (the Starter still has to confirm it in the usual flow), `confirmed` or `completed`. |
 | `previousStartUtc` | Only on a booked call that moved: the start before the move, same format as `startUtc`, which holds the new one. |
-| `joinUrl` | The call's link, once the booking is confirmed. The page opens it only when it is an `https://meet.google.com/` address (see [below](#custom-data-from-a-browser-is-not-trusted)). |
+| `joinUrl` | The call's link, once the booking is confirmed: any `https` address (JP, 2026-12-24: Google Meet today, but not promised). It makes the theme draw Join. The page never opens this copy; it opens the `join_url` that `check` answers (see [below](#custom-data-from-a-browser-is-not-trusted)). |
 | `cancelledBy` | Only on `call_cancelled`: `brand`, `starter` (cancelled it, or turned the booking down) or `expired` (nobody confirmed it in time). |
 
 The card holds no member ids, names, emails or message text. The sender is the
@@ -212,10 +212,11 @@ browser, in client mode or not, so a forged card can look like a real one.
   table, check the caller against it, and never trust card fields sent by a
   browser. A forged card's buttons then end in `not_found` or `not_allowed`.
 - Client mode is refused on every host except the staging site and localhost.
-- The card never links to `joinUrl` itself. Join is a button; the page opens
-  the link only when `parseCard` accepts it: `https`, `meet.google.com` (the
-  service the site books calls with), no port and no user name. If bookings
-  ever use another service, add its host to `JOIN_HOSTS` in the adapter.
+- The card never links to `joinUrl` itself, and the page never opens it. Join
+  is a button: the page asks `check` for the card's `requestId` and opens the
+  `join_url` it answers, which can be any `https` address without a user name
+  in it. So a forged card opens the real call or nothing. Client mode has no
+  `check`, so Join answers `backend_not_connected` there.
 - US-005 checked whether the theme can tell a card JP's backend sent (TalkJS
   records the message origin, `rest` for the REST API and `web` for a
   browser). It cannot: the theme's message has no origin field, so a forged
@@ -370,7 +371,11 @@ Request: `{ "request_id": "...", "conversation_id": "..." }`.
 What it does: brings the card up to date with its booking. Call it once after
 the Brand books, and the card shows Booked at once instead of waiting for the
 job. For the Brand on an open card it also checks that the time is still free,
-and the card becomes `slot_taken` when it is not.
+and the card becomes `slot_taken` when it is not. The same card changes for
+both people; the backend sends no extra message and no email (JP, 2026-12-24).
+
+Join asks it too, for either person, and opens the `join_url` of a `booked`
+request whose `booking_state` is `confirmed`.
 
 Response: `200` with the request, and for the Brand on an open card the call
 types to book:
@@ -390,7 +395,9 @@ types to book:
 browser's own zone (`Intl.DateTimeFormat().resolvedOptions().timeZone`), sent
 after sign-in. It gives `brand_tz` on that Brand's next card. This is where the
 Brand's timezone comes from (JP, 2026-12-22). In server mode the page sends it
-each time `/messages` opens, for either person.
+each time `/messages` opens, for either person, which works for JP
+(2026-12-24). `send` uses the saved zone, then the `brand_tz` in its body, then
+the Starter's zone. The zone on a card is fixed when the card is sent.
 
 ## Error reasons
 

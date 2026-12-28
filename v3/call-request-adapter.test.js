@@ -168,13 +168,15 @@ test('parseCard reads what comes after a booking, and drops a value it cannot tr
   assert.deepEqual([odd.status, odd.bookingState, odd.previousStartUtc, odd.cancelledBy], ['booked', '', '', ''])
 })
 
-test('a join link counts only as a plain https Google Meet address: anyone in the chat can forge a card', () => {
+test('a join link is any https address, on any call service, and nothing else', () => {
   const joinUrl = (value) => parseCard({ ...OPEN_CUSTOM, status: 'booked', joinUrl: value }).joinUrl
-  assert.equal(joinUrl('https://meet.google.com/abc-defg-hij'), 'https://meet.google.com/abc-defg-hij')
+  for (const value of [
+    'https://meet.google.com/abc-defg-hij', 'https://us02web.zoom.us/j/123456789?pwd=abc', 'https://rooms.example:8443/abc',
+  ]) assert.equal(joinUrl(value), value)
   for (const value of [
     undefined, '', 'meet.google.com/abc', 'http://meet.google.com/abc', 'javascript:alert(1)', 'data:text/html,x',
-    'https://evil.example/meet.google.com', 'https://meet.google.com.evil.example/abc', 'https://evil-meet.google.com/abc',
-    'https://meet.google.com@evil.example/abc', 'https://user:pw@meet.google.com/abc', 'https://meet.google.com:8443/abc',
+    // A name before the @ makes another host look like the call service.
+    'https://meet.google.com@evil.example/abc', 'https://user:pw@meet.google.com/abc',
   ]) assert.equal(joinUrl(value), '', String(value))
 })
 

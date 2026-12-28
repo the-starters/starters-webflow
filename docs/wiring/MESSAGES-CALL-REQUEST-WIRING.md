@@ -32,8 +32,8 @@ Read with it:
   for test members; the page does not call them until
   [the switch](#switching-to-server-mode).
 - What the page needs for server mode is built and tested behind that switch:
-  saving the timezone, `check`, booking the card's exact time, and a picker
-  that offers only the Starter's open times. See
+  saving the timezone, `check`, booking the card's exact time, Join with the
+  backend's link, and a picker that offers only the Starter's open times. See
   [What server mode adds](#what-server-mode-adds).
 - Nothing new runs on thestarters.com. The released `messages.js` there
   holds the US-004 loader, and its host gate requests no call request file.
@@ -376,6 +376,7 @@ today.
 | Ask before booking | The Brand presses Book this call | `check()` first. A time that is taken, already booked or closed shows a note and opens nothing. The card itself is edited by JP's backend. |
 | Book the exact time | `check` says the card is open | The site's own booking window opens with one time in it, already picked: the start time the backend holds, never the one in the card, which anyone in the chat can forge. Only the call types in `services` are offered; the end comes from each one's `duration`. Details, payment and the booking request (`brand/booking/request/v3`) are the existing ones. |
 | Refresh the card | The booking window shows its success step | `check()` once, so the card shows Booked at once. |
+| Open the call | Either person presses Join, from 10 minutes before the call | `check()` answers the call's link and the page opens it: any `https` address, never the link in the card. See [Brand card buttons](#brand-card-buttons). |
 | Offer open times | The Starter opens the picker, or changes the date in it | The time field becomes a list of the Starter's open times that day, 24 hours or more ahead, from `scheduler/get_availability/v3` (which a Starter may read for their own calendar). With a Free Call and a Paid Call, the longer one's times count, as in `send`. When they cannot be read, the plain time field stays and `send` still refuses a bad time. |
 
 The exact time goes through `openFor(conversationId, { startUtc, services,
@@ -480,7 +481,9 @@ The card buttons add their own notes:
 | Server mode: Book on a card that is already booked | "This call is already booked." |
 | Decline pressed | Dialog "Decline this call request?", "This tells the Starter this time doesn’t work for you.", with Keep it and Decline |
 | Join, more than 10 minutes before the call | "Join opens 10 minutes before the call." |
-| Join on a card without a link the page trusts, or whose call is not confirmed | "The call link isn’t available right now." |
+| Join on a call that is not confirmed, or that the backend has no `https` link for | "The call link isn’t available right now." |
+| Join, and the backend does not know the call, or does not answer | The reason's text in the table above, for example "This call request could not be found." |
+| Client mode: Join, from 10 minutes before the call | "This goes live when the booking backend is connected." |
 | Join, and the browser blocked the new tab | "Your browser blocked the call. Allow pop-ups, then press Join again." |
 
 The other notes show for 12 seconds near the top of the chat, with an OK button. In
@@ -555,17 +558,20 @@ are for that test; the details are in the
 
 ## JP's open items
 
-Updated on 2026-12-24, when JP put the backend in Xano.
+Updated on 2026-12-25 with JP's answers of 2026-12-24.
 
 - [ ] **Test it with a signed-in member**, then tell us staging can switch to
-      server mode.
-- [ ] **Switch on the job that closes old cards.** Until then an open card
-      keeps its buttons after it closes.
-- [ ] **Look at the staging Starter's calendar.** For JP Staging Test,
-      `scheduler/get_availability/v3` answers 403 "Provider configuration
-      contract does not match the canonical service" (2026-12-24), for the
-      Starter and for the Brand. Schedule a call has no times for that
-      Starter, and the picker keeps its plain time field.
+      server mode. JP asked to keep the switch off until then.
+- [ ] **Switch on the job that closes old cards** (task 1229). JP turns it on
+      together with that test. Until then an open card keeps its buttons after
+      it closes.
+- [ ] **The 403 on `scheduler/get_availability/v3`**, "Provider configuration
+      contract does not match the canonical service", is for `jp-dionisio`
+      (Starter 643), not JP Staging Test as this list said before. JP's logs
+      name that Starter for all 66 of them on 2026-12-24. Its Free Call still
+      points to an old Sandbox calendar. JP reconnects it only if we keep
+      testing with it; see
+      [Which staging Starter](#which-staging-starter).
 - [x] **Who builds the booking step.** We did, on 2026-12-24, behind the
       switch. Before it: Book must book the card's exact start
       time. Today it opens the usual chooser, where the Brand can pick any
@@ -573,9 +579,14 @@ Updated on 2026-12-24, when JP put the backend in Xano.
 - [x] **The picker's times.** Built on 2026-12-24, behind the switch. `send` refuses a time that is not one of the
       Starter's booking slots. The picker lets the Starter type any time. It
       needs the slots from an endpoint.
-- [ ] **Does the Starter get told when a time is taken?** The Brand's card
-      says "We let {name} know" (Figma). The server edits the card; whether
-      anything else reaches the Starter is not confirmed.
+- [x] **Does the Starter get told when a time is taken?** Through the card
+      only (JP, 2026-12-24): the same card becomes `slot_taken` for both
+      people, with no extra message and no email. The Starter's card says
+      "This time is no longer free" and "Send {name} a new time.", so the
+      Brand's "We let {name} know" is true.
+- [x] **Are booked calls always on Google Meet?** Today they are, but the
+      backend does not promise it (JP, 2026-12-24). Join opens any `https`
+      link the backend gives.
 - [ ] **requestId belongs to conversationId.** Any participant can send a
       message with any custom data from their browser, and the theme cannot
       tell JP's cards from forged ones. The front end only checks that the
@@ -601,7 +612,8 @@ user data). It affects:
 
 Until it is saved, the row falls back to the zone read-time says the time was
 meant in, then the open card's `brandTz`, then the Starter's own. In server
-mode JP's `send` may take the Brand's zone from its own records. Details:
+mode JP's `send` uses the saved zone, then the one the row sends, then the
+Starter's. A card keeps the zone it was sent with. Details:
 [Data sources](#data-sources-the-brands-timezone-and-the-call-types).
 
 ## Testing on staging
@@ -692,16 +704,28 @@ and the shared conversation needs an open card from that Starter whose
 booking closes at least 10 minutes ahead. The checker never sends one; one
 owner-approved `--send-test-card` run makes one (it starts three days ahead).
 
-Use the staging Starter "JP Staging Test" (`/hire/jp-s-1468`). JP reported on
-2026-12-22 that it has a calendar connected and Free and Paid Call bookable.
-Point the checker at it with `--forget-sessions starter` and
-`--sign-in starter`. The other two do not qualify: the checker's first test
-Starter has no published profile, and `jp-dionisio` needs a fresh calendar
-connect.
+#### Which staging Starter
 
-Proven on 2026-12-22 with JP's bookable staging Starter signed in (shown as
-"JP" in the chat): Book opened the chooser, also when pressed while the
-chat's availability was still loading. The results are in the
+Use the staging Starter "JP Staging Test" (`/hire/jp-s-1468`). Its Free and
+Paid Call are both bookable on staging (checked on 2026-12-25), and JP saw its
+availability answer 200 on 2026-12-23. Point the checker at it with
+`--forget-sessions starter` and `--sign-in starter`. Before the first run,
+check with JP that no other test is using it. It needs its own chat with the
+test Brand and an open card there.
+
+The other two do not qualify: the checker's first test Starter has no
+published profile, and `jp-dionisio` (Starter 643) has only a Free Call on,
+whose availability answers 403 until JP reconnects its calendar.
+
+**The runs of 2026-12-22 to 2026-12-24 were almost certainly signed in as
+`jp-dionisio`**, not as JP Staging Test, although the notes said otherwise.
+The chat showed that Starter as "JP, JP the Freelancer". The run of 2026-12-24
+read only a Free Call for it, which fits `jp-dionisio` and not JP Staging Test.
+JP's logs also show no availability request for JP Staging Test that day. Not
+confirmed from the saved sign-in itself.
+
+What those runs proved still holds: Book opened the chooser, also when pressed
+while the chat's availability was still loading. The results are in the
 [Verification log](#verification-log).
 
 The Brand side needs the existing test Brand: a paid Brand with a finished
@@ -1262,6 +1286,13 @@ window was the real one:
 Not checked: JP's endpoints themselves, and a Paid Call on staging (this
 Starter has only a Free Call on). Unit tests cover Paid.
 
+Join through the backend, 2026-12-25. On a local page with the real adapter
+and card buttons, the card in a frame from another origin, and stand-in
+`check` answers, Chrome opened the tab on the press, then sent it to the
+backend's link and not the forged one on the card. For a call the backend did
+not know, the tab closed and the note showed. Not checked: on staging, where
+Join needs server mode and a booked card.
+
 ## Hand-off contract and adapter
 
 JP builds the booking backend against
@@ -1575,7 +1606,9 @@ Send call request, then Send to the Brand.
     has that link on every screen size.
   - **G** a booked call: lime icon box with the calendar tick, "Call booked ·
     Free Call" (or Paid Call, from the card's `callType`) over the time, no
-    buttons. It shows while the newest `booked` card from this Starter has
+    buttons. While the card's `bookingState` is `pending` it says "Waiting
+    for you to confirm" instead, the card's own words, on E's silver clock box
+    (no Figma frame). It shows while the newest `booked` card from this Starter has
     not ended (start plus 30 min for a Free Call, 60 min for a Paid Call or
     an unknown type), then the row goes back to A. An open request comes
     first, and a newer message with a different time still brings B, the
@@ -1973,7 +2006,7 @@ the events and the adapter are in the
 | --- | --- |
 | Book this call, open card | The adapter raises `starters:call-request-book` with `requestId`, `startUtc`, `callTypes`, `conversationId`, `messageId` and `mode`. A listener that calls `preventDefault()` takes the booking over and nothing else happens. Otherwise the existing Schedule a call chooser from `v3/messages-calls.js` opens. If it cannot open (no bookable call type, no chooser on the page, or no availability answer in 10 s), a note says "Booking couldn’t open for this Starter right now." |
 | Decline, open card | A dialog asks "Decline this call request?" ("This tells the Starter this time doesn’t work for you.") with Keep it and Decline. Keep it takes the focus (the press came from inside the TalkJS frame, which would otherwise keep the keyboard), and the focus goes back to the chat when the dialog closes. Keep it, the x, the scrim and Escape close it. Decline calls `adapter.decline` once, which raises `starters:call-request-decline`. In client mode it then answers `backend_not_connected` and a note says "This goes live when the booking backend is connected."; nothing is written. In server mode it posts to JP's decline endpoint. |
-| Join, confirmed call | Opens the call's link in a new tab, from 10 minutes before the start. Before that, without a link the page trusts, or when the browser blocks the tab, a note says so and nothing opens. The link is `parseCard`'s checked `joinUrl` (`https://meet.google.com/` only), because anyone in the chat can forge a card. No event, no endpoint. Both people. |
+| Join, confirmed call | Opens the call's link in a new tab, from 10 minutes before the start. The link is the `join_url` JP's `check` answers for the card's `requestId`, any `https` address, never the `joinUrl` on the card, because anyone in the chat can forge a card. The tab opens on the press, so the browser does not block it, says "Opening your call…", and goes to the link when `check` answers. It closes again, with a note, when the backend says the call is not confirmed, moved to later or unknown, or does not answer. Too early or not confirmed on the card itself: a note, no tab and no request. Client mode has no `check`: a note says "This goes live when the booking backend is connected." No event. Both people. |
 | Book or Decline, card not open | A note says "This call request is no longer open." and nothing else happens: no event, no chooser, no dialog. Not open means a status other than `open`, or `closesUtc` at or before now (the theme cannot read the clock, so a card past its close time still shows the buttons). |
 | Book or Decline, Starter | The adapter answers `not_allowed` (a card forged by a Brand shows the Brand's buttons to the Starter). Nothing shows. |
 | Book or Decline, a card the adapter cannot read | Nothing shows (the theme draws such a card as a plain bubble anyway). |

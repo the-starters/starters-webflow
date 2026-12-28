@@ -684,6 +684,12 @@ test('the panel says ready, draws each view the top window sends with its nonce,
   assert.equal(panel.posted[panel.posted.length - 1].message.mode, 'booked')
   panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'booked', label: THURSDAY_LABEL, callType: '<i>' } })
   assert.equal(panel.row.textContent, 'Call booked' + THURSDAY_LABEL)
+  // Until the Starter confirms it, the card's words, on the plain clock box.
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'booked', label: THURSDAY_LABEL, callType: 'free', pending: true } })
+  assert.equal(panel.row.textContent, 'Waiting for you to confirm' + THURSDAY_LABEL)
+  assert.match(panel.row.innerHTML, /<span class="wrap clock"><span class="ico i-clock20"/)
+  assert.doesNotMatch(panel.row.innerHTML, /data-a=/)
+  assert.equal(panel.posted[panel.posted.length - 1].message.mode, 'booked')
 
   // Wrong nonce, wrong type, or not from the top window: ignored.
   const before = panel.posted.length
@@ -1591,7 +1597,10 @@ test('G: a booked call keeps its row until the call is over, by call type', () =
 test('G: the row view puts an open request first, then a booked call, and a newer different time above both', () => {
   const base = { now: NOW, dismissed: new Set(), open: null, starterTz: TZ }
   const booked = { startUtc: THURSDAY_5PM, createdAt: NOW - 5000, callType: 'paid' }
-  assert.deepEqual(rowView({ ...base, suggestion: null, booked }), { mode: 'booked', label: THURSDAY_LABEL, startUtc: THURSDAY_5PM, callType: 'paid' })
+  assert.deepEqual(rowView({ ...base, suggestion: null, booked }), { mode: 'booked', label: THURSDAY_LABEL, startUtc: THURSDAY_5PM, callType: 'paid', pending: false })
+  for (const [bookingState, pending] of [['pending', true], ['confirmed', false], ['completed', false], ['', false]]) {
+    assert.equal(rowView({ ...base, suggestion: null, booked: { ...booked, bookingState } }).pending, pending, bookingState)
+  }
   assert.equal(rowView({ ...base, suggestion: null, booked: { ...booked, callType: 'other' } }).callType, '')
   const open = { startUtc: '2026-12-18T09:00:00.000Z', createdAt: NOW - 4000 }
   assert.equal(rowView({ ...base, suggestion: null, booked, open }).mode, 'sent')
@@ -1615,6 +1624,19 @@ test('G: a booked card in the chat shows the booked row with its call type, no b
   assert.equal(snapshot.shown.mode, 'booked')
   assert.ok(snapshot.firstShownAt.booked > 0)
   assert.equal(snapshot.tip, false)
+})
+
+test('G: a booking the Starter has not confirmed says so, as its card does, and becomes Call booked once it is', async () => {
+  const cardIn = (bookingState) => [cardMessage('b1', THURSDAY_5PM, NOW - 1000, { status: 'booked', callType: 'free', bookingState })]
+  const p = await overlayPage({ messages: cardIn('pending') })
+  const row = () => p.container.querySelector('[data-starters-call-request-row]')
+  assert.equal(row().getAttribute('data-starters-call-request-row'), 'booked')
+  assert.equal(row().textContent, 'Waiting for you to confirm' + THURSDAY_LABEL)
+  assert.equal(row().querySelectorAll('[data-a]').length, 0)
+  assert.equal(p.controller.snapshot().tip, false)
+  p.deliver(CONVERSATION, cardIn('confirmed'))
+  await settle()
+  assert.equal(row().textContent, 'Call booked · Free Call' + THURSDAY_LABEL)
 })
 
 test('the drawn-over rows match the panel page: A, B with the short mobile label, and E keeps Change and Cancel', async () => {
