@@ -260,8 +260,32 @@ test('malformed tokens are ignored', async () => {
     assert.equal(badSaved.calls.length, 0)
 })
 
-test('production and other hosts do nothing', async () => {
-    for (const hostname of ['www.thestarters.com', 'thestarters.com', 'example.webflow.io']) {
+test('the live site looks the code up on the production aff-api', async () => {
+    for (const hostname of ['www.thestarters.com', 'thestarters.com', 'WWW.THESTARTERS.COM']) {
+        const page = await load({ hostname, search: '?via=maya', globalBase: null })
+        assert.equal(page.calls.length, 1, hostname)
+        assert.equal(page.calls[0].url, API + '/code' + PIN, hostname)
+        assert.equal(coupon(page.els.monthly), 'promo_1MayaTest', hostname)
+        assert.equal(coupon(page.els.own), 'STAFFPICK', hostname)
+    }
+})
+
+test('on the live site a visit without a link token makes no call', async () => {
+    const page = await load({ hostname: 'www.thestarters.com', globalBase: null })
+    assert.equal(page.calls.length, 0)
+    assert.equal(coupon(page.els.monthly), null)
+})
+
+test('on the live site a failed lookup leaves checkout as it was', async () => {
+    for (const answer of [{ status: 404, body: { ok: false } }, { throws: true }]) {
+        const page = await load({ hostname: 'www.thestarters.com', search: '?via=maya', globalBase: null, answer })
+        assert.equal(coupon(page.els.monthly), null)
+        assert.equal(coupon(page.els.own), 'STAFFPICK')
+    }
+})
+
+test('other hosts do nothing', async () => {
+    for (const hostname of ['example.webflow.io', 'app.thestarters.com', 'thestarters.com.example', 'evilthestarters.com']) {
         const page = await load({ hostname, search: '?via=maya' })
         assert.equal(page.api, undefined, hostname)
         assert.equal(page.calls.length, 0, hostname)

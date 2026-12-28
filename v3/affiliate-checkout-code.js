@@ -18,8 +18,8 @@
  * Brand can still type a code. Only a Stripe promotion code ID (promo_...) is ever set, so the
  * invoice carries the affiliate's code and aff-stripe-sync credits the right affiliate.
  *
- * Hosts: the webflow.io staging site and localhost only. Production needs aff-api /code on
- * production Supabase and live affiliate codes in Stripe first (JP's go, L3).
+ * Hosts: www.thestarters.com, thestarters.com, the webflow.io staging site and localhost. Any
+ * other host does nothing. A page only runs this file once a site script loads it.
  *
  * The aff-api address is window.STARTERS_AFF_API_BASE when it is https (staging sets it to the
  * staging function), else production. No secret of any kind is in this file.
@@ -27,7 +27,13 @@
 ;(function () {
     'use strict'
 
-    var HOSTS = { 'the-starters-3-0.webflow.io': true, localhost: true, '127.0.0.1': true }
+    var HOSTS = {
+        'www.thestarters.com': true,
+        'thestarters.com': true,
+        'the-starters-3-0.webflow.io': true,
+        localhost: true,
+        '127.0.0.1': true,
+    }
     var hostname = String((window.location && window.location.hostname) || '').toLowerCase()
     if (!HOSTS[hostname] || window.StartersAffiliateCheckoutCode) return
 
