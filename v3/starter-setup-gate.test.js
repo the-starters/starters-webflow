@@ -515,3 +515,63 @@ test('events: the card state is read before the Stripe start, which can change t
   assert.equal(page.events[1].properties.scroll_only, false)
   assert.deepEqual(page.events[2].options, { send_instantly: true, transport: 'sendBeacon' })
 })
+
+// Pop-ups take turns (Kaeser 2026-12-24): a pop-up that global-embeds/modal/modal-loader.js added
+// to the page, such as Refer & Earn.
+function withSitePopup(page, open) {
+  const popup = new El({ 'data-popup-loaded': 'friends-invite' }, 'DIALOG')
+  popup.open = open
+  popup.parent = page.body
+  page.body.children.push(popup)
+  return { ...page, popup, closePopup() { popup.open = false; page.modalClosed(popup) } }
+}
+
+const settled = () => new Promise((resolve) => setImmediate(resolve))
+
+test('take turns: with Refer & Earn open first the setup dialog waits, then opens once after it has closed', async () => {
+  const page = withSitePopup(withEvents(withScreens(makePage({ ready: stripeOnly() }))), true)
+  const running = createGate(page.win).run()
+  await settled()
+  page.modalClosed(new El())
+  await settled()
+  assert.deepEqual(page.opened, [], 'another dialog closing does not end the wait')
+  assert.deepEqual(page.events, [], 'nothing is tracked while it waits')
+  page.closePopup()
+  assert.equal(await running, 'opened')
+  assert.deepEqual(page.opened, [MODAL_ID])
+  assert.equal(page.screens.stripe.hidden, false)
+  page.modalClosed(page.dlg)
+  page.modalClosed(page.popup)
+  await settled()
+  assert.deepEqual(page.opened, [MODAL_ID], 'no second opening')
+  assert.deepEqual(page.events.map((e) => e.name), ['v3_setup_popup_opened', 'v3_setup_popup_closed'])
+})
+
+test('take turns: when the page changed while the setup dialog waited, it stays closed', async () => {
+  const page = withSitePopup(withEvents(withScreens(makePage({ ready: stripeOnly() }))), true)
+  const running = createGate(page.win).run()
+  await settled()
+  page.win.location.pathname = '/starter-edit-profile'
+  page.closePopup()
+  assert.equal(await running, 'skipped:page-changed')
+  assert.deepEqual(page.opened, [])
+  assert.deepEqual(page.events, [])
+})
+
+test('take turns: with no site pop-up open the setup dialog opens at once, and a later one does not reopen it', async () => {
+  assert.equal(await createGate(makePage({ ready: stripeOnly() }).win).run(), 'opened')
+  const page = withSitePopup(makePage({ ready: stripeOnly() }), false)
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.deepEqual(page.opened, [MODAL_ID])
+  page.modalClosed(page.dlg)
+  page.popup.open = true
+  page.closePopup()
+  await settled()
+  assert.deepEqual(page.opened, [MODAL_ID])
+})
+
+test('take turns: a Starter with everything set up does not wait for the site pop-up', async () => {
+  const page = withSitePopup(makePage(), true)
+  assert.equal(await createGate(page.win).run(), 'complete')
+  assert.equal(page.windowListeners['modal-close'], undefined)
+})

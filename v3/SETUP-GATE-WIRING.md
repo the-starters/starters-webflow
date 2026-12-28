@@ -26,6 +26,11 @@ screen per missing item, availability first, then Stripe:
   Google Calendar is optional and never opens the gate. A failed read opens nothing.
 - **Dialog:** `dialog.modal_dialog[data-modal-target="starter-setup-required"][data-setup-gate]` on the dashboard,
   opened with `lumos.modal.open('starter-setup-required')` (`global-embeds/modal/modal.js`, live on all pages).
+- **Taking turns with site pop-ups (Kaeser 2026-12-24):** when a pop-up added by `global-embeds/modal/modal-loader.js`
+  (`[data-popup-loaded]`, for example Refer & Earn) is open, the dialog waits for the shared modal's `modal-close` event
+  and opens once that pop-up has closed, if the page is still `/starter-dashboard`. The other way round,
+  `global-embeds/modal/modal-campaigns.js` waits for an open `dialog[data-setup-gate]`, so keep that attribute on the
+  dialog. Dialogs the Starter opens by hand are not waited for.
 
 ### Events (PostHog, 2026-12-16)
 
