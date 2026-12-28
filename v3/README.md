@@ -4224,8 +4224,9 @@ without replacing that participant identity. Cards preserve the proxy's
 last-activity order and are capped at the three newest conversations. Each
 rendered card opens
 `/messages?conversation=<TalkJS conversation id>` in a new tab;
-`messages.js` selects that existing conversation after mounting the inbox
-without creating or mutating a conversation. The
+`messages.js` selects that existing conversation before mounting the inbox (or
+after it, when Xano needs more than 2.5 s to authorize it) without creating or
+mutating a conversation. The
 `/messages?with=<memberstack id>` flow asks Xano to authorize or provision that
 exact two-person thread and then selects only the returned conversation id; a
 foreign or altered receipt is rejected.

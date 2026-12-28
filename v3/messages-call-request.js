@@ -256,7 +256,9 @@
       const target = WEEKDAYS.indexOf(m[2].slice(0, 3))
       let ahead = (target - today.wd + 7) % 7
       if (ahead === 0 && m[1] === 'next') ahead = 7
-      return addDays(today.y, today.mo, today.d, ahead)
+      // `weekday`: the day is today only because its weekday was named, so
+      // spot() may still move it to next week.
+      return Object.assign(addDays(today.y, today.mo, today.d, ahead), { weekday: ahead === 0 })
     }
     return null
   }
@@ -271,10 +273,15 @@
     const day = findDay(lower, today)
     const clock = findClock(lower, Boolean(day))
     if (!clock) return null
+    const passed = clock.h * 60 + clock.mi <= today.h * 60 + today.mi
     let target = day
     if (!target) {
       target = { y: today.y, mo: today.mo, d: today.d }
-      if (clock.h * 60 + clock.mi <= today.h * 60 + today.mi) target = addDays(today.y, today.mo, today.d, 1)
+      if (passed) target = addDays(today.y, today.mo, today.d, 1)
+    } else if (day.weekday && passed) {
+      // "Thursday at 5pm" sent on a Thursday after 5 PM means next Thursday,
+      // as in read-time's own rule. "Today at 5pm" and a date stay where they are.
+      target = addDays(today.y, today.mo, today.d, 7)
     }
     return zonedToUtc(target.y, target.mo, target.d, clock.h, clock.mi, tz)
   }

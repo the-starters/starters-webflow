@@ -2327,6 +2327,10 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
 
   const seen = new WeakSet();
   const lastSelected = new WeakMap();
+  // What each inbox was asked to select. v3/messages.js selects a deep link's
+  // conversation before the mount, when the probe cannot tell yet which inbox
+  // is the page's own.
+  const askedSelect = new WeakMap();
   let mainInbox = null;
 
   const isObject = (value) => value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -2377,6 +2381,12 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
         mainInbox = inbox;
         state.mountCalls += 1;
         if (lastSelected.has(inbox)) state.selectedId = lastSelected.get(inbox);
+        const asked = askedSelect.get(inbox);
+        if (asked) {
+          state.selectCalls += asked.calls;
+          state.selectRequestedId = asked.requestedId;
+          state.selectFailed = asked.failed;
+        }
       }
       let result;
       try {
@@ -2393,25 +2403,31 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
     });
     wrap(inbox, 'select', (original) => function select(conversation) {
       const main = inbox === mainInbox;
+      // The latest call wins: what v3/messages.js asked TalkJS to show.
+      const asked = { calls: main ? 0 : ((askedSelect.get(inbox) || { calls: 0 }).calls + 1), requestedId: null, failed: false };
+      quiet(() => {
+        const id = isObject(conversation) ? conversation.id : conversation;
+        if (typeof id === 'string' && id) asked.requestedId = id;
+      })();
+      askedSelect.set(inbox, asked);
       if (main) {
-        // The latest call wins: what v3/messages.js asked TalkJS to show.
         state.selectCalls += 1;
         state.selectFailed = false;
-        state.selectRequestedId = null;
-        quiet(() => {
-          const id = isObject(conversation) ? conversation.id : conversation;
-          if (typeof id === 'string' && id) state.selectRequestedId = id;
-        })();
+        state.selectRequestedId = asked.requestedId;
       }
+      // A call that fails after a newer one says nothing about the newer one.
+      const failed = () => {
+        asked.failed = true;
+        if (inbox === mainInbox && askedSelect.get(inbox) === asked) state.selectFailed = true;
+      };
       let result;
       try {
         result = original.apply(this, arguments);
       } catch (error) {
-        if (main) state.selectFailed = true;
+        failed();
         throw error;
       }
-      if (!main) return result;
-      return observe(result, () => {}, () => { state.selectFailed = true; });
+      return observe(result, () => {}, failed);
     });
     // Registered before mount, like v3/messages.js, so the first selection is seen.
     if (typeof inbox.onConversationSelected === 'function') {

@@ -27,6 +27,8 @@ function member(id = MY_ID) {
  * options.handoff   — value stored under the handoff key (object or string)
  * options.onSelect  — override inbox.select (e.g. to throw)
  * options.onMount   — override inbox.mount (e.g. to defer completion)
+ * options.authorize — override the owner's authorizeConversation (e.g. to defer
+ *                     or refuse it)
  * options.talk      — false to omit the TalkJS stub entirely
  * options.actions   — false to omit the custom-action methods (older SDK)
  * options.fetch     — replaces window.fetch for the Clickable Identity handler
@@ -51,6 +53,8 @@ function loadMessages(options = {}) {
     conversations: [],
     selected: [],
     mounted: [],
+    // 'mount' and 'select' in the order the module called them.
+    sequence: [],
     // Clickable Identity: which actions were registered, and what the handler
     // did with the network and with window.open.
     messageActions: new Map(),
@@ -111,9 +115,11 @@ function loadMessages(options = {}) {
   const inbox = {
     mount(target) {
       calls.mounted.push(target)
+      calls.sequence.push('mount')
       if (options.onMount) return options.onMount(target, calls)
     },
     select(conversation) {
+      calls.sequence.push('select')
       if (options.onSelect) return options.onSelect(conversation)
       calls.selected.push(conversation)
       return Promise.resolve()
@@ -241,7 +247,11 @@ function loadMessages(options = {}) {
     clearInterval,
     setTimeout(fn, ms, ...rest) {
       calls.timers.push({ ms, fire: fn })
-      return setTimeout(fn, ms, ...rest)
+      const timer = setTimeout(fn, ms, ...rest)
+      // The deep link's own waits: no test sits them out, so they must not
+      // keep the test process open either.
+      if ([2500, 5000, 10000].includes(ms)) timer.unref()
+      return timer
     },
     clearTimeout,
     StartersTalkJsSessionOwner: {
@@ -255,6 +265,7 @@ function loadMessages(options = {}) {
       },
       authorizeConversation: async (intent) => {
         calls.conversationAuthorizations.push(intent)
+        if (options.authorize) return options.authorize(intent)
         return {
           conversationId:
             intent.conversationId || 'dm_v1_server_authorized_pair',
@@ -1100,6 +1111,184 @@ test('a failing select leaves the mounted inbox intact and warns', async () => {
   assert.equal(errors.length, 0, 'the mount error path is not triggered')
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /Unable to open the requested conversation/)
+})
+
+/* ----------------- when the linked conversation is selected ---------------- */
+//
+// TalkJS resolves mount() on the first line its frame runs, before the frame is
+// connected. A select() in that gap makes TalkJS load the frame a second time.
+
+const LINKED = 'dm_v1_server_authorized_pair'
+const RECEIPT = { conversationId: LINKED, counterpartId: OTHER_ID }
+
+function deferred() {
+  const out = {}
+  out.promise = new Promise((resolve, reject) => {
+    out.resolve = resolve
+    out.reject = reject
+  })
+  return out
+}
+
+/** What TalkJS sends its onConversationSelected listeners. */
+function report(loaded, conversationId) {
+  const event = conversationId
+    ? { conversation: { id: conversationId }, me: { id: MY_ID }, others: [{ id: OTHER_ID }] }
+    : { conversation: null, me: { id: MY_ID } }
+  for (const handler of loaded.calls.conversationSelected) handler(event)
+}
+
+function fireTimers(loaded, ms) {
+  const due = loaded.calls.timers.filter((timer) => timer.ms === ms)
+  for (const timer of due) timer.fire()
+  return due.length
+}
+
+test('a deep link selects its conversation before the mount, so TalkJS loads its frame once', async () => {
+  for (const search of ['?with=' + OTHER_ID, '?conversation=' + LINKED]) {
+    const loaded = loadMessages({ search })
+    await settle()
+    assert.deepEqual(loaded.calls.sequence, ['select', 'mount'], search)
+    assert.deepEqual(loaded.calls.selected, [LINKED], search)
+    report(loaded, LINKED)
+    await settle()
+    fireTimers(loaded, 10000)
+    await settle()
+    assert.deepEqual(loaded.calls.selected, [LINKED], search + ': never asked again')
+    assert.deepEqual(loaded.warnings, [], search)
+  }
+})
+
+test('a visit without a deep link adds no listener and no wait of its own', async () => {
+  const loaded = loadMessages()
+  await settle()
+  assert.deepEqual(loaded.calls.sequence, ['mount'])
+  assert.equal(loaded.calls.conversationSelected.length, 1, 'only the identity listener')
+  assert.deepEqual(loaded.calls.timers.filter((timer) => [2500, 5000].includes(timer.ms)), [])
+})
+
+test('a slow authorization never holds the inbox back: it mounts, then switches once the inbox has reported its first conversation', async () => {
+  const answer = deferred()
+  const loaded = loadMessages({ search: '?with=' + OTHER_ID, authorize: () => answer.promise })
+  await settle()
+  assert.deepEqual(loaded.calls.sequence, [], 'the mount waits for the head start')
+  assert.equal(fireTimers(loaded, 2500), 1)
+  await settle()
+  assert.deepEqual(loaded.calls.sequence, ['mount'])
+
+  answer.resolve(RECEIPT)
+  await settle()
+  assert.deepEqual(loaded.calls.sequence, ['mount'], 'the frame is not connected yet')
+  report(loaded, 'conv_most_recent')
+  await settle()
+  assert.deepEqual(loaded.calls.sequence, ['mount', 'select'])
+  assert.deepEqual(loaded.calls.selected, [LINKED])
+
+  report(loaded, LINKED)
+  await settle()
+  fireTimers(loaded, 10000)
+  await settle()
+  assert.deepEqual(loaded.calls.selected, [LINKED])
+})
+
+test('after a slow authorization, an inbox that reports nothing is still switched', async () => {
+  const answer = deferred()
+  const loaded = loadMessages({ search: '?with=' + OTHER_ID, authorize: () => answer.promise })
+  await settle()
+  fireTimers(loaded, 2500)
+  await settle()
+  answer.resolve(RECEIPT)
+  await settle()
+  assert.deepEqual(loaded.calls.selected, [])
+  assert.equal(fireTimers(loaded, 5000), 1)
+  await settle()
+  assert.deepEqual(loaded.calls.selected, [LINKED])
+})
+
+test('TalkJS reporting no open conversation is asked for the linked one once more, and only once', async () => {
+  for (const nothing of ['no report', 'an empty report']) {
+    const loaded = loadMessages({ search: '?with=' + OTHER_ID, hostname: 'the-starters-3-0.webflow.io' })
+    await settle()
+    if (nothing === 'an empty report') report(loaded, null)
+    await settle()
+    assert.deepEqual(loaded.calls.selected, [LINKED], nothing)
+    assert.equal(fireTimers(loaded, 10000) > 0, true, nothing)
+    await settle()
+    assert.deepEqual(loaded.calls.selected, [LINKED, LINKED], nothing)
+    assert.equal(loaded.warnings.filter((text) => /asking for the linked one once more/.test(text)).length, 1, nothing)
+    fireTimers(loaded, 10000)
+    await settle()
+    assert.deepEqual(loaded.calls.selected, [LINKED, LINKED], nothing + ': not a third time')
+  }
+})
+
+test('a conversation the member opened is never replaced by the linked one', async () => {
+  const loaded = loadMessages({ search: '?with=' + OTHER_ID })
+  await settle()
+  report(loaded, 'conv_the_member_opened')
+  await settle()
+  fireTimers(loaded, 10000)
+  await settle()
+  assert.deepEqual(loaded.calls.selected, [LINKED])
+})
+
+test('a refused authorization mounts the normal inbox, selects nothing and warns once', async () => {
+  for (const slow of [false, true]) {
+    const answer = deferred()
+    const loaded = loadMessages({ search: '?with=' + OTHER_ID, authorize: () => answer.promise })
+    await settle()
+    if (slow) {
+      fireTimers(loaded, 2500)
+      await settle()
+    }
+    answer.reject(new Error('refused'))
+    await settle()
+    assert.equal(loaded.calls.mounted.length, 1, 'slow: ' + slow)
+    assert.deepEqual(loaded.calls.selected, [], 'slow: ' + slow)
+    assert.deepEqual(loaded.errors, [], 'slow: ' + slow)
+    assert.equal(loaded.warnings.length, 1, 'slow: ' + slow)
+    assert.match(loaded.warnings[0], /Unable to open the requested conversation/)
+  }
+})
+
+test('a session that ends while the deep link waits mounts and selects nothing', async () => {
+  const answer = deferred()
+  const loaded = loadMessages({ search: '?with=' + OTHER_ID, authorize: () => answer.promise })
+  await settle()
+  loaded.calls.authSessions[0].onInvalidate()
+  answer.resolve(RECEIPT)
+  await settle()
+  assert.deepEqual(loaded.calls.sequence, [])
+})
+
+test('a session that ends after the mount is never switched or asked again', async () => {
+  const loaded = loadMessages({ search: '?with=' + OTHER_ID })
+  await settle()
+  loaded.calls.authSessions[0].onInvalidate()
+  fireTimers(loaded, 10000)
+  await settle()
+  assert.deepEqual(loaded.calls.selected, [LINKED])
+
+  const answer = deferred()
+  const late = loadMessages({ search: '?with=' + OTHER_ID, authorize: () => answer.promise })
+  await settle()
+  fireTimers(late, 2500)
+  await settle()
+  late.calls.authSessions[0].onInvalidate()
+  answer.resolve(RECEIPT)
+  report(late, 'conv_most_recent')
+  await settle()
+  assert.deepEqual(late.calls.selected, [])
+})
+
+test('an inbox that cannot report selections is asked once and not watched', async () => {
+  const loaded = loadMessages({ search: '?with=' + OTHER_ID, actions: false })
+  await settle()
+  assert.deepEqual(loaded.calls.sequence, ['select', 'mount'])
+  assert.deepEqual(loaded.calls.timers.filter((timer) => timer.ms === 5000), [])
+  fireTimers(loaded, 10000)
+  await settle()
+  assert.deepEqual(loaded.calls.selected, [LINKED])
 })
 
 test('sessionStorage being unavailable degrades to an id-only reference', async () => {
@@ -2062,7 +2251,7 @@ test('on thestarters.com a Starter\'s page adds nothing: no file, listener, time
       }
     }
     assert.deepEqual(runs.starter, runs['no plan'], hostname)
-    assert.equal(runs.starter.selectionListeners, 1, hostname + ': only the identity listener')
+    assert.equal(runs.starter.selectionListeners, 2, hostname + ': only the identity listener and the deep link\'s own')
     assert.equal(runs.starter.mounted, 1, hostname)
     assert.equal(runs.starter.selected, 1, hostname + ': the deep link still opens')
     assert.deepEqual(used, [], hostname)
