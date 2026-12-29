@@ -955,3 +955,66 @@ test('switch: a broken kept entry is ignored and does not stop a new switch', as
     assert.ok(backend.preserve[0].in_transition_id)
   }
 })
+
+// fn 4946 refusal texts (live 2026-12-18): the switch was refused before any change.
+const REFUSALS = [
+  'Your calendar was not switched. Nothing was changed. Connect your Google account again to complete the calendar switch.',
+  'You already use this calendar account. Nothing was changed. Choose a different account to complete the calendar switch.',
+  'This calendar account is connected to another profile. Nothing was changed. Choose a different account to complete the calendar switch.',
+  'Your calendar was not switched because a call setting needs a check. Nothing was changed. Contact support to complete the calendar switch. (ref: provider_terms)',
+]
+
+test('switch refused (nothing changed): one try, no retry, no delete, refusal text shown, not "did not finish"', async () => {
+  for (const text of REFUSALS) {
+    const page = makeWin({ intent: goodIntent() })
+    const backend = switchBackend([[400, text], 'ok'])
+    assert.equal(await hostedReturn(page, backend), false)
+    assert.equal(backend.preserve.length, 1, text)
+    assert.equal(realDeletes(backend), 0)
+    assert.equal(page.messages[0].type, 'calendar-connect-failed')
+    assert.equal(page.messages[0].reason, 'switch-refused')
+    assert.equal(page.messages[0].detail, text)
+    assert.equal(page.body.children[0].textContent, text)
+    assert.doesNotMatch(page.body.children[0].textContent, /didn.t finish/)
+    assert.equal(page.storage.has(SWITCH_STORE), false)
+  }
+})
+
+test('switch refused: only that switch ID is dropped; another open switch keeps its ID', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  page.storage.set(SWITCH_STORE, JSON.stringify({ v: 2, switches: [{ transitionId: 't-other', from: 'v-1', to: 'g-other' }] }))
+  const backend = switchBackend([[400, REFUSALS[3]]])
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(backend.preserve.length, 1)
+  assert.deepEqual(keptIds(page), ['t-other'])
+})
+
+test('switch refused with a short server text shows that text', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[400, 'NOTHING WAS CHANGED']])
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(page.messages[0].reason, 'switch-refused')
+  assert.equal(page.body.children[0].textContent, 'NOTHING WAS CHANGED')
+})
+
+test('switch that really stopped part-way still asks once more with the same ID and says it did not finish', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[500, NEEDS_RECONCILE]])
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(backend.preserve.length, 2)
+  assert.equal(backend.preserve[0].in_transition_id, backend.preserve[1].in_transition_id)
+  assert.equal(realDeletes(backend), 0)
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.match(page.body.children[0].textContent, /didn.t finish/)
+  assert.equal(keptIds(page).length, 1)
+})
+
+test('switch success after the refusal fix: one call, connected, nothing kept', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'])
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(backend.preserve.length, 1)
+  assert.equal(realDeletes(backend), 0)
+  assert.equal(page.messages[0].type, 'calendar-connected')
+  assert.equal(page.storage.has(SWITCH_STORE), false)
+})

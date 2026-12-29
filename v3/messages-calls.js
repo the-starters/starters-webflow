@@ -13,9 +13,27 @@
       ['pln_free-plan-f6kn0dxz', 'pln_new-paid-plan-463h04ph', 'pln_dorxata-test-brand-plan-777r02pa'].includes(id))
   }
 
-  function selection(event, myId) {
+  // How long a call request card's Book waits for the chat's availability,
+  // and then for the recheck before the chooser opens.
+  const ANSWER_MS = 10000
+  const LATE = {}
+
+  // `over` resolves to LATE once ANSWER_MS has passed.
+  function timeLimit() {
+    let timer = null
+    const over = new Promise(resolve => { timer = global.setTimeout(() => resolve(LATE), ANSWER_MS) })
+    return { over, stop() { global.clearTimeout(timer) } }
+  }
+
+  function conversationIdOf(event) {
     const conversation = event && event.conversation
     const id = conversation && conversation.id || event && event.conversationId
+    return id ? String(id) : ''
+  }
+
+  function selection(event, myId) {
+    const conversation = event && event.conversation
+    const id = conversationIdOf(event)
     if (!id) return null
     const participants = conversation && conversation.participants
     const users = Array.isArray(event.others) ? event.others : Array.isArray(participants)
@@ -24,7 +42,42 @@
     if (others.length !== 1 || !MEMBER_ID.test(others[0])) return null
     const participant = users.find(user => user && user.id === others[0])
     const starterName = String(participant && participant.name || '').trim()
-    return { conversationId: String(id), memberId: others[0], ...(starterName ? { starterName } : {}) }
+    return { conversationId: id, memberId: others[0], ...(starterName ? { starterName } : {}) }
+  }
+
+  // A call request's exact time, one { start, end } (ms) per service that can
+  // be booked then: { startUtc, services: [{ configId, duration }] }.
+  function exactSlots(request) {
+    const slots = new Map()
+    const start = Date.parse(request && request.startUtc)
+    if (!Number.isFinite(start)) return slots
+    for (const service of Array.isArray(request.services) ? request.services : []) {
+      const minutes = Number(service && service.duration)
+      if (!service || !service.configId || !(minutes > 0)) continue
+      slots.set(String(service.configId), { start, end: start + minutes * 60000 })
+    }
+    return slots
+  }
+
+  // The booking calendar with one time in it, already picked. The booking
+  // controllers keep everything else: details, payment, the request itself.
+  // `booked` runs once their success step shows.
+  function exactCalendar(mount, slot, popup, booked) {
+    return async function (settings) {
+      const result = await mount({
+        ...settings,
+        slots: [slot],
+        async onConfirm(chosen) {
+          const answer = await settings.onConfirm(chosen)
+          const success = popup.querySelector('[schedule-step="success"]')
+          if (success && success.style.display === 'flex') booked()
+          return answer
+        },
+      })
+      const time = settings.container.querySelector('[data-paid-calendar-slot="' + slot.start + '"]')
+      if (time) time.click()
+      return result
+    }
   }
 
   // Each selection owns its response. Clearing is synchronous, before any I/O.
@@ -32,14 +85,28 @@
     let generation = 0
     let current = null
     let opening = false
+    // The selected chat, the wait for its availability answer, and the end
+    // of this selection. Only openFor() reads these; select() and open()
+    // decide nothing from them.
+    let selectedId = ''
+    let answering = null
+    let leave = () => {}
+    let left = new Promise(resolve => { leave = resolve })
     async function select(event) {
       const own = ++generation
       current = null
       opening = false
+      selectedId = conversationIdOf(event)
+      // Whoever waited on the previous selection looks again.
+      answering = null
+      leave()
+      left = new Promise(resolve => { leave = resolve })
       options.clear()
       if (!isBrand(options.member)) return
       const target = selection(event, options.member.id)
       if (!target) return
+      let answered
+      answering = new Promise(resolve => { answered = resolve })
       try {
         const result = await options.discover(target)
         if (own !== generation || !result) return
@@ -51,17 +118,30 @@
         options.show(current)
       } catch (error) {
         if (own === generation && options.warn) options.warn(error)
+      } finally {
+        if (own === generation) answering = null
+        answered()
       }
     }
-    async function open() {
+    // `limit` ends the recheck early: it resolves to LATE when the time is
+    // up. `exact` ({ slots, booked }) books one time only. The page's own
+    // Schedule a call button passes neither.
+    async function enter(limit, exact) {
       if (!current || opening || !isBrand(options.member)) return false
       opening = true
       const own = generation
       const target = current
       try {
         // Recheck on entry: cached eligibility must never admit a disabled call.
-        const result = await options.discover(target)
+        const recheck = options.discover(target)
+        const result = await (limit ? Promise.race([recheck, limit]) : recheck)
         if (own !== generation) return false
+        if (result === LATE) {
+          // Unknown, not unavailable: what the page shows stays as it is, a
+          // late answer is dropped, and the next press checks again.
+          if (options.warn) options.warn()
+          return false
+        }
         if (!result || !result.configs.length) {
           current = null
           options.clear()
@@ -69,7 +149,10 @@
           return false
         }
         current = { ...target, ...result }
-        return await options.open(current, () => own === generation)
+        if (!exact) return await options.open(current, () => own === generation)
+        const configs = result.configs.filter(config => exact.slots.has(String(config.config_id)))
+        if (!configs.length) return false
+        return await options.open({ ...current, configs }, () => own === generation, exact)
       } catch (error) {
         if (own === generation) {
           current = null
@@ -81,7 +164,47 @@
         if (own === generation) opening = false
       }
     }
-    return { select, open }
+    // A call request card names its own chat. Right after a chat opens its
+    // availability is still loading, so this waits for that answer instead of
+    // failing, and opens only while the card's chat is the selected one. When
+    // TalkJS selects the same chat again on the way, it looks again. No wait
+    // here is open-ended, so a hung request never leaves Book dead.
+    // Answers 'opened', 'unavailable', 'other_chat' or 'busy' (already opening).
+    // With `request` ({ startUtc, services, onBooked }, server mode) the Brand
+    // can book that exact time and nothing else.
+    async function openFor(conversationId, request) {
+      const id = conversationId ? String(conversationId) : ''
+      let exact = null
+      if (request) {
+        exact = { slots: exactSlots(request), booked: typeof request.onBooked === 'function' ? request.onBooked : () => {} }
+        if (!exact.slots.size) return 'unavailable'
+      }
+      const wait = timeLimit()
+      try {
+        while (id && selectedId === id) {
+          if (answering) {
+            if (await Promise.race([answering, left, wait.over]) === LATE) return 'unavailable'
+            continue
+          }
+          if (opening) return 'busy'
+          if (!current) return 'unavailable'
+          const own = generation
+          const recheck = timeLimit()
+          try {
+            if (await enter(Promise.race([left, recheck.over]), exact) === true) return 'opened'
+          } finally {
+            recheck.stop()
+          }
+          if (own === generation) return 'unavailable'
+        }
+        return 'other_chat'
+      } finally {
+        wait.stop()
+      }
+    }
+    // Whether TalkJS still has this chat open.
+    const isSelected = conversationId => Boolean(conversationId) && selectedId === String(conversationId)
+    return { select, open: () => enter(), openFor, isSelected }
   }
 
   const loads = new Map()
@@ -242,7 +365,7 @@
         wrapper.removeAttribute('data-messages-call-hidden')
         wrapper.style.display = 'flex'
       },
-      async open(target, isCurrent) {
+      async open(target, isCurrent, exact) {
         if (!chooser || !popup || !registry() || !registry()['popup-booking-main']) return false
         const installed = []
         rows.forEach(cta => {
@@ -261,6 +384,13 @@
             starterEmail: target.starter.nylas_grant_email,
             starterName: target.starterName,
           }
+          const slot = exact ? exact.slots.get(String(config.config_id)) : null
+          if (slot) {
+            const payment = global.StartersPaidCallBrandPayment
+            const mount = exactCalendar(payment.mountPaidCalendar, slot, popup, exact.booked)
+            if (config.is_paid) settings.mountCalendar = mount
+            else settings.bookingApi = { ...payment, mountPaidCalendar: mount }
+          }
           const success = config.is_paid
             ? global.StartersPaidCallBrandPayment.installPaidBookingController(settings)
             : global.StartersFreeCallBooking.installFreeBookingController(settings)
@@ -269,7 +399,8 @@
             installed.push(type)
             const cta = rows.find(row => row.getAttribute('data-type') === type)
             const nearest = cta && cta.closest('[call-type-item]').querySelector('[next-available-slot]')
-            if (nearest) {
+            if (nearest && slot) nearest.textContent = global.StartersFreeCallBooking.nextSlotText(slot.start / 1000)
+            else if (nearest) {
               nearest.textContent = 'Loading...'
               global.StartersFreeCallBooking.getNearestSlot(settings.grantId, config.config_id).then(slot => {
                 if (isCurrent() && cta.getAttribute('data-config') === config.config_id) {

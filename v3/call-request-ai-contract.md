@@ -112,7 +112,7 @@ status, not the message text.
 
 ```js
 async function readAgreedTime(conversationId, brandTz) {
-  const bearer = await window.getXanoAuthToken({ forceRefresh: false })
+  const bearer = await window.getXanoAuthToken()
   const response = await fetch(
     'https://x08a-5ko8-jj1r.n7c.xano.io/api:2PphXxRT/talkjs/call-request/read-time/v3',
     {

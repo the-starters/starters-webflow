@@ -378,6 +378,35 @@ test('a failed-connection signal with reason active-calls names the calls on the
   assert.equal(channel.closed, true)
 })
 
+const REFUSAL_TEXT = 'Your calendar was not switched because a call setting needs a check. Nothing was changed. Contact support to complete the calendar switch. (ref: provider_terms)'
+
+async function refusedSignal(data) {
+  const page = makePage()
+  createController(page.win).mount()
+  await settle()
+  page.connect.click()
+  await settle()
+  const channel = page.channels.find((c) => c.name === 'starters-calendar-connect-return')
+  channel.onmessage({ data: Object.assign({ type: 'calendar-connect-failed', memberId: 'mem_onb03', reason: 'switch-refused' }, data) })
+  await settle()
+  return { page, channel }
+}
+
+test('a refused switch shows the server text on the first tab, not the general Google error', async () => {
+  const { page, channel } = await refusedSignal({ detail: REFUSAL_TEXT })
+  assert.equal(page.error.textContent, REFUSAL_TEXT)
+  assert.doesNotMatch(page.error.textContent, /didn.t finish|couldn.t connect/)
+  assert.equal(channel.closed, true)
+})
+
+test('a refused switch without a usable server text shows the refused-switch copy', async () => {
+  const fallback = 'Your calendar was not switched. Nothing was changed and your calls are safe. Connect Google again. If it still fails, contact support.'
+  for (const detail of [undefined, '', '   ', 42, 'Something else went wrong', 'Nothing was changed. ' + 'x'.repeat(400)]) {
+    const { page } = await refusedSignal(detail === undefined ? {} : { detail })
+    assert.equal(page.error.textContent, fallback, String(detail).slice(0, 30))
+  }
+})
+
 test('on the pop-up return the page finishes the connection and does not wire the step', async () => {
   const page = makePage()
   let completed = 0

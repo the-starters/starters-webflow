@@ -3,7 +3,7 @@
 // network, no Chrome. Session tests use fresh folders in the OS temp folder.
 //   node --test scripts/staging-messages-e2e.test.mjs
 import assert from 'node:assert/strict';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -33,6 +33,7 @@ import {
   SEED_MESSAGES,
   SEED_SENT_KEY,
   comingThursday5pmUtc,
+  decideReseed,
   evaluateReadTimeCached,
   evaluateReadTimeForeign,
   evaluateReadTimeShared,
@@ -123,6 +124,9 @@ import {
   LOCAL_CODE_BASE,
   LOCAL_CODE_DIR,
   LOCAL_CODE_FILES,
+  AVAILABILITY_READ_URL,
+  evaluateCardButtonsEarlyBook,
+  evaluateCardButtonsStuckBook,
   PANEL_MARKER,
   PANEL_OPEN_PICKER_SOURCE,
   PANEL_READ_SOURCE,
@@ -144,6 +148,7 @@ import {
   evaluateRowSent,
   evaluateRowSentControls,
   expectedRowState,
+  BOOKED_CALL_MINUTES,
   messagesScriptOf,
   pageRowConversation,
   rowShowsSent,
@@ -165,6 +170,63 @@ import {
   rowShowsSuggestion,
   rowStateNote,
   suggestedSendSettled,
+  MESSAGES_THEME_LINE,
+  SCREENSHOT_HEIGHT_RANGE,
+  pageStretchChatPane,
+  screenshotViewport,
+  checkScreenshotDir,
+  evaluateLocalCodeTheme,
+  evaluateScreenshot,
+  evaluateMomentScreenshot,
+  SCREENSHOT_MOMENTS,
+  pageChatPaneBox,
+  screenshotClip,
+  screenshotFileName,
+  withThemeName,
+  BRAND_LOCAL_FILES,
+  CARD_BOOK_EVENT,
+  CARD_BUTTONS_LEAD_MS,
+  CARD_DECLINE_EVENT,
+  CARD_EVENTS_KEY,
+  CHOOSER_MODALS,
+  DECLINE_CONFIRM_KEY,
+  STARTER_ONLY_FILES,
+  cardButtonsSettled,
+  declineListenersGuard,
+  decideCardButtons,
+  evaluateCardButtonsBookEvent,
+  evaluateCardButtonsChooser,
+  evaluateCardButtonsDecline,
+  evaluateCardButtonsInstalled,
+  evaluateCardButtonsNotOpen,
+  evaluateCardButtonsOpenCard,
+  cardsInDomTree,
+  noCardDrawnReason,
+  pageCardButtons,
+  pageCardButtonsListen,
+  pageCloseChooser,
+  pageDeclineConfirm,
+} from './staging-messages-e2e.mjs';
+import {
+  CALL_REQUEST_EVENTS,
+  CALL_REQUEST_EVENT_EXPECTED_KEYS,
+  CALL_REQUEST_EVENT_KEYS,
+  CALL_REQUEST_EVENT_PREFIX,
+  CALL_REQUEST_EVENT_ROLES,
+  CALL_REQUEST_EVENT_VALUES,
+  CALL_REQUEST_MAX_HOURS,
+  CAPTURE_RECORDER_KEY,
+  CAPTURE_RECORDER_MARK,
+  CAPTURE_RECORDER_RULES,
+  CAPTURE_RECORDER_SOURCE,
+  CAPTURE_RECORD_LIMIT,
+  capturesProblem,
+  evaluateBookClickedEvents,
+  evaluateDeclineClickedEvent,
+  evaluateRowShownEvent,
+  evaluateSentEvent,
+  installCaptureRecorder,
+  pageCallRequestCaptures,
 } from './staging-messages-e2e.mjs';
 import { createRequire } from 'node:module';
 
@@ -1213,7 +1275,20 @@ function fakeOwner(receipt = { conversationId: CONVERSATION_ID, counterpartId: B
   };
 }
 
-// Drives the probe the way v3/messages.js drives the real objects.
+// Drives the probe the way v3/messages.js drives the real objects when Xano
+// answers within the head start: the select comes before the mount, and TalkJS
+// reports the conversation once its frame has loaded.
+async function bootWithHeadStart(win) {
+  const owner = win.StartersTalkJsSessionOwner;
+  const session = await owner.openSession({ clientOwner: MESSAGES_CLIENT_OWNER });
+  const inbox = session.createInbox({ theme: { name: 'x' } });
+  const receipt = await owner.authorizeConversation({ clientOwner: MESSAGES_CLIENT_OWNER, counterpartId: BRAND_ID });
+  await inbox.select(receipt.conversationId);
+  await inbox.mount({ id: 'talkjs-container' });
+  return { inbox, receipt };
+}
+
+// The same when Xano answers later: the inbox mounts first and switches.
 async function bootLikeMessagesJs(win) {
   const owner = win.StartersTalkJsSessionOwner;
   const session = await owner.openSession({ clientOwner: MESSAGES_CLIENT_OWNER });
@@ -1250,6 +1325,80 @@ test('probe records mount, authorization and selection along the messages.js pat
 
 // Reads the probe the way pageMessagesState hands it to Node.
 const stateFrom = (win) => pageState({}, { ...win[PROBE_KEY] });
+
+// An inbox whose select() before the mount only sets what the frame will open,
+// like TalkJS: nothing is reported until the test says so.
+class QuietInbox extends FakeInbox {
+  async select() {}
+}
+
+test('probe: a select before the mount counts, and still needs TalkJS to report that conversation', async () => {
+  const win = fakeWindow();
+  install(win);
+  const owner = fakeOwner();
+  owner.session.createInbox = () => new QuietInbox();
+  win.StartersTalkJsSessionOwner = owner;
+  const { inbox } = await bootWithHeadStart(win);
+
+  assert.equal(win[PROBE_KEY].selectCalls, 1);
+  assert.equal(win[PROBE_KEY].selectRequestedId, CONVERSATION_ID);
+  assert.equal(win[PROBE_KEY].selectFailed, false);
+  assert.equal(selectionSettled(stateFrom(win)), false);
+  assert.equal(evaluateSelected('brand', stateFrom(win)).reason, 'inbox.select() ran but the inbox reported no selected conversation');
+
+  inbox.emit(CONVERSATION_ID);
+  assert.equal(selectionSettled(stateFrom(win)), true);
+  assert.equal(evaluateSelected('brand', stateFrom(win)).ok, true);
+
+  // Asking once more, as the page does when TalkJS stays silent, is one more call.
+  await inbox.select(CONVERSATION_ID);
+  assert.equal(win[PROBE_KEY].selectCalls, 2);
+  assert.equal(evaluateSelected('brand', stateFrom(win)).ok, true);
+});
+
+test('probe: a select before the mount that was refused, or named another conversation, fails', async () => {
+  const boot = async (select, id) => {
+    const win = fakeWindow();
+    install(win);
+    const owner = fakeOwner();
+    owner.session.createInbox = () => {
+      const inbox = new FakeInbox();
+      inbox.select = select;
+      return inbox;
+    };
+    win.StartersTalkJsSessionOwner = owner;
+    const session = await win.StartersTalkJsSessionOwner.openSession({});
+    const inbox = session.createInbox({});
+    await win.StartersTalkJsSessionOwner.authorizeConversation({ clientOwner: MESSAGES_CLIENT_OWNER, counterpartId: BRAND_ID });
+    try {
+      await inbox.select(id);
+    } catch (error) {
+      // The page logs it and mounts the inbox anyway.
+    }
+    await inbox.mount({ id: 'talkjs-container' });
+    inbox.emit(CONVERSATION_ID);
+    return evaluateSelected('starter', stateFrom(win)).reason;
+  };
+  assert.equal(await boot(async () => { throw new Error('select'); }, CONVERSATION_ID), 'inbox.select() rejected');
+  assert.equal(await boot(() => { throw new Error('select'); }, CONVERSATION_ID), 'inbox.select() rejected');
+  assert.equal(await boot(async () => {}, 'conv_other'), 'inbox.select() was not called with the authorized conversation');
+});
+
+test('probe: another inbox\'s select never counts for the page\'s own', async () => {
+  const win = fakeWindow();
+  install(win);
+  const owner = fakeOwner();
+  win.StartersTalkJsSessionOwner = owner;
+  const session = await win.StartersTalkJsSessionOwner.openSession({});
+  const other = session.createInbox({});
+  await other.select(CONVERSATION_ID);
+  const inbox = session.createInbox({});
+  await win.StartersTalkJsSessionOwner.authorizeConversation({ clientOwner: MESSAGES_CLIENT_OWNER, counterpartId: BRAND_ID });
+  await inbox.mount({ id: 'talkjs-container' });
+  inbox.emit(CONVERSATION_ID);
+  assert.equal(win[PROBE_KEY].selectCalls, 0);
+  assert.equal(evaluateSelected('starter', stateFrom(win)).reason, 'the page did not call inbox.select()');
+});
 
 test('probe: an auto-selected shared conversation without the deep-link select does not pass', async () => {
   const win = fakeWindow();
@@ -1888,7 +2037,7 @@ test('test card: the local adapter loads under a private key and sends exactly o
     requestId: sent.requestId,
     status: 'open',
     startUtc: input.startUtc,
-    closesUtc: new Date(Date.parse(input.startUtc) - 2 * 3600 * 1000).toISOString(),
+    closesUtc: new Date(Date.parse(input.startUtc) - 24 * 3600 * 1000).toISOString(),
     starterTz: Intl.DateTimeFormat().resolvedOptions().timeZone,
     brandTz: 'America/New_York',
     callTypes: 'free',
@@ -2205,6 +2354,21 @@ test('parseArgs: --seed-thursday-5pm is its own mode, by its exact flag only', (
   assert.throws(() => parseArgs(['--seed-thursday']), /unknown argument --seed-thursday/);
   assert.throws(() => parseArgs(['--seed-thursday-5pm', 'starter']), (error) => error.message === 'unknown argument');
   assert.equal(runTimeoutMs({ mode: 'seed-thursday-5pm' }), 9 * 60 * 1000);
+});
+
+test('parseArgs: --reseed goes only with --seed-thursday-5pm, by its exact flag, once', () => {
+  assert.deepEqual(parseArgs(['--seed-thursday-5pm', '--reseed']), { mode: 'seed-thursday-5pm', reseed: true });
+  assert.deepEqual(parseArgs(['--reseed', '--seed-thursday-5pm']), { mode: 'seed-thursday-5pm', reseed: true });
+  // Without it the seed is unchanged.
+  assert.equal('reseed' in parseArgs(['--seed-thursday-5pm']), false);
+  for (const argv of [['--reseed'], ['--read-time', '--reseed'], ['--send-test-card', '--reseed'], ['--local-code', '--send-suggested-request', '--reseed'], ['--call-request-row', '--reseed']]) {
+    assert.throws(() => parseArgs(argv), /--reseed only with --seed-thursday-5pm/, argv.join(' '));
+  }
+  assert.throws(() => parseArgs(['--seed-thursday-5pm', '--reseed', '--reseed']), /use --reseed once/);
+  for (const arg of ['--reseed=yes', '--re-seed', '--reseeds']) {
+    assert.throws(() => parseArgs(['--seed-thursday-5pm', arg]), /unknown argument/, arg);
+  }
+  assert.equal(runTimeoutMs(parseArgs(['--seed-thursday-5pm', '--reseed'])), 9 * 60 * 1000);
 });
 
 test('parseArgs: --expect-thursday-5pm only goes with --read-time', () => {
@@ -2533,8 +2697,79 @@ test('Thursday seed: nothing is read or sent off staging, in a frame, without th
   assert.equal(page.sends.length, 1);
 });
 
+test('Thursday seed read gives the page\'s timezone, never text or ids', async () => {
+  const store = seedConversation();
+  store.add(CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter);
+  const read = await seedPage(store, STARTER_ID).run(seedReadInput());
+  assert.equal(read.ok, true);
+  assert.deepEqual(Object.keys(read).sort(), ['found', 'ok', 'timeZone']);
+  assert.equal(read.timeZone, Intl.DateTimeFormat().resolvedOptions().timeZone);
+  for (const secret of [...BOTH_SEED_TEXTS, STARTER_ID, CONVERSATION_ID, 'msg_']) assert.equal(JSON.stringify(read).includes(secret), false, secret);
+});
+
+test('--reseed in the page: the earlier pair passes the guard up to guardAfter, a newer seed still refuses, one send per page', async () => {
+  const store = seedConversation();
+  const oldAsk = store.add(CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter);
+  const oldReply = store.add(CONVERSATION_ID, BRAND_ID, SEED_MESSAGES.brand);
+  const reseedInput = (role, guardAfter) => ({ ...seedSendInput(role), guardAfter });
+
+  // Without guardAfter the seed refuses as before.
+  const plainPage = seedPage(store, STARTER_ID);
+  assert.deepEqual(await plainPage.run(seedSendInput('starter')), { ok: false, reason: 'already_seeded' });
+  assert.deepEqual(plainPage.sends, []);
+  // A guardAfter that does not cover the whole earlier pair, or is not a
+  // usable time, refuses too.
+  for (const guardAfter of [oldAsk.createdAt, 0, -1, NaN, Infinity, String(oldReply.createdAt), null]) {
+    const page = seedPage(store, STARTER_ID);
+    assert.deepEqual(await page.run(reseedInput('starter', guardAfter)), { ok: false, reason: 'already_seeded' }, String(guardAfter));
+    assert.deepEqual(page.sends, [], String(guardAfter));
+    assert.equal(Object.prototype.hasOwnProperty.call(page.sandbox, SEED_SENT_KEY), false, String(guardAfter));
+  }
+  assert.equal(store.messages.length, 2);
+
+  // Up to the newest earlier seed message: the Starter asks again, once.
+  const starter = seedPage(store, STARTER_ID);
+  const asked = await starter.run(reseedInput('starter', oldReply.createdAt));
+  assert.deepEqual(evaluateSeedSent('starter', asked), pass(CHECKS.seedSent('starter')));
+  assert.deepEqual(plain(starter.sends), [{ text: SEED_MESSAGES.starter }]);
+  assert.equal((await starter.run(reseedInput('starter', oldReply.createdAt))).reason, 'already_sent');
+  assert.equal(store.messages.length, 3);
+
+  // The Brand answers the new question once.
+  const brand = seedPage(store, BRAND_ID);
+  const answered = await brand.run(reseedInput('brand', oldReply.createdAt));
+  assert.deepEqual(evaluateSeedSent('brand', answered), pass(CHECKS.seedSent('brand')));
+  assert.equal((await brand.run(reseedInput('brand', oldReply.createdAt))).reason, 'already_sent');
+  assert.equal(store.messages.length, 4);
+
+  // A second re-seed with the same cutoff finds the new pair and sends nothing.
+  for (const [memberId, role] of [[STARTER_ID, 'starter'], [BRAND_ID, 'brand']]) {
+    const again = seedPage(store, memberId);
+    assert.deepEqual(await again.run(reseedInput(role, oldReply.createdAt)), { ok: false, reason: 'already_seeded' }, role);
+    assert.deepEqual(again.sends, [], role);
+  }
+  assert.equal(store.messages.length, 4);
+
+  // The read sees the newest pair: the new question from the Starter, the
+  // new reply after it.
+  const read = await seedPage(store, STARTER_ID).run(seedReadInput([asked.messageId, answered.messageId]));
+  assert.deepEqual(evaluateThursdaySeedFound(read), pass(CHECKS.readTimeSeedFound));
+  assert.deepEqual(read.found.map((entry) => entry.count), [2, 2]);
+  assert.equal(seedSentAt(read), store.messages[1].createdAt);
+  assert.ok(seedSentAt(read) > oldReply.createdAt);
+
+  // A seed message with no time is never taken for the earlier pair.
+  const untimed = seedConversation();
+  untimed.add(CONVERSATION_ID, STARTER_ID, SEED_MESSAGES.starter);
+  const reply = untimed.add(CONVERSATION_ID, BRAND_ID, SEED_MESSAGES.brand);
+  delete reply.createdAt;
+  const untimedPage = seedPage(untimed, STARTER_ID);
+  assert.deepEqual(await untimedPage.run(reseedInput('starter', Date.parse('2027-01-01T00:00:00.000Z'))), { ok: false, reason: 'already_seeded' });
+  assert.deepEqual(untimedPage.sends, []);
+});
+
 test('main --seed-thursday-5pm and --read-time --expect-thursday-5pm stop at setup without sessions', async (t) => {
-  for (const argv of [['--seed-thursday-5pm'], ['--read-time', '--expect-thursday-5pm']]) {
+  for (const argv of [['--seed-thursday-5pm'], ['--seed-thursday-5pm', '--reseed'], ['--read-time', '--expect-thursday-5pm']]) {
     const sessionDir = await tempDir(t);
     const { code, lines } = await runMain(argv, { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
     assert.equal(code, EXIT_CODES.setup, argv.join(' '));
@@ -2589,13 +2824,14 @@ test('the watchdog gives the row check and the suggested send their extra time',
   assert.equal(runTimeoutMs({ mode: 'full', localCode: true }), 6 * 60 * 1000);
 });
 
-test('--local-code serves exactly the four Messages files at the jsDelivr @main folder, query or not', () => {
+test('--local-code serves exactly the five Messages files at the jsDelivr @main folder, query or not', () => {
   assert.equal(LOCAL_CODE_BASE, 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/');
-  assert.deepEqual([...LOCAL_CODE_FILES], ['messages.js', 'messages-calls.js', 'messages-call-request.js', 'call-request-adapter.js']);
+  assert.deepEqual([...LOCAL_CODE_FILES], ['messages.js', 'messages-calls.js', 'messages-call-request.js', 'call-request-adapter.js', 'call-request-card-actions.js']);
   assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages.js?v=1.59.732`), 'messages.js');
   assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages-calls.js`), 'messages-calls.js');
   assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}messages-call-request.js`), 'messages-call-request.js');
   assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}call-request-adapter.js`), 'call-request-adapter.js');
+  assert.equal(localCodeFileFor(`${LOCAL_CODE_BASE}call-request-card-actions.js?v=1`), 'call-request-card-actions.js');
   for (const url of [
     `${LOCAL_CODE_BASE}talkjs-auth-session.js`,
     `${LOCAL_CODE_BASE}messages.jsx`,
@@ -2621,15 +2857,18 @@ test('the local code check reads this checkout\'s four files and refuses anythin
   assert.equal(evaluateLocalCodeSources({ ...sources, 'messages.js': 'console.log(1)' }).reason, 'v3/messages.js does not look like that file');
 });
 
-test('the served check: the Starter gets all four local files, the Brand only the two Messages files', () => {
+test('the served check: the Starter gets all five local files, the Brand the Messages files, the adapter and the card buttons, never the row', () => {
   const all = Object.fromEntries(LOCAL_CODE_FILES.map((file) => [file, 1]));
   const starter = evaluateLocalCodeServed('starter', all);
   assert.equal(starter.ok, true);
   assert.equal(starter.detail, LOCAL_CODE_FILES.join(', '));
-  assert.equal(evaluateLocalCodeServed('starter', { 'messages.js': 1 }).reason, 'the page did not load messages-calls.js, messages-call-request.js, call-request-adapter.js from this checkout');
-  assert.equal(evaluateLocalCodeServed('brand', { 'messages.js': 1, 'messages-calls.js': 1 }).ok, true);
-  assert.equal(evaluateLocalCodeServed('brand', all).reason, 'the Brand\'s page loaded messages-call-request.js, call-request-adapter.js');
+  assert.equal(evaluateLocalCodeServed('starter', { 'messages.js': 1 }).reason, 'the page did not load messages-calls.js, messages-call-request.js, call-request-adapter.js, call-request-card-actions.js from this checkout');
+  const brandFiles = { 'messages.js': 1, 'messages-calls.js': 1, 'call-request-adapter.js': 1, 'call-request-card-actions.js': 1 };
+  assert.deepEqual(evaluateLocalCodeServed('brand', brandFiles), { ...pass(CHECKS.localCodeServed('brand')), detail: BRAND_LOCAL_FILES.join(', ') });
+  assert.equal(evaluateLocalCodeServed('brand', { 'messages.js': 1, 'messages-calls.js': 1 }).reason, 'the page did not load call-request-adapter.js, call-request-card-actions.js from this checkout');
+  assert.equal(evaluateLocalCodeServed('brand', all).reason, 'the Brand\'s page loaded messages-call-request.js');
   assert.equal(evaluateLocalCodeServed('brand', {}).ok, false);
+  assert.deepEqual([...STARTER_ONLY_FILES], ['messages-call-request.js']);
 });
 
 test('network records: the read-time conversation and the call request files', () => {
@@ -2943,6 +3182,9 @@ const AGREED = '2026-12-17T16:00:00.000Z';
 const OTHER_TIME = '2026-12-18T09:00:00.000Z';
 const ROW_NOW = Date.parse('2026-12-15T20:00:00.000Z');
 const minutes = (iso, delta) => new Date(Date.parse(iso) + delta * 60000).toISOString();
+// A call that started 40 minutes before ROW_NOW: over for a Free Call (30
+// minutes), still on for a Paid Call (60).
+const ENDED_FREE = minutes(new Date(ROW_NOW).toISOString(), -40);
 
 // A conversation as TalkJS lists it, newest first, built from steps in time
 // order: the seed question and reply, other chat messages, and call request
@@ -2965,7 +3207,7 @@ function rowConversation(steps) {
         plaintext: 'Call request',
         custom: step.broken ? { type: 'call_request', status: 'open' } : adapterModule.toCustomData({
           requestId: `req_${index + 1}`, status: step.status || 'open', startUtc: step.card, closesUtc,
-          starterTz: ROW_TZ, brandTz: ROW_TZ, callTypes: ['free'],
+          starterTz: ROW_TZ, brandTz: ROW_TZ, callTypes: ['free'], callType: step.callType,
         }),
       });
     }
@@ -2974,7 +3216,7 @@ function rowConversation(steps) {
 }
 
 // pageRowConversation in a stand-in Starter page over `list`.
-function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, adapter = adapterModule, allowed = true, clientOwners = [MESSAGES_CLIENT_OWNER] } = {}) {
+function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, adapter = adapterModule, allowed = true, clientOwners = [MESSAGES_CLIENT_OWNER], memberId = STARTER_ID, from = undefined } = {}) {
   const opened = [];
   const sandbox = {
     setTimeout,
@@ -2982,7 +3224,7 @@ function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, a
     Date: { now: () => ROW_NOW },
     location: { origin },
     Talk: {},
-    $memberstackDom: { getCurrentMember: async () => ({ data: { id: STARTER_ID } }) },
+    $memberstackDom: { getCurrentMember: async () => ({ data: { id: memberId } }) },
     StartersTalkJsSessionOwner: {
       debugSnapshot: () => ({ clientOwners }),
       openSession: async (options) => {
@@ -3005,18 +3247,20 @@ function rowConversationPage(list, { origin = STAGING_ORIGIN, inFrame = false, a
   vm.createContext(sandbox);
   const run = vm.runInContext(`(${pageRowConversation.toString()})`, sandbox);
   const input = { conversationId: CONVERSATION_ID, seedTexts: [SEED_MESSAGES.starter, SEED_MESSAGES.brand], timeoutMs: 1000 };
+  if (from !== undefined) input.from = from;
   return { opened, run: async () => plain(await run(STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, input)) };
 }
 
 // What the row itself shows for `list` with the agreed time as its
-// suggestion, using its own readMessages, openRequest and rowView. The
-// suggestion's message is the seed reply (the AI quotes it) or, failing a
-// quote match, the newest chat message.
+// suggestion, using its own readMessages, openRequest, bookedCall and rowView
+// (as its controller's viewFor does). The suggestion's message is the seed
+// reply (the AI quotes it) or, failing a quote match, the newest chat message.
 function rowOwnView(list, sourceAt) {
   const { cards } = rowModule.readMessages(list, STARTER_ID, adapterModule.parseCard);
   const open = rowModule.openRequest(cards, ROW_NOW, null, null);
+  const booked = rowModule.bookedCall(cards, ROW_NOW);
   const suggestion = { at: new Date(AGREED), sourceAt, status: 'agreed' };
-  return rowModule.rowView({ now: ROW_NOW, suggestion, dismissed: new Set(), open, starterTz: ROW_TZ });
+  return rowModule.rowView({ now: ROW_NOW, suggestion, dismissed: new Set(), open, booked, starterTz: ROW_TZ });
 }
 
 test('the expected row state: one state from the conversation\'s cards, agreeing with the row\'s own rules', async () => {
@@ -3032,6 +3276,10 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
     ['a card the adapter cannot read is skipped', ['ask', 'reply', { card: AGREED, broken: true }], 'suggest', 'no open request'],
     ['an older open request at another time', [{ card: OTHER_TIME }, 'ask', 'reply'], 'suggest', 'the open request is at another time, older than the agreed time'],
     ['the newest open request wins', ['ask', 'reply', { card: OTHER_TIME }, { card: AGREED }], 'sent', 'open request at the agreed time'],
+    // Figma G: a booked call that has not ended is the row's anchor when no request is open.
+    ['an older booked call at another time', [{ card: OTHER_TIME, status: 'booked' }, 'ask', 'reply'], 'suggest', 'the booked call is at another time, older than the agreed time'],
+    ['an open request comes before a booked call', ['ask', 'reply', { card: OTHER_TIME, status: 'booked' }, { card: AGREED }], 'sent', 'open request at the agreed time'],
+    ['a booked Free Call that has ended', ['ask', 'reply', { card: ENDED_FREE, status: 'booked', callType: 'free' }], 'suggest', 'no open request'],
   ];
   for (const [label, steps, state, detail] of cases) {
     const list = rowConversation(steps);
@@ -3056,6 +3304,11 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
     ['a newer chat message may settle another time', ['ask', 'reply', { card: AGREED }, { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the open request may settle another time'],
     ['an open request at another time is newer than the agreed time', ['ask', 'reply', { card: OTHER_TIME }], 'an open request at another time is newer than the agreed time'],
     ['an open request at another time between the seed messages', ['ask', { card: OTHER_TIME }, 'reply'], 'an open request at another time is newer than the agreed time'],
+    ['a booked call at the agreed time', ['ask', 'reply', { card: AGREED, status: 'booked' }], 'the Starter has a booked call at the agreed time'],
+    ['a booked call at the agreed time, an older open request at another time', [{ card: OTHER_TIME }, 'ask', 'reply', { card: AGREED, status: 'booked' }], 'the Starter has a booked call at the agreed time'],
+    ['a booked call at another time is newer than the agreed time', ['ask', 'reply', { card: OTHER_TIME, status: 'booked' }], 'a booked call at another time is newer than the agreed time'],
+    ['a newer chat message after a booked call', [{ card: OTHER_TIME, status: 'booked' }, 'ask', 'reply', { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the booked call may settle another time'],
+    ['a booked Paid Call started 40 minutes ago has not ended', ['ask', 'reply', { card: ENDED_FREE, status: 'booked', callType: 'paid' }], 'a booked call at another time is newer than the agreed time'],
   ];
   for (const [label, steps, reason] of undecided) {
     const read = await rowConversationPage(rowConversation(steps)).run();
@@ -3064,6 +3317,15 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
   // The row itself would show Request sent for the other time there.
   const otherNewer = rowConversation(['ask', 'reply', { card: OTHER_TIME }]);
   assert.deepEqual([rowOwnView(otherNewer, otherNewer[1].createdAt).mode, rowOwnView(otherNewer, otherNewer[1].createdAt).label], ['sent', rowLabel(OTHER_TIME, ROW_TZ)]);
+  // A booked call at the agreed time: the row shows the booked call (no check
+  // reads G), or the open request at another time, never the suggestion.
+  for (const list of [rowConversation(['ask', 'reply', { card: AGREED, status: 'booked' }]), rowConversation([{ card: OTHER_TIME }, 'ask', 'reply', { card: AGREED, status: 'booked' }])]) {
+    const seedTimes = list.filter((message) => [SEED_MESSAGES.starter, SEED_MESSAGES.brand].includes(message.plaintext)).map((message) => message.createdAt);
+    for (const sourceAt of seedTimes) assert.notEqual(rowOwnView(list, sourceAt).mode, 'suggest');
+  }
+  assert.equal(rowOwnView(rowConversation(['ask', 'reply', { card: AGREED, status: 'booked' }]), ROW_NOW).mode, 'booked');
+  // The checker's call lengths are the row's.
+  assert.deepEqual(BOOKED_CALL_MINUTES, rowModule.CALL_MINUTES);
 
   const read = await rowConversationPage(rowConversation(['ask', 'reply'])).run();
   assert.deepEqual(expectedRowState(read, null), { state: null, reason: 'no send time for the Starter\'s seed message' });
@@ -3072,6 +3334,150 @@ test('the expected row state: one state from the conversation\'s cards, agreeing
   assert.deepEqual(expectedRowState(null, AGREED), { state: null, reason: 'the conversation could not be read' });
   assert.deepEqual(expectedRowState({ ok: false, reason: 'not_allowed' }, AGREED), { state: null, reason: 'the conversation could not be read (not_allowed)' });
   assert.deepEqual(expectedRowState({ ok: false, reason: 'Thursday at 5pm' }, AGREED), { state: null, reason: 'the conversation could not be read (an unknown reason)' });
+});
+
+test('the expected row state after a re-seed: only the newest seed pair counts, as in the row', async () => {
+  const seedTimesOf = (list) => list.filter((message) => [SEED_MESSAGES.starter, SEED_MESSAGES.brand].includes(message.plaintext)).map((message) => message.createdAt);
+  // The earlier pair, an open request at another time, then the same pair again.
+  const reseeded = rowConversation(['ask', 'reply', { card: OTHER_TIME }, 'ask', 'reply']);
+  assert.deepEqual(expectedRowState(await rowConversationPage(reseeded).run(), AGREED),
+    { state: 'suggest', detail: 'the open request is at another time, older than the agreed time' });
+  // The row pins its suggestion to the newest message with the AI's quote: a
+  // message of the newest pair, both newer than the open request.
+  const [newReply, newAsk, oldReply, oldAsk] = seedTimesOf(reseeded);
+  for (const sourceAt of [newReply, newAsk]) assert.equal(rowOwnView(reseeded, sourceAt).mode, 'suggest');
+  // Pinned to the earlier pair it would show Request sent: why the earlier pair no longer counts.
+  for (const sourceAt of [oldReply, oldAsk]) assert.equal(rowOwnView(reseeded, sourceAt).mode, 'sent');
+
+  const undecided = [
+    // Half a re-seed (the Brand never answered): the newest pair straddles the card.
+    ['the Brand did not answer the new question', ['ask', 'reply', { card: OTHER_TIME }, 'ask'], 'an open request at another time is newer than the agreed time'],
+    // A chat message after the new pair, newer than the open request.
+    ['a newer chat message after the re-seed', ['ask', 'reply', { card: OTHER_TIME }, 'ask', 'reply', { chat: 'Actually, can we do Friday at 10?', from: 'brand' }], 'a chat message newer than the open request may settle another time'],
+  ];
+  for (const [label, steps, reason] of undecided) {
+    assert.deepEqual(expectedRowState(await rowConversationPage(rowConversation(steps)).run(), AGREED), { state: null, reason }, label);
+  }
+  // Request sent for the agreed time is unchanged by an earlier pair.
+  assert.deepEqual(expectedRowState(await rowConversationPage(rowConversation(['ask', 'reply', { card: OTHER_TIME }, 'ask', 'reply', { card: AGREED }])).run(), AGREED),
+    { state: 'sent', detail: 'open request at the agreed time' });
+});
+
+// --reseed (US-007, 2026-12-21): the staging conversation as it stands, in
+// the Starter's timezone. rowConversation's steps are 5 minutes apart from
+// 2026-12-15T18:05Z, so the earlier pair is a Tuesday evening in Dubai and its
+// Thursday 5pm is 2026-12-17T13:00Z.
+const RESEED_TZ = 'Asia/Dubai';
+const RESEED_PREVIOUS = '2026-12-17T13:00:00.000Z';
+const RESEED_NEXT = '2026-12-24T13:00:00.000Z';
+const RESEED_NOW = Date.parse('2026-12-21T16:30:00.000Z');
+// The Thu 17 Dec suggested send (closed for booking), the declined Fri 18 Dec
+// card, and an open card for Mon 21 Dec 19:00Z that closes at 17:00Z.
+const STAGING_CARDS = Object.freeze([{ card: RESEED_PREVIOUS }, { card: '2026-12-18T09:00:00.000Z', status: 'declined' }, { card: '2026-12-21T19:00:00.000Z' }]);
+
+function reseedSeedRead(list, timeZone = RESEED_TZ) {
+  const newest = (text) => list.filter((message) => message.plaintext === text).sort((a, b) => b.createdAt - a.createdAt);
+  const [asks, replies] = [newest(SEED_MESSAGES.starter), newest(SEED_MESSAGES.brand)];
+  const entry = (copies, fromMe) => ({ count: copies.length, fromMe: copies.length ? fromMe : false, createdAt: copies.length ? copies[0].createdAt : 0, idSeen: false });
+  return { ok: true, found: [entry(asks, true), entry(replies, false)], timeZone };
+}
+
+async function reseedCase(steps, now = RESEED_NOW, timeZone = RESEED_TZ) {
+  const list = rowConversation(steps);
+  const conversation = { ...await rowConversationPage(list).run(), now };
+  return { list, decision: decideReseed(reseedSeedRead(list, timeZone), conversation) };
+}
+
+test('decideReseed: refuses while the newest seed\'s Thursday 5pm is still ahead, and sends nothing', async () => {
+  assert.equal(comingThursday5pmUtc(rowConversation(['ask'])[0].createdAt, RESEED_TZ), RESEED_PREVIOUS);
+  const steps = ['ask', 'reply', ...STAGING_CARDS];
+  for (const now of [Date.parse('2026-12-16T12:00:00.000Z'), Date.parse(RESEED_PREVIOUS) - 1]) {
+    const { decision } = await reseedCase(steps, now);
+    assert.deepEqual(decision, fail(CHECKS.reseedAllowed, 'not sent: the newest seed\'s Thursday 5pm is still ahead'), new Date(now).toISOString());
+  }
+  // After a re-seed on Monday 21 Dec, its own Thursday (24 Dec) is ahead, so
+  // a second re-seed refuses: the newest pair counts, not the earlier one.
+  const ahead = decideReseed(
+    { ok: true, timeZone: RESEED_TZ, found: [{ count: 2, fromMe: true, createdAt: RESEED_NOW, idSeen: false }, { count: 2, fromMe: false, createdAt: RESEED_NOW + 60000, idSeen: false }] },
+    { ...await rowConversationPage(rowConversation(['ask', 'reply'])).run(), now: RESEED_NOW + 120000 },
+  );
+  assert.deepEqual(ahead, fail(CHECKS.reseedAllowed, 'not sent: the newest seed\'s Thursday 5pm is still ahead'));
+});
+
+test('decideReseed: allows one re-seed once the Thursday has passed and the row would suggest the next one', async () => {
+  const steps = ['ask', 'reply', ...STAGING_CARDS];
+  // Monday afternoon: the Mon 21 Dec card is still open, older than a fresh pair.
+  const open = await reseedCase(steps);
+  assert.deepEqual(open.decision, {
+    ...pass(CHECKS.reseedAllowed),
+    detail: 'the open request is at another time, older than the agreed time',
+    after: open.list.find((message) => message.plaintext === SEED_MESSAGES.brand).createdAt,
+  });
+  assert.equal(formatLine(open.decision), `PASS ${CHECKS.reseedAllowed} (the open request is at another time, older than the agreed time)`);
+  // After that card closes for booking: nothing open.
+  const closed = await reseedCase(steps, Date.parse('2026-12-21T17:30:00.000Z'));
+  assert.equal(closed.decision.ok, true);
+  assert.equal(closed.decision.detail, 'no open request');
+  // `after` is the newest earlier seed message, whichever text it is.
+  assert.equal(closed.decision.after, Math.max(...closed.list.filter((message) => BOTH_SEED_TEXTS.includes(message.plaintext)).map((message) => message.createdAt)));
+
+  // After the re-seed lands, the checker's next target and state are the
+  // ones decideReseed predicted, and the row agrees.
+  const now = RESEED_NOW;
+  const list = rowConversation(steps);
+  const fresh = [
+    { id: 'msg_new_ask', type: 'UserMessage', sender: { id: STARTER_ID }, plaintext: SEED_MESSAGES.starter, createdAt: now + 1000, custom: {} },
+    { id: 'msg_new_reply', type: 'UserMessage', sender: { id: BRAND_ID }, plaintext: SEED_MESSAGES.brand, createdAt: now + 2000, custom: {} },
+  ];
+  const after = [fresh[1], fresh[0], ...list];
+  const read = reseedSeedRead(after);
+  assert.deepEqual(evaluateThursdaySeedFound(read), pass(CHECKS.readTimeSeedFound));
+  assert.equal(comingThursday5pmUtc(seedSentAt(read), RESEED_TZ), RESEED_NEXT);
+  assert.deepEqual(expectedRowState({ ...await rowConversationPage(after).run(), now: now + 3000 }, RESEED_NEXT),
+    { state: 'suggest', detail: 'the open request is at another time, older than the agreed time' });
+  const { cards } = rowModule.readMessages(after, STARTER_ID, adapterModule.parseCard);
+  const view = rowModule.rowView({
+    now: now + 3000,
+    suggestion: { at: new Date(RESEED_NEXT), sourceAt: fresh[1].createdAt, status: 'agreed' },
+    dismissed: new Set(),
+    open: rowModule.openRequest(cards, now + 3000, null, null),
+    booked: rowModule.bookedCall(cards, now + 3000),
+    starterTz: RESEED_TZ,
+  });
+  assert.equal(view.mode, 'suggest');
+  assert.equal(view.startUtc, RESEED_NEXT);
+});
+
+test('decideReseed: refuses when the row would not suggest the next Thursday, or the inputs are missing', async () => {
+  const cases = [
+    // An open request already at the next Thursday 5pm: Request sent, no suggestion to send.
+    [['ask', 'reply', { card: RESEED_NEXT }], 'the Starter already has an open request at the next Thursday 5pm, so the row would show Request sent'],
+    // A booked call at the next Thursday 5pm.
+    [['ask', 'reply', { card: RESEED_NEXT, status: 'booked' }], 'the row check could not decide after a re-seed: the Starter has a booked call at the agreed time'],
+    // A chat message after the open Mon 21 Dec card and before a fresh pair.
+    [['ask', 'reply', ...STAGING_CARDS, { chat: 'Can we move it?', from: 'brand' }], 'the row check could not decide after a re-seed: a chat message newer than the open request may settle another time'],
+    // No earlier pair at all, or the reply is missing.
+    [[...STAGING_CARDS], 'no earlier seed pair to follow (the Starter\'s message: the message is not in the conversation)'],
+    [['ask', ...STAGING_CARDS], 'no earlier seed pair to follow (the Brand\'s reply: the message is not in the conversation)'],
+  ];
+  for (const [steps, reason] of cases) {
+    const { decision } = await reseedCase(steps);
+    assert.deepEqual(decision, fail(CHECKS.reseedAllowed, `not sent: ${reason}`), reason);
+  }
+  const { decision: badZone } = await reseedCase(['ask', 'reply'], RESEED_NOW, 'Mars/Olympus');
+  assert.equal(badZone.reason, 'not sent: the page timezone is unknown');
+  const { decision: noZone } = await reseedCase(['ask', 'reply'], RESEED_NOW, '');
+  assert.equal(noZone.reason, 'not sent: the page did not give the seed\'s send time and timezone');
+  const list = rowConversation(['ask', 'reply']);
+  const seedRead = reseedSeedRead(list);
+  const conversation = await rowConversationPage(list).run();
+  assert.equal(decideReseed(seedRead, { ...conversation, now: 0 }).reason, 'not sent: the page clock was not read');
+  assert.equal(decideReseed(seedRead, null).reason, 'not sent: the conversation could not be read (an unknown reason)');
+  assert.equal(decideReseed(seedRead, { ok: false, reason: 'adapter_missing' }).reason, 'not sent: the conversation could not be read (adapter_missing)');
+  assert.equal(decideReseed(null, { ...conversation, now: RESEED_NOW }).reason, 'not sent: no earlier seed pair to follow (the Starter\'s message: the page returned nothing)');
+  assert.equal(decideReseed({ ok: false, reason: 'no_session' }, { ...conversation, now: RESEED_NOW }).reason, 'not sent: no earlier seed pair to follow (the Starter\'s message: the page answered no_session)');
+  // A refusal carries no `after`, so the page guard is never loosened.
+  for (const [steps, reason] of cases) assert.equal('after' in (await reseedCase(steps)).decision, false, reason);
 });
 
 test('pageRowConversation reads only on staging, in the top frame, with the page\'s adapter and session', async () => {
@@ -3085,7 +3491,7 @@ test('pageRowConversation reads only on staging, in the top frame, with the page
   assert.deepEqual(read, {
     ok: true,
     now: ROW_NOW,
-    cards: [{ status: 'open', startUtc: AGREED, closesUtc: minutes(AGREED, -120), createdAt: list[0].createdAt }],
+    cards: [{ status: 'open', startUtc: AGREED, closesUtc: minutes(AGREED, -120), callType: '', createdAt: list[0].createdAt }],
     chat: [{ createdAt: list[1].createdAt, seed: true }, { createdAt: list[2].createdAt, seed: true }],
   });
 });
@@ -3124,6 +3530,14 @@ test('expected Request sent for: exactly the agreed time, on the surface and in 
   ];
   for (const [visible, value, reason] of cases) assert.deepEqual(evaluateRowSent(visible, value, label), { ...fail(CHECKS.rowSentShows, reason), ...slot }, reason);
   assert.equal(evaluateRowSent(shown, sentRow, '').reason, 'not run: no send time for the Starter\'s seed message');
+
+  // The Figma row (US-004 restyle): "Request sent" over the time.
+  const figma = { mode: 'sent', text: `Request sent${label}ChangeCancel`, controls: ['change', 'cancel'] };
+  assert.equal(rowShowsSent(figma, label), true);
+  assert.equal(rowShowsSent({ ...figma, text: 'Request sentFri, 18 Dec · 10:00 AMChangeCancel' }, label), false);
+  assert.deepEqual(evaluateRowSent(figma, sentRow, label), { ...pass(CHECKS.rowSentShows), ...slot });
+  assert.deepEqual(evaluateSuggestedShows(figma, label), pass(CHECKS.suggestedShows));
+  assert.equal(evaluateRowSent({ ...figma, text: 'Request sentFri, 18 Dec · 10:00 AMChangeCancel' }, sentRow, label).reason, 'the row shows Request sent for another time');
 });
 
 test('expected Request sent for: Change and Cancel offered, nothing of a suggestion, never a suggestion this load', () => {
@@ -3152,7 +3566,7 @@ test('expected Request sent for: Change and Cancel offered, nothing of a suggest
 });
 
 test('main --call-request-row, --send-suggested-request and --local-code stop at setup without sessions', async (t) => {
-  for (const argv of [['--call-request-row'], ['--send-suggested-request'], ['--local-code', '--call-request-row'], ['--local-code']]) {
+  for (const argv of [['--call-request-row'], ['--send-suggested-request'], ['--local-code', '--call-request-row'], ['--local-code'], ['--card-buttons'], ['--local-code', '--card-buttons']]) {
     const sessionDir = await tempDir(t);
     const { code, lines } = await runMain(argv, { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
     assert.equal(code, EXIT_CODES.setup, argv.join(' '));
@@ -3167,4 +3581,1013 @@ test('main --call-request-row, --send-suggested-request and --local-code stop at
     assert.deepEqual(lines, expected, argv.join(' '));
     assert.deepEqual(await readdir(sessionDir), []);
   }
+});
+
+// --- Call request card (--theme, --screenshot), US-005 ------------------------
+
+test('parseArgs: --theme goes with --local-code only, once, and takes a theme name', () => {
+  assert.deepEqual(parseArgs(['--local-code', '--theme', 'the-starters-3-0-qa']), { mode: 'full', localCode: true, theme: 'the-starters-3-0-qa' });
+  assert.deepEqual(parseArgs(['--theme=the-starters-3-0-qa', '--local-code', '--call-request-row']), { mode: 'call-request-row', localCode: true, theme: 'the-starters-3-0-qa' });
+  assert.deepEqual(parseArgs(['--local-code', '--send-suggested-request', '--theme', 'the-starters-3-0-qa']), { mode: 'send-suggested-request', localCode: true, theme: 'the-starters-3-0-qa' });
+  assert.throws(() => parseArgs(['--theme', 'the-starters-3-0-qa']), /use --theme only with --local-code/);
+  assert.throws(() => parseArgs(['--local-code', '--theme']), /--theme needs a value/);
+  assert.throws(() => parseArgs(['--local-code', '--theme', '--call-request-row']), /--theme needs a value/);
+  assert.throws(() => parseArgs(['--local-code', '--theme=']), /--theme needs a value/);
+  assert.throws(() => parseArgs(['--local-code', '--theme', 'a', '--theme', 'b']), /use --theme once/);
+  // Never echoed, and nothing but a plain theme name gets into served code.
+  for (const bad of ["x'; alert(1); '", 'The-Starters', 'a b', '../x', 'x'.repeat(64)]) {
+    assert.throws(() => parseArgs(['--local-code', '--theme', bad]), (error) => error.message === '--theme takes a TalkJS theme name, for example the-starters-3-0-qa', bad);
+  }
+});
+
+test('parseArgs: --screenshot goes with the full check, the row check and the card buttons only, once', () => {
+  assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots' });
+  assert.deepEqual(parseArgs(['--local-code', '--theme', 'the-starters-3-0-qa', '--screenshot=~/shots']), { mode: 'full', localCode: true, theme: 'the-starters-3-0-qa', screenshotDir: '~/shots' });
+  assert.deepEqual(parseArgs(['--call-request-row', '--screenshot', '/tmp/shots']), { mode: 'call-request-row', screenshotDir: '/tmp/shots' });
+  assert.deepEqual(parseArgs(['--local-code', '--card-buttons', '--screenshot', '/tmp/shots']), { mode: 'card-buttons', localCode: true, screenshotDir: '/tmp/shots' });
+  for (const other of ['--send-test-card', '--seed-thursday-5pm', '--send-suggested-request', '--read-time', '--smoke', '--canary-only']) {
+    assert.throws(() => parseArgs([other, '--screenshot', '/tmp/shots']), /use --screenshot only with the full check, --call-request-row or --card-buttons/, other);
+  }
+  assert.throws(() => parseArgs(['--screenshot']), /--screenshot needs a value/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot', '/b']), /use --screenshot once/);
+  // The plain run is unchanged.
+  assert.deepEqual(parseArgs([]), { mode: 'full' });
+  assert.deepEqual(parseArgs(['--local-code']), { mode: 'full', localCode: true });
+});
+
+test('--theme swaps exactly the one TALKJS_THEME line of this checkout\'s messages.js, in the served copy only', () => {
+  const path = join(LOCAL_CODE_DIR, 'messages.js');
+  const source = readFileSync(path, 'utf8');
+  assert.equal(source.split(MESSAGES_THEME_LINE).length, 2, 'v3/messages.js holds exactly one theme line');
+  const swapped = withThemeName(source, 'the-starters-3-0-qa');
+  assert.equal(swapped.split("const TALKJS_THEME = 'the-starters-3-0-qa'").length, 2);
+  assert.equal(swapped.includes(MESSAGES_THEME_LINE), false);
+  assert.equal(swapped.length, source.length + '-qa'.length);
+  assert.equal(swapped.replace("const TALKJS_THEME = 'the-starters-3-0-qa'", MESSAGES_THEME_LINE), source);
+  assert.equal(readFileSync(path, 'utf8'), source, 'the checkout is unchanged');
+  assert.deepEqual(evaluateLocalCodeTheme('the-starters-3-0-qa', swapped), pass(CHECKS.localCodeTheme('the-starters-3-0-qa')));
+
+  // No line, two lines, or a bad name: no swap, and setup fails.
+  assert.equal(withThemeName('console.log(1)', 'the-starters-3-0-qa'), null);
+  assert.equal(withThemeName(`${MESSAGES_THEME_LINE}\n${MESSAGES_THEME_LINE}`, 'the-starters-3-0-qa'), null);
+  assert.equal(withThemeName(source, "x'+alert(1)+'"), null);
+  assert.equal(withThemeName(null, 'the-starters-3-0-qa'), null);
+  assert.deepEqual(evaluateLocalCodeTheme('the-starters-3-0-qa', null), fail(CHECKS.localCodeTheme('the-starters-3-0-qa'), 'v3/messages.js does not hold exactly one TALKJS_THEME line to swap', { setup: true }));
+});
+
+test('--screenshot names files by role and UTC time, and prints the file name only', () => {
+  const when = new Date('2026-12-16T10:15:07.123Z');
+  assert.equal(screenshotFileName('starter', when), 'starter-chat.20261216-101507.png');
+  assert.equal(screenshotFileName('brand', when), 'brand-chat.20261216-101507.png');
+  assert.throws(() => screenshotFileName('admin', when), /unknown role/);
+  // --card-buttons names the moment: a note or the Decline dialog on the Brand's pane.
+  assert.deepEqual([...SCREENSHOT_MOMENTS], ['chat', 'not-open-note', 'book-note', 'book-checking', 'decline-confirm', 'decline-note']);
+  assert.equal(screenshotFileName('brand', when, 'decline-confirm'), 'brand-decline-confirm.20261216-101507.png');
+  assert.equal(screenshotFileName('brand', when, 'chat'), screenshotFileName('brand', when));
+  assert.throws(() => screenshotFileName('brand', when, '../x'), /unknown screenshot moment/);
+  assert.deepEqual(evaluateMomentScreenshot('decline-confirm', { file: 'brand-decline-confirm.20261216-101507.png' }), { ...pass('brand: screenshot of the decline confirm saved'), detail: 'brand-decline-confirm.20261216-101507.png' });
+  assert.deepEqual(evaluateMomentScreenshot('book-note', { reason: 'Chrome returned no image' }), fail('brand: screenshot of the book note saved', 'Chrome returned no image'));
+  assert.equal(formatLine(evaluateMomentScreenshot('not-open-note', { file: screenshotFileName('brand', when, 'not-open-note') })).includes('[token]'), false);
+  const saved = evaluateScreenshot('brand', { file: 'brand-chat.20261216-101507.png' });
+  assert.deepEqual(saved, { ...pass(CHECKS.screenshot('brand')), detail: 'brand-chat.20261216-101507.png' });
+  // The name survives the output redaction as it is.
+  assert.equal(formatLine(saved), 'PASS brand: chat pane screenshot saved (brand-chat.20261216-101507.png)');
+  assert.equal(formatLine(evaluateScreenshot('starter', { reason: 'the chat pane was not found on the page' })), 'FAIL starter: chat pane screenshot saved: the chat pane was not found on the page');
+  assert.equal(evaluateScreenshot('starter', null).reason, 'no screenshot was taken');
+});
+
+test('--screenshot clips to the chat pane box, and refuses an empty or missing one', () => {
+  assert.deepEqual(screenshotClip({ x: 0, y: 84.5, width: 1279.6, height: 815.2 }), { x: 0, y: 84, width: 1280, height: 816, scale: 1 });
+  for (const box of [null, undefined, {}, { x: 0, y: 0, width: 0, height: 500 }, { x: 0, y: 0, width: 500, height: 0.5 }, { x: -1, y: 0, width: 5, height: 5 }, { x: 0, y: 0, width: NaN, height: 5 }, 'box']) {
+    assert.equal(screenshotClip(box), null, JSON.stringify(box));
+  }
+});
+
+test('--screenshot refuses a folder inside a git work tree without printing it, and expands ~', async (t) => {
+  const outside = await tempDir(t);
+  const ok = checkScreenshotDir(join(outside, 'shots'));
+  assert.deepEqual(ok.result, pass(CHECKS.screenshotDir));
+  assert.equal(ok.dir, join(outside, 'shots'));
+  assert.equal(checkScreenshotDir('~/x', { home: outside }).dir, join(outside, 'x'));
+  assert.equal(checkScreenshotDir('shots', { cwd: outside }).dir, join(outside, 'shots'));
+
+  const insideGit = checkScreenshotDir(join(LOCAL_CODE_DIR, 'shots'));
+  assert.deepEqual(insideGit.result, fail(CHECKS.screenshotDir, 'the folder is inside a git work tree; pick one outside git', { setup: true }));
+  assert.equal(formatLine(insideGit.result).includes(LOCAL_CODE_DIR), false);
+  assert.equal(checkScreenshotDir('  ').result.reason, 'no folder given');
+});
+
+test('the chat pane box is read from the staging top frame only', () => {
+  const run = (origin, isTop, pane) => {
+    const window = { location: { origin }, scrollX: 0, scrollY: 40 };
+    window.top = isTop ? window : {};
+    const document = { querySelector: (selector) => (selector === '#talkjs-container' ? pane : null) };
+    return vm.runInNewContext(`(${pageChatPaneBox.toString()})(origin, '#talkjs-container')`, { window, document, origin: 'https://the-starters-3-0.webflow.io' });
+  };
+  const pane = { getBoundingClientRect: () => ({ left: 300, top: 84, width: 980, height: 816 }) };
+  // Copied out of the vm realm, as CDP's returnByValue would.
+  assert.deepEqual({ ...run('https://the-starters-3-0.webflow.io', true, pane) }, { x: 300, y: 124, width: 980, height: 816 });
+  assert.equal(run('https://evil.example', true, pane), null);
+  assert.equal(run('https://the-starters-3-0.webflow.io', false, pane), null);
+  assert.equal(run('https://the-starters-3-0.webflow.io', true, null), null);
+});
+
+test('main --local-code --theme --screenshot checks both at setup and stops there without sessions', async (t) => {
+  const sessionDir = await tempDir(t);
+  const shots = join(await tempDir(t), 'shots');
+  const { code, lines } = await runMain(['--local-code', '--theme', 'the-starters-3-0-qa', '--screenshot', shots], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.deepEqual(lines, [
+    'PASS setup: session folder',
+    'FAIL setup: starter session: not signed in yet (run --sign-in starter)',
+    'FAIL setup: brand session: not signed in yet (run --sign-in brand)',
+    'FAIL setup: Chrome found: CHROME_PATH does not point to an executable Chrome',
+    'PASS setup: local code files',
+    'PASS setup: served messages.js uses theme the-starters-3-0-qa',
+    'PASS setup: screenshot folder',
+    'SUMMARY 4 passed, 3 failed',
+  ]);
+  // Nothing is made before the run gets that far, and no path is printed.
+  assert.equal(existsSync(shots), false);
+  assert.equal(lines.some((line) => line.includes(shots)), false);
+
+  const inGit = await runMain(['--screenshot', join(LOCAL_CODE_DIR, 'shots')], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(inGit.code, EXIT_CODES.setup);
+  assert.ok(inGit.lines.includes('FAIL setup: screenshot folder: the folder is inside a git work tree; pick one outside git'));
+  assert.equal(existsSync(join(LOCAL_CODE_DIR, 'shots')), false);
+});
+
+test('parseArgs: --screenshot-height goes with --screenshot only, once, a whole number from 600 to 2400', () => {
+  assert.deepEqual(SCREENSHOT_HEIGHT_RANGE, { min: 600, max: 2400 });
+  assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots', '--screenshot-height', '1400']), { mode: 'full', screenshotDir: '/tmp/shots', screenshotHeight: 1400 });
+  assert.deepEqual(parseArgs(['--local-code', '--call-request-row', '--screenshot=/tmp/shots', '--screenshot-height=600']), { mode: 'call-request-row', localCode: true, screenshotDir: '/tmp/shots', screenshotHeight: 600 });
+  assert.deepEqual(parseArgs(['--screenshot-height', '2400', '--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots', screenshotHeight: 2400 });
+  // Absent: exactly the old result, so the old 1280 x 900 capture.
+  assert.deepEqual(parseArgs(['--screenshot', '/tmp/shots']), { mode: 'full', screenshotDir: '/tmp/shots' });
+
+  assert.throws(() => parseArgs(['--screenshot-height', '1400']), /use --screenshot-height only with --screenshot/);
+  assert.throws(() => parseArgs(['--local-code', '--screenshot-height', '1400']), /use --screenshot-height only with --screenshot/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', '1400', '--screenshot-height', '1500']), /use --screenshot-height once/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height']), /--screenshot-height needs a value/);
+  assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', '-900']), /--screenshot-height needs a value/);
+  const range = '--screenshot-height takes a whole number of pixels from 600 to 2400';
+  for (const bad of ['599', '2401', '0', '1400.5', '1e3', '1400px', ' 1400', 'tall', '00000600000']) {
+    assert.throws(() => parseArgs(['--screenshot', '/a', '--screenshot-height', bad]), (error) => error.message === range, bad);
+  }
+  // A height never selects a sending mode, and the send modes still refuse --screenshot.
+  assert.throws(() => parseArgs(['--send-suggested-request', '--screenshot', '/a', '--screenshot-height', '1400']), /use --screenshot only with/);
+});
+
+test('--screenshot-height sets the tab height; without it the tab stays 1280 x 900', () => {
+  assert.deepEqual(screenshotViewport(), { width: 1280, height: 900 });
+  assert.deepEqual(screenshotViewport(null), { width: 1280, height: 900 });
+  assert.deepEqual(screenshotViewport(1400), { width: 1280, height: 1400 });
+});
+
+test('--screenshot-height stretches the fixed-height chat pane to the bottom of the tab, in the staging top frame only', () => {
+  // The Messages page sizes #talkjs-container at a fixed 45rem (720 px), so a
+  // taller tab alone gives TalkJS no more room; the checker sets its height.
+  const run = ({ origin = 'https://the-starters-3-0.webflow.io', isTop = true, top = 96, height = 720, viewport = 1400, missing = false } = {}) => {
+    const set = {};
+    let scrolledTo = null;
+    const pane = {
+      style: { setProperty: (name, value, priority) => { set[name] = [value, priority]; } },
+      getBoundingClientRect: () => ({ left: 0, top, width: 1280, height: set.height ? Number.parseInt(set.height[0], 10) : height }),
+    };
+    const window = { location: { origin }, scrollX: 0, scrollY: 0, scrollTo: (x, y) => { scrolledTo = [x, y]; } };
+    window.top = isTop ? window : {};
+    const document = { querySelector: (selector) => (selector === '#talkjs-container' && !missing ? pane : null) };
+    const result = vm.runInNewContext(`(${pageStretchChatPane.toString()})(origin, '#talkjs-container', viewport)`, { window, document, origin: 'https://the-starters-3-0.webflow.io', viewport });
+    return { result, set, scrolledTo };
+  };
+  const stretched = run();
+  assert.equal(stretched.result, 1304);
+  assert.deepEqual(stretched.set.height, ['1304px', 'important']);
+  assert.deepEqual(stretched.scrolledTo, [0, 0]);
+  // Never shorter than it already is.
+  assert.equal(run({ viewport: 700 }).result, 720);
+  // Refused off staging, in a frame, with no pane, or with no height.
+  for (const options of [{ origin: 'https://evil.example' }, { isTop: false }, { missing: true }, { viewport: 0 }]) {
+    const refused = run(options);
+    assert.equal(refused.result, null, JSON.stringify(options));
+    assert.deepEqual(refused.set, {});
+  }
+});
+
+test('the screenshot line names the stretched pane height only when the pane was stretched', () => {
+  assert.equal(formatLine(evaluateScreenshot('brand', { file: 'brand-chat.20261218-101507.png', paneHeight: 1304 })), 'PASS brand: chat pane screenshot saved (brand-chat.20261218-101507.png, pane 1304 px)');
+  assert.equal(formatLine(evaluateScreenshot('brand', { file: 'brand-chat.20261218-101507.png' })), 'PASS brand: chat pane screenshot saved (brand-chat.20261218-101507.png)');
+});
+
+test('main --screenshot --screenshot-height checks the folder at setup and stops there without sessions', async (t) => {
+  const sessionDir = await tempDir(t);
+  const shots = join(await tempDir(t), 'shots');
+  const { code, lines } = await runMain(['--screenshot', shots, '--screenshot-height', '1400'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(code, EXIT_CODES.setup);
+  assert.ok(lines.includes('PASS setup: screenshot folder'));
+  assert.equal(existsSync(shots), false);
+  const bad = await runMain(['--screenshot', shots, '--screenshot-height', '5000'], { [SESSION_DIR_ENV]: sessionDir, CHROME_PATH: NO_CHROME });
+  assert.equal(bad.code, EXIT_CODES.setup);
+  assert.equal(bad.lines[0], 'FAIL arguments: --screenshot-height takes a whole number of pixels from 600 to 2400');
+});
+
+// --- Card buttons (--card-buttons), US-006 -----------------------------------
+
+test('parseArgs: --card-buttons is its own mode, by exact flag only, with --local-code and --theme', () => {
+  assert.deepEqual(parseArgs(['--card-buttons']), { mode: 'card-buttons' });
+  assert.deepEqual(parseArgs(['--local-code', '--card-buttons']), { mode: 'card-buttons', localCode: true });
+  assert.deepEqual(parseArgs(['--card-buttons', '--local-code', '--theme', 'the-starters-3-0-qa']), { mode: 'card-buttons', localCode: true, theme: 'the-starters-3-0-qa' });
+  for (const other of ['--call-request-row', '--send-suggested-request', '--send-test-card', '--seed-thursday-5pm', '--read-time', '--smoke', '--canary-only', '--sign-in', '--forget-sessions']) {
+    assert.throws(() => parseArgs(['--card-buttons', other]), /use only one of .*--card-buttons/, other);
+  }
+  assert.throws(() => parseArgs(['--card-buttons=yes']), (error) => error.message === 'unknown argument');
+  assert.throws(() => parseArgs(['--card-button']), /unknown argument --card-button$/);
+  // It never selects a mode that sends.
+  for (const sending of ['send-test-card', 'seed-thursday-5pm', 'send-suggested-request']) {
+    assert.notEqual(parseArgs(['--card-buttons']).mode, sending);
+    assert.notEqual(parseArgs(['--local-code', '--card-buttons']).mode, sending);
+  }
+});
+
+test('the watchdog gives --card-buttons two extra minutes', () => {
+  assert.equal(runTimeoutMs({ mode: 'card-buttons' }), 8 * 60 * 1000);
+  assert.equal(runTimeoutMs({ mode: 'card-buttons', localCode: true }), 8 * 60 * 1000);
+});
+
+// A DevTools DOM tree (DOM.getDocument, depth -1, pierce true): message rows
+// with cards inside, behind a shadow root and in a nested frame document,
+// and nodes that only look alike.
+let nextNodeId = 1;
+const el = (name, className, children = [], extra = {}) => ({
+  nodeId: nextNodeId++, nodeType: 1, nodeName: name.toUpperCase(),
+  attributes: className === null ? [] : ['data-x', '1', 'class', className], children, ...extra,
+});
+const text = () => ({ nodeId: nextNodeId++, nodeType: 3, nodeName: '#text', nodeValue: 'Book this call' });
+const shadow = (children, type = 'closed') => ({ nodeId: nextNodeId++, nodeType: 11, nodeName: '#document-fragment', shadowRootType: type, children });
+const cardNode = (buttons) => el('div', 'call-card dead', [
+  el('span', 'call-lab', [text()]),
+  ...(buttons ? [el('div', 'call-actions', [el('button', 'call-book', [text()]), el('button', 'call-decline', [text()])])] : []),
+]);
+const row = (child) => el('div', 'message-row by-other', [el('div', 'bubble', [child])]);
+
+test('cardsInDomTree finds the cards and their two buttons in document order, with TalkJS\'s scoped classes, through shadow roots and frames', () => {
+  const first = cardNode(true);
+  const second = cardNode(false);
+  const third = cardNode(true);
+  const root = { nodeId: nextNodeId++, nodeType: 9, nodeName: '#document', children: [el('html', null, [el('body', null, [
+    el('t-chat', null, [], { shadowRoots: [shadow([row(first), row(el('p', 'text', [text()])), row(second)])] }),
+    el('iframe', null, [], { contentDocument: { nodeId: nextNodeId++, nodeType: 9, nodeName: '#document', children: [el('div', null, [row(third)])] } }),
+    // Look-alikes: a class that merely contains the word, a non-button with
+    // the button's class, and a button outside any card.
+    el('div', 'call-card-wrapper', [el('a', 'call-book', [text()])]),
+    el('button', 'call-book', [text()]),
+  ])])] };
+  const found = cardsInDomTree(root);
+  assert.equal(found.rows, 4);
+  assert.deepEqual(found.cards.map((card) => card.nodeId), [first.nodeId, second.nodeId, third.nodeId]);
+  assert.deepEqual(found.cards.map((card) => [Boolean(card.book), Boolean(card.decline)]), [[true, true], [false, false], [true, true]]);
+  // The button node ids are the card's own buttons.
+  const actions = first.children[1];
+  assert.deepEqual([found.cards[0].book, found.cards[0].decline], [actions.children[0].nodeId, actions.children[1].nodeId]);
+  // Open shadow roots too, and a button inside its own shadow root.
+  const inner = el('div', 'call-card', [el('x-btn', null, [], { shadowRoots: [shadow([el('button', 'x call-book', [])], 'open')] })]);
+  const openTree = el('div', null, [], { shadowRoots: [shadow([inner], 'open')] });
+  assert.deepEqual(cardsInDomTree(openTree).cards.map((card) => [card.nodeId, Boolean(card.book), Boolean(card.decline)]), [[inner.nodeId, true, false]]);
+  // As TalkJS draws them: classes scoped by component (UserMessage__call-card).
+  const scoped = el('div', 'UserMessage__call-card UserMessage__dead', [el('div', 'UserMessage__call-actions', [
+    el('button', 'UserMessage__call-book', [text()]), el('button', 'UserMessage__call-decline', [text()]),
+  ])]);
+  const scopedTree = el('div', 'UserMessage__message-row UserMessage__by-other', [scoped, el('div', 'UserMessage__call-card-x'), el('div', 'call-cardholder')]);
+  const fromTalkJs = cardsInDomTree(scopedTree);
+  assert.equal(fromTalkJs.rows, 1);
+  assert.deepEqual(fromTalkJs.cards.map((card) => [card.nodeId, card.book, card.decline]), [[scoped.nodeId, scoped.children[0].children[0].nodeId, scoped.children[0].children[1].nodeId]]);
+  // A theme without the card: rows only.
+  assert.deepEqual(cardsInDomTree(el('div', null, [row(el('p', 'text')), row(el('p', 'text'))])), { cards: [], rows: 2 });
+  for (const empty of [null, undefined, {}, { nodeType: 9, children: 'x' }]) assert.deepEqual(cardsInDomTree(empty), { cards: [], rows: 0 });
+  // Classes only: no text, no attribute values other than class, in the result.
+  assert.equal(JSON.stringify(found).includes('Book this call'), false);
+});
+
+const BUTTONS_NOW = Date.parse('2026-12-18T12:00:00.000Z');
+const later = (minutesFromNow) => new Date(BUTTONS_NOW + minutesFromNow * 60000).toISOString();
+const starterCard = (requestId, status, closesIn) => ({ status, startUtc: later(closesIn + 120), closesUtc: later(closesIn), callType: '', createdAt: 0, requestId });
+
+test('decideCardButtons pairs the drawn cards with the read cards from the newest end', () => {
+  // Read newest first; drawn oldest first.
+  const conversation = { ok: true, now: BUTTONS_NOW, cards: [starterCard('req_c', 'open', 60), starterCard('req_b', 'declined', 120), starterCard('req_a', 'open', -60)] };
+  const decision = decideCardButtons(conversation, [{ book: true, decline: true }, { book: false, decline: false }, { book: true, decline: true }]);
+  assert.equal(decision.problem, undefined);
+  assert.deepEqual([decision.notOpen.domIndex, decision.notOpen.card.requestId], [0, 'req_a']);
+  assert.deepEqual([decision.bookable.domIndex, decision.bookable.card.requestId], [2, 'req_c']);
+
+  // TalkJS draws only the newest messages: fewer drawn than read.
+  const fewer = decideCardButtons(conversation, [{ book: false, decline: false }, { book: true, decline: true }]);
+  assert.deepEqual([fewer.notOpen, fewer.bookable.domIndex], [null, 1]);
+
+  // An open card that closes within the lead is neither bookable nor not open.
+  const soon = decideCardButtons({ ok: true, now: BUTTONS_NOW, cards: [starterCard('req_s', 'open', 5)] }, [{ book: true, decline: true }]);
+  assert.deepEqual(soon, { notOpen: null, bookable: null });
+  assert.equal(CARD_BUTTONS_LEAD_MS, 10 * 60 * 1000);
+  const lead = decideCardButtons({ ok: true, now: BUTTONS_NOW, cards: [starterCard('req_s', 'open', 11)] }, [{ book: true, decline: true }]);
+  assert.equal(lead.bookable.card.requestId, 'req_s');
+  // Exactly at the close time counts as no longer open (the adapter's rule).
+  assert.equal(decideCardButtons({ ok: true, now: BUTTONS_NOW, cards: [starterCard('req_x', 'open', 0)] }, [{ book: true, decline: true }]).notOpen.card.requestId, 'req_x');
+
+  // Buttons that do not match the status mean the pairing is off.
+  assert.deepEqual(decideCardButtons(conversation, [{ book: true, decline: true }, { book: true, decline: true }, { book: true, decline: true }]), { problem: 'the drawn cards do not line up with the conversation\'s cards' });
+  assert.deepEqual(decideCardButtons({ ok: true, now: BUTTONS_NOW, cards: [] }, [{ book: true, decline: true }]), { notOpen: null, bookable: null });
+  assert.deepEqual(decideCardButtons(conversation, []), { problem: 'no call request card is drawn in the chat' });
+  assert.deepEqual(decideCardButtons(conversation, null), { problem: 'no call request card is drawn in the chat' });
+  assert.deepEqual(decideCardButtons(null, [{ book: true }]), { problem: 'the conversation could not be read' });
+  assert.deepEqual(decideCardButtons({ ok: false, reason: 'not_allowed' }, [{ book: true }]), { problem: 'the conversation could not be read (not_allowed)' });
+  assert.deepEqual(decideCardButtons({ ok: false, reason: 'req_secret 1' }, [{ book: true }]), { problem: 'the conversation could not be read (an unknown reason)' });
+});
+
+test('a readable chat with message rows but no card says the theme in use has no card', () => {
+  const stats = { conversationCards: 2, rows: 12, read: 5, documents: 5 };
+  assert.equal(noCardDrawnReason(stats), 'the theme draws message rows but no call request card (conversation 2 Starter cards; 12 message rows drawn; 5 of 5 documents read)');
+  assert.equal(noCardDrawnReason({ ...stats, rows: 0, read: 4 }), 'no call request card is drawn in the chat (conversation 2 Starter cards; 0 message rows drawn; 4 of 5 documents read)');
+  assert.equal(noCardDrawnReason(), 'no call request card is drawn in the chat (conversation 0 Starter cards; 0 message rows drawn; 0 of 0 documents read)');
+  for (const bad of [-1, 1.5, '3', null]) assert.equal(noCardDrawnReason({ rows: bad }).startsWith('no call request card is drawn'), true, String(bad));
+  // It fits the printed line after "not decided: ".
+  assert.ok(`not decided: ${noCardDrawnReason({ conversationCards: 999, rows: 99999, read: 99, documents: 99 })}`.length <= 200);
+});
+
+test('pageRowConversation with from: other reads the other member\'s cards, with their requestIds, on the Brand\'s page', async () => {
+  const list = rowConversation(['ask', 'reply', { card: AGREED }, { card: OTHER_TIME, from: 'brand' }]);
+  const other = await rowConversationPage(list, { memberId: BRAND_ID, from: 'other' }).run();
+  assert.equal(other.ok, true);
+  assert.deepEqual(other.cards.map((card) => [card.requestId, card.status, card.startUtc]), [['req_3', 'open', AGREED]]);
+  // Without it, the page's own member's cards, and never a requestId.
+  const own = await rowConversationPage(list, { memberId: BRAND_ID }).run();
+  assert.deepEqual(own.cards.map((card) => [card.requestId, card.startUtc]), [[undefined, OTHER_TIME]]);
+  assert.equal(JSON.stringify(own).includes('req_'), false);
+  // Off staging it reads nothing.
+  assert.deepEqual(await rowConversationPage(list, { memberId: BRAND_ID, from: 'other', origin: 'https://thestarters.com' }).run(), { ok: false, reason: 'off_staging' });
+
+  // The read and the drawn chat decide which card to press.
+  const chat = rowConversation([{ card: '2026-12-16T09:00:00.000Z', closesUtc: '2026-12-15T19:00:00.000Z' }, { card: AGREED, status: 'declined' }, { card: OTHER_TIME }]);
+  const read = await rowConversationPage(chat, { memberId: BRAND_ID, from: 'other' }).run();
+  const decision = decideCardButtons(read, [{ book: true, decline: true }, { book: false, decline: false }, { book: true, decline: true }]);
+  assert.deepEqual([decision.notOpen.domIndex, decision.notOpen.card.requestId], [0, 'req_1']);
+  assert.deepEqual([decision.bookable.domIndex, decision.bookable.card.requestId], [2, 'req_3']);
+});
+
+const NOT_OPEN_TEXT = adapterModule.REASONS.not_open;
+const NOT_CONNECTED_TEXT = adapterModule.REASONS.backend_not_connected;
+
+// What pageCardButtons returns on the Brand's page.
+function buttonsValue({ last = null, note = '', checking = false, dialog = '', events = [], chooser = {}, counts = { book: 0, decline: 0 }, mode = 'client', role = 'brand', chooserAvailable = true } = {}) {
+  return {
+    onStaging: true,
+    apiPresent: true,
+    snapshot: { installed: true, role, mode, chooserAvailable, last, note, checking, dialog, counts },
+    events,
+    chooser: Object.fromEntries(CHOOSER_MODALS.map((name) => [name, chooser[name] === true])),
+    notOpenText: NOT_OPEN_TEXT,
+    notConnectedText: NOT_CONNECTED_TEXT,
+  };
+}
+const bookEvent = (requestId, extra = {}) => ({ type: CARD_BOOK_EVENT, requestId, startUtc: true, callTypes: 2, defaultPrevented: false, ...extra });
+const declineEvent = (requestId) => ({ type: CARD_DECLINE_EVENT, requestId, startUtc: true, callTypes: 2, defaultPrevented: false });
+
+test('the card buttons are installed as a Brand on the Brand\'s page', () => {
+  assert.equal(cardButtonsSettled(null), false);
+  assert.equal(cardButtonsSettled({ snapshot: { installed: false } }), false);
+  assert.equal(cardButtonsSettled(buttonsValue()), true);
+  const name = CHECKS.cardButtonsInstalled;
+  assert.deepEqual(evaluateCardButtonsInstalled(buttonsValue()), { ...pass(name), detail: 'client mode, Schedule a call on the page' });
+  assert.deepEqual(evaluateCardButtonsInstalled(buttonsValue({ mode: 'server', chooserAvailable: false })), { ...pass(name), detail: 'server mode, Schedule a call missing' });
+  assert.deepEqual(evaluateCardButtonsInstalled(null), fail(name, 'the page left the staging site'));
+  assert.deepEqual(evaluateCardButtonsInstalled({ onStaging: false }), fail(name, 'the page left the staging site'));
+  assert.deepEqual(evaluateCardButtonsInstalled({ onStaging: true, apiPresent: false, snapshot: null }), fail(name, 'the page has no card buttons (call-request-card-actions.js did not load)'));
+  assert.deepEqual(evaluateCardButtonsInstalled({ ...buttonsValue(), snapshot: { installed: false } }), fail(name, 'the card buttons did not install'));
+  assert.deepEqual(evaluateCardButtonsInstalled(buttonsValue({ role: 'starter' })), fail(name, 'the card buttons run as a Starter'));
+  assert.deepEqual(evaluateCardButtonsInstalled(buttonsValue({ role: '' })), fail(name, 'the card buttons run as no role'));
+});
+
+test('e2e 3: Book this call on a card that is no longer open shows the note and nothing else', () => {
+  const name = CHECKS.cardButtonsNotOpen;
+  const before = buttonsValue();
+  const pressed = { last: { action: 'book', result: 'not_open', handled: false }, note: NOT_OPEN_TEXT, counts: { book: 1, decline: 0 } };
+  assert.deepEqual(evaluateCardButtonsNotOpen(before, buttonsValue(pressed)), pass(name));
+  assert.equal(NOT_OPEN_TEXT, 'This call request is no longer open.');
+  const cases = [
+    [null, 'the card buttons could not be read after the press'],
+    [buttonsValue(), 'the press did not reach the card buttons'],
+    [buttonsValue({ ...pressed, last: { action: 'decline', result: 'not_open', handled: false } }), 'the press did not reach the card buttons'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'ok', handled: false } }), 'the adapter answered ok, not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'This call', handled: false } }), 'the adapter answered an unknown reason, not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'invalid', handled: false, field: 'custom', custom: 'present' } }), 'the adapter answered invalid (custom, card data not readable), not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'invalid', handled: false, field: 'custom', custom: 'missing' } }), 'the adapter answered invalid (custom, card data missing from the event), not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'invalid', handled: false, field: 'conversationId' } }), 'the adapter answered invalid (conversationId), not not_open'],
+    [buttonsValue({ ...pressed, last: { action: 'book', result: 'invalid', handled: false, field: 'req_1' } }), 'the adapter answered invalid, not not_open'],
+    [buttonsValue({ ...pressed, note: '' }), 'the not-open note did not show'],
+    [buttonsValue({ ...pressed, note: NOT_CONNECTED_TEXT }), 'the not-open note did not show'],
+    [buttonsValue({ ...pressed, events: [bookEvent('req_a')] }), 'a book event was raised'],
+    [buttonsValue({ ...pressed, chooser: { 'popup-booking-main': true } }), 'the Schedule a call chooser opened'],
+    [buttonsValue({ ...pressed, chooser: { 'popup-booking': true } }), 'the Schedule a call chooser opened'],
+    [buttonsValue({ ...pressed, dialog: 'decline' }), 'a dialog opened'],
+  ];
+  for (const [after, reason] of cases) assert.deepEqual(evaluateCardButtonsNotOpen(before, after), fail(name, reason), reason);
+});
+
+test('e2e 1 and 2 need an open card: "not decided" names the card they need, with no ids', () => {
+  const found = evaluateCardButtonsOpenCard({ notOpen: null, bookable: { domIndex: 2, card: starterCard('req_c', 'open', 60) } });
+  assert.deepEqual(found, pass('brand: an open, bookable card from the Starter: found'));
+  const need = 'e2e 1 and 2 need one fresh open call request card from the test Starter in the shared chat (one --send-test-card run, owner\'s go, sends one)';
+  const none = evaluateCardButtonsOpenCard({ notOpen: { domIndex: 0, card: starterCard('req_a', 'open', -60) }, bookable: null });
+  assert.deepEqual(none, fail('brand: an open, bookable card from the Starter: not decided', `no open card from the test Starter whose booking stays open 10 minutes or more; ${need}`));
+  assert.deepEqual(evaluateCardButtonsOpenCard({ problem: 'no call request card is drawn in the chat' }), fail(CHECKS.cardButtonsOpenCard(false), `no call request card is drawn in the chat; ${need}`));
+  assert.deepEqual(evaluateCardButtonsOpenCard(null).ok, false);
+  for (const result of [found, none]) assert.equal(formatLine(result).includes('req_'), false);
+});
+
+test('e2e 1: Book this call raises one book event for the pressed card', () => {
+  const name = CHECKS.cardButtonsBookEvent;
+  const before = buttonsValue({ events: [bookEvent('req_a')] });
+  assert.deepEqual(evaluateCardButtonsBookEvent(before, buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c')] }), 'req_c'), { ...pass(name), detail: '2 call type(s)' });
+  // A decline event is not a book event.
+  assert.deepEqual(evaluateCardButtonsBookEvent(before, buttonsValue({ events: [bookEvent('req_a'), declineEvent('req_c')] }), 'req_c'), fail(name, 'no book event was raised'));
+  const cases = [
+    [buttonsValue({ events: [bookEvent('req_a')] }), 'req_c', 'no book event was raised'],
+    [null, 'req_c', 'no book event was raised'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c'), bookEvent('req_c')] }), 'req_c', '2 book events were raised for one press'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_b')] }), 'req_c', 'the event names another card'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c')] }), '', 'the event names another card'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c', { startUtc: false })] }), 'req_c', 'the event has no start time'],
+    [buttonsValue({ events: [bookEvent('req_a'), bookEvent('req_c', { callTypes: 0 })] }), 'req_c', 'the event has no call types'],
+  ];
+  for (const [after, requestId, reason] of cases) assert.deepEqual(evaluateCardButtonsBookEvent(before, after, requestId), fail(name, reason), reason);
+  // Never the requestId in what is printed.
+  for (const [after, requestId] of cases) assert.equal(formatLine(evaluateCardButtonsBookEvent(before, after, requestId)).includes('req_'), false);
+});
+
+test('e2e 1: the chooser opened, showed on the page and was closed again', () => {
+  const name = CHECKS.cardButtonsChooser;
+  const opened = { last: { action: 'book', result: 'ok', handled: false, chooser: 'opened' }, chooser: { 'popup-booking-main': true } };
+  const closed = { ok: true, stillOpen: false };
+  assert.deepEqual(evaluateCardButtonsChooser(buttonsValue(opened), closed), pass(name));
+  // One call type goes straight to the scheduler.
+  assert.deepEqual(evaluateCardButtonsChooser(buttonsValue({ ...opened, chooser: { 'popup-booking': true } }), closed), pass(name));
+  const cases = [
+    [null, closed, 'the press did not reach the card buttons'],
+    [buttonsValue({ ...opened, last: { action: 'book', result: 'ok', handled: true, chooser: 'not-needed' } }), closed, 'a booking flow took the event, so the chooser was not needed'],
+    [buttonsValue({ ...opened, last: { action: 'book', result: 'ok', handled: false, chooser: 'unavailable' }, note: 'Booking couldn’t open for this Starter right now.' }), closed, 'the chooser did not open: Booking couldn’t open for this Starter right now.'],
+    [buttonsValue({ ...opened, last: { action: 'book', result: 'not_open', handled: false } }), closed, 'the chooser did not open'],
+    [buttonsValue({ ...opened, chooser: {} }), closed, 'the module says it opened, but no booking modal is open on the page'],
+    [buttonsValue(opened), null, 'the chooser could not be closed again'],
+    [buttonsValue(opened), { ok: false, reason: 'no_modals' }, 'the chooser could not be closed again'],
+    [buttonsValue(opened), { ok: true, stillOpen: true }, 'the chooser is still open after closing it'],
+  ];
+  for (const [after, close, reason] of cases) assert.deepEqual(evaluateCardButtonsChooser(after, close), fail(name, reason), reason);
+  // The page's Schedule a call button says why the chooser stayed shut.
+  const shut = buttonsValue({ ...opened, last: { action: 'book', result: 'ok', handled: false, chooser: 'unavailable' }, note: 'Booking couldn’t open for this Starter right now.' });
+  const said = 'the chooser did not open: Booking couldn’t open for this Starter right now.';
+  const why = [
+    [{ shown: true, greyed: true }, `${said} (Schedule a call is greyed: the test Starter takes no calls, so there is nothing to book)`],
+    [{ shown: false, greyed: false }, `${said} (Schedule a call is hidden: the test Starter's call availability could not be confirmed)`],
+    [{ shown: true, greyed: false }, said],
+  ];
+  for (const [schedule, reason] of why) assert.deepEqual(evaluateCardButtonsChooser({ ...shut, schedule }, closed), fail(name, reason), reason);
+});
+
+test('an early Book: only "Checking availability" shows while it loads, then the chooser opens and is closed again', () => {
+  const name = CHECKS.cardButtonsEarlyBook;
+  const loading = { shown: false, greyed: false };
+  const at = (book, overrides) => {
+    const value = buttonsValue(overrides);
+    return { ...value, schedule: loading, snapshot: { ...value.snapshot, counts: { ...value.snapshot.counts, book } } };
+  };
+  const before = at(0, {});
+  const waiting = at(1, { checking: true });
+  const opened = { last: { action: 'book', result: 'ok', handled: false, chooser: 'opened' }, chooser: { 'popup-booking-main': true } };
+  const closed = { ok: true, stillOpen: false };
+  assert.deepEqual(evaluateCardButtonsEarlyBook(before, waiting, at(1, opened), closed), pass(name));
+  const note = 'Booking couldn’t open for this Starter right now.';
+  const cases = [
+    [null, waiting, at(1, opened), closed, 'not decided: availability had already loaded before the press'],
+    [{ ...before, schedule: { shown: true, greyed: false } }, waiting, at(1, opened), closed, 'not decided: availability had already loaded before the press'],
+    [before, null, at(1, opened), closed, 'the press did not reach the card buttons'],
+    [before, at(0, {}), at(1, opened), closed, 'the press did not reach the card buttons'],
+    // What JP saw: the note at once, for a Starter who is bookable.
+    [before, at(1, { note }), at(1, opened), closed, `a note showed while availability was still loading: ${note}`],
+    [before, at(1, { chooser: { 'popup-booking': true } }), at(1, opened), closed, 'the chooser opened before availability had loaded'],
+    [before, at(1, {}), at(1, opened), closed, 'the press looked dead: no "Checking availability" while it waited'],
+    [before, waiting, at(1, { ...opened, chooser: {} }), closed, 'the module says it opened, but no booking modal is open on the page'],
+    [before, waiting, at(1, opened), { ok: true, stillOpen: true }, 'the chooser is still open after closing it'],
+  ];
+  for (const [b, w, a, c, reason] of cases) assert.deepEqual(evaluateCardButtonsEarlyBook(b, w, a, c), fail(name, reason), reason);
+});
+
+test('a stuck Book: it gives up with a note, a late answer opens nothing, and the next press opens the chooser', () => {
+  const name = CHECKS.cardButtonsStuckBook;
+  const at = (book, overrides) => buttonsValue({ ...overrides, counts: { book, decline: 0 } });
+  const unavailable = { last: { action: 'book', result: 'ok', handled: false, chooser: 'unavailable' }, note: 'Booking couldn’t open for this Starter right now.' };
+  const opened = { last: { action: 'book', result: 'ok', handled: false, chooser: 'opened' }, chooser: { 'popup-booking-main': true } };
+  const good = {
+    before: at(1, {}), waiting: at(2, { checking: true }), gaveUp: at(2, unavailable), late: at(2, unavailable),
+    after: at(3, opened), closed: { ok: true, stillOpen: false },
+  };
+  assert.deepEqual(evaluateCardButtonsStuckBook(good), pass(name));
+  const cases = [
+    [{ before: null }, 'the card buttons could not be read before the press'],
+    [{ waiting: null }, 'the press did not reach the card buttons'],
+    [{ waiting: at(1, {}) }, 'the press did not reach the card buttons'],
+    [{ waiting: at(2, {}) }, 'the press looked dead: no "Checking availability" while it waited'],
+    [{ waiting: at(2, { checking: true, chooser: { 'popup-booking': true } }) }, 'the chooser opened before the recheck had answered'],
+    // What JP saw in the code: no note, no chooser, for as long as it hangs.
+    [{ gaveUp: at(2, { checking: true }) }, 'Book never gave up on the hung recheck'],
+    [{ gaveUp: null }, 'Book never gave up on the hung recheck'],
+    [{ gaveUp: at(2, { ...unavailable, checking: true }) }, '"Checking availability" stayed after Book gave up'],
+    [{ late: at(2, opened) }, 'the late answer opened the chooser by itself'],
+    [{ after: at(2, opened) }, 'the next press did nothing'],
+    [{ after: at(3, unavailable) }, 'the next press: the chooser did not open: Booking couldn’t open for this Starter right now.'],
+    [{ closed: { ok: true, stillOpen: true } }, 'the next press: the chooser is still open after closing it'],
+  ];
+  for (const [change, reason] of cases) assert.deepEqual(evaluateCardButtonsStuckBook({ ...good, ...change }), fail(name, reason), reason);
+  assert.equal(evaluateCardButtonsStuckBook().ok, false);
+});
+
+test('the early Book check holds the same availability read messages-calls.js makes', () => {
+  const source = readFileSync(new URL('../v3/messages-calls.js', import.meta.url), 'utf8');
+  assert.ok(source.includes(`const PUBLIC_CALLS = '${AVAILABILITY_READ_URL}'`));
+});
+
+test('e2e 2: Decline asks first, then calls adapter.decline once; client mode shows the goes-live note', () => {
+  const name = CHECKS.cardButtonsDecline;
+  const before = buttonsValue();
+  const asked = buttonsValue({ dialog: 'decline' });
+  const done = { last: { action: 'decline', result: 'backend_not_connected', handled: false }, note: NOT_CONNECTED_TEXT, events: [declineEvent('req_c')] };
+  assert.deepEqual(evaluateCardButtonsDecline(asked, buttonsValue(done), before, 'req_c'), { ...pass(name), detail: 'client mode, nothing written' });
+  assert.equal(NOT_CONNECTED_TEXT, 'This goes live when the booking backend is connected.');
+  // Another listener taking the decline over may have declined for real.
+  assert.deepEqual(evaluateCardButtonsDecline(asked, buttonsValue({ ...done, last: { action: 'decline', result: 'ok', handled: true }, note: '' }), before, 'req_c'), fail(name, 'another listener took the decline over, which this check must never let happen'));
+  const cases = [
+    [buttonsValue(), buttonsValue(done), 'Decline did not ask first'],
+    [null, buttonsValue(done), 'Decline did not ask first'],
+    [buttonsValue({ dialog: 'decline', events: [declineEvent('req_c')] }), buttonsValue(done), 'a decline event was raised before the confirm'],
+    [asked, null, 'the confirm did not reach adapter.decline'],
+    [asked, buttonsValue({ ...done, last: { action: 'book', result: 'not_open', handled: false } }), 'the confirm did not reach adapter.decline'],
+    [asked, buttonsValue({ ...done, events: [] }), 'adapter.decline did not raise one decline event for the card'],
+    [asked, buttonsValue({ ...done, events: [declineEvent('req_c'), declineEvent('req_c')] }), 'adapter.decline did not raise one decline event for the card'],
+    [asked, buttonsValue({ ...done, events: [declineEvent('req_b')] }), 'adapter.decline did not raise one decline event for the card'],
+    [asked, buttonsValue({ ...done, last: { action: 'decline', result: 'ok', handled: false } }), 'the adapter answered ok, not backend_not_connected'],
+    [asked, buttonsValue({ ...done, note: '' }), 'the goes-live note did not show'],
+    [asked, buttonsValue({ ...done, dialog: 'decline' }), 'the dialog stayed open'],
+  ];
+  for (const [ask, after, reason] of cases) assert.deepEqual(evaluateCardButtonsDecline(ask, after, before, 'req_c'), fail(name, reason), reason);
+});
+
+test('e2e 2 presses Decline only when the checker\'s recorder is the one decline listener on the page', () => {
+  assert.deepEqual(declineListenersGuard(1), { ok: true });
+  assert.deepEqual(declineListenersGuard(2), { ok: false, reason: 'not run: 1 other listener(s) on the decline event could take the decline over for real; this check never declines for real' });
+  assert.deepEqual(declineListenersGuard(0), { ok: false, reason: 'not run: the checker\'s own decline recorder is missing' });
+  // Unreadable fails closed.
+  for (const unknown of [null, undefined, -1, 1.5, '1', NaN]) {
+    assert.deepEqual(declineListenersGuard(unknown), { ok: false, reason: 'not run: the page\'s decline listeners could not be read, so the confirm could reach another flow' }, String(unknown));
+  }
+});
+
+// A stand-in Brand page for the four --card-buttons page functions.
+function brandButtonsPage({ origin = STAGING_ORIGIN, inFrame = false, api = undefined, modals = {}, closes = true, confirm = 'present', schedule = 'none' } = {}) {
+  const listeners = {};
+  const closed = [];
+  const resets = [];
+  const clicks = [];
+  const popup = { popup: true };
+  // The page's Schedule a call button: none, shown, greyed or hidden.
+  const scheduleButton = { getAttribute: (name) => (name === 'aria-disabled' && schedule === 'greyed' ? 'true' : null) };
+  const scheduleWrapper = schedule === 'none' ? null : {
+    hasAttribute: (name) => name === 'data-messages-call-hidden' && schedule === 'hidden',
+    querySelector: (selector) => (selector === '[data-messages-call-trigger] button' ? scheduleButton : null),
+  };
+  const list = {};
+  for (const [modal, open] of Object.entries(modals)) {
+    list[modal] = { el: { open }, close() { closed.push(modal); if (closes) this.el.open = false; } };
+  }
+  const target = confirm === 'missing' ? null : { disabled: confirm === 'disabled', click: () => clicks.push('confirm') };
+  const sandbox = {
+    location: { origin },
+    addEventListener(type, listener) { (listeners[type] ||= []).push(listener); },
+    lumos: { modal: { list } },
+    StartersBookingSurfaceLifecycle: { reset: (element) => resets.push(element === popup) },
+    StartersCallRequestAdapter: adapterModule,
+    document: {
+      querySelector(selector) {
+        if (selector === '[popup-booking]') return popup;
+        if (selector === '[booking-button-wrapper]') return scheduleWrapper;
+        if (selector === '[data-starters-call-request-actions] [data-starters-call-request-decline-confirm]') return target;
+        return null;
+      },
+    },
+  };
+  if (api !== undefined) sandbox.StartersCallRequestCardActions = api;
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  const call = (fn, ...args) => plain(vm.runInContext(`(${fn.toString()})`, sandbox)(...args));
+  const fire = (type, detail) => {
+    const event = { type, detail, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    for (const listener of listeners[type] || []) listener(event);
+    return event;
+  };
+  return { sandbox, listeners, closed, resets, clicks, call, fire };
+}
+
+test('pageCardButtonsListen records the two events once per page, id-light, and never takes them over', () => {
+  const page = brandButtonsPage();
+  const types = [CARD_BOOK_EVENT, CARD_DECLINE_EVENT];
+  assert.deepEqual(page.call(pageCardButtonsListen, STAGING_ORIGIN, CARD_EVENTS_KEY, types), { ok: true });
+  assert.deepEqual(page.call(pageCardButtonsListen, STAGING_ORIGIN, CARD_EVENTS_KEY, types), { ok: true });
+  assert.deepEqual(Object.keys(page.listeners).sort(), [...types].sort());
+  for (const type of types) assert.equal(page.listeners[type].length, 1, type);
+  const event = page.fire(CARD_BOOK_EVENT, { requestId: 'req_c', startUtc: '2026-12-19T15:00:00.000Z', callTypes: ['free', 'paid'], conversationId: CONVERSATION_ID, messageId: 'msg_9', mode: 'client' });
+  assert.equal(event.defaultPrevented, false);
+  page.fire(CARD_DECLINE_EVENT, { requestId: 'req_c' });
+  const record = plain(page.sandbox[CARD_EVENTS_KEY]);
+  assert.deepEqual(record, [
+    { type: CARD_BOOK_EVENT, requestId: 'req_c', startUtc: true, callTypes: 2, defaultPrevented: false },
+    { type: CARD_DECLINE_EVENT, requestId: 'req_c', startUtc: false, callTypes: 0, defaultPrevented: false },
+  ]);
+  assert.equal(JSON.stringify(record).includes(CONVERSATION_ID), false);
+  assert.equal(Object.keys(page.sandbox).includes(CARD_EVENTS_KEY), false, 'not enumerable');
+  for (const options of [{ origin: 'https://thestarters.com' }, { inFrame: true }]) {
+    const off = brandButtonsPage(options);
+    assert.deepEqual(off.call(pageCardButtonsListen, STAGING_ORIGIN, CARD_EVENTS_KEY, types), { ok: false, reason: 'off_staging' });
+    assert.deepEqual(off.listeners, {});
+  }
+});
+
+test('pageCardButtons reads the module\'s snapshot, the recorded events, the open booking modals and the adapter\'s two texts', () => {
+  const snapshot = { installed: true, role: 'brand', mode: 'client', chooserAvailable: true, last: null, note: '', dialog: '', counts: { book: 0, decline: 0 } };
+  const page = brandButtonsPage({ api: { snapshot: () => snapshot }, modals: { 'popup-booking-main': true, 'popup-booking': false } });
+  page.call(pageCardButtonsListen, STAGING_ORIGIN, CARD_EVENTS_KEY, [CARD_BOOK_EVENT]);
+  page.fire(CARD_BOOK_EVENT, { requestId: 'req_c', startUtc: 'x', callTypes: ['free'] });
+  assert.deepEqual(page.call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS), {
+    onStaging: true,
+    apiPresent: true,
+    snapshot,
+    events: [{ type: CARD_BOOK_EVENT, requestId: 'req_c', startUtc: true, callTypes: 1, defaultPrevented: false }],
+    chooser: { 'popup-booking-main': true, 'popup-booking': false, 'popup-stripe-card': false },
+    schedule: { shown: false, greyed: false },
+    notOpenText: NOT_OPEN_TEXT,
+    notConnectedText: NOT_CONNECTED_TEXT,
+  });
+  // The Schedule a call button's state, read the way messages-calls.js sets it.
+  const scheduleOf = (schedule) => brandButtonsPage({ schedule }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS).schedule;
+  assert.deepEqual(scheduleOf('shown'), { shown: true, greyed: false });
+  assert.deepEqual(scheduleOf('greyed'), { shown: true, greyed: true });
+  assert.deepEqual(scheduleOf('hidden'), { shown: false, greyed: false });
+  const missing = brandButtonsPage().call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS);
+  assert.deepEqual([missing.apiPresent, missing.snapshot, missing.events], [false, null, []]);
+  const throwing = brandButtonsPage({ api: { snapshot() { throw new Error('boom'); } } }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS);
+  assert.deepEqual([throwing.apiPresent, throwing.snapshot], [true, null]);
+  assert.deepEqual(brandButtonsPage({ origin: 'https://thestarters.com' }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS), { onStaging: false });
+  assert.deepEqual(brandButtonsPage({ inFrame: true }).call(pageCardButtons, STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS), { onStaging: false });
+});
+
+test('pageCloseChooser closes only the open booking modals, the way messages-calls.js does, and says if one stayed open', () => {
+  const page = brandButtonsPage({ modals: { 'popup-booking-main': true, 'popup-booking': true, 'popup-stripe-card': false } });
+  assert.deepEqual(page.call(pageCloseChooser, STAGING_ORIGIN, CHOOSER_MODALS), { ok: true, stillOpen: false });
+  assert.deepEqual(page.closed, ['popup-booking-main', 'popup-booking']);
+  assert.deepEqual(page.resets, [true]);
+  const stuck = brandButtonsPage({ modals: { 'popup-booking-main': true }, closes: false });
+  assert.deepEqual(stuck.call(pageCloseChooser, STAGING_ORIGIN, CHOOSER_MODALS), { ok: true, stillOpen: true });
+  const none = brandButtonsPage();
+  none.sandbox.lumos = undefined;
+  assert.deepEqual(none.call(pageCloseChooser, STAGING_ORIGIN, CHOOSER_MODALS), { ok: false, reason: 'no_modals' });
+  const off = brandButtonsPage({ origin: 'https://thestarters.com', modals: { 'popup-booking-main': true } });
+  assert.deepEqual(off.call(pageCloseChooser, STAGING_ORIGIN, CHOOSER_MODALS), { ok: false, reason: 'off_staging' });
+  assert.deepEqual(off.closed, []);
+  // The checker reads the same three modals messages-calls.js opens.
+  assert.deepEqual([...CHOOSER_MODALS], ['popup-booking-main', 'popup-booking', 'popup-stripe-card']);
+  const callsSource = readFileSync(new URL('../v3/messages-calls.js', import.meta.url), 'utf8');
+  for (const modal of CHOOSER_MODALS.slice(0, 2)) assert.ok(callsSource.includes(modal), modal);
+});
+
+test('pageDeclineConfirm presses the card buttons\' own confirm once per page', () => {
+  const page = brandButtonsPage();
+  assert.deepEqual(page.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: true });
+  assert.deepEqual(page.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'already_confirmed' });
+  assert.deepEqual(page.clicks, ['confirm']);
+  const disabled = brandButtonsPage({ confirm: 'disabled' });
+  assert.deepEqual(disabled.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'disabled' });
+  assert.deepEqual(disabled.clicks, []);
+  assert.deepEqual(brandButtonsPage({ confirm: 'missing' }).call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'missing' });
+  for (const options of [{ origin: 'https://thestarters.com' }, { inFrame: true }]) {
+    const off = brandButtonsPage(options);
+    assert.deepEqual(off.call(pageDeclineConfirm, STAGING_ORIGIN, DECLINE_CONFIRM_KEY), { ok: false, reason: 'off_staging' });
+    assert.deepEqual(off.clicks, []);
+  }
+});
+
+/* ------------------------------ PostHog captures (US-007) ------------------------------ */
+
+const CAPTURE_NOW = Date.parse('2026-12-15T21:45:00.000Z');
+const SHOWN = CALL_REQUEST_EVENTS.shown;
+const SENT = CALL_REQUEST_EVENTS.sent;
+const BOOK = CALL_REQUEST_EVENTS.book;
+const DECLINE = CALL_REQUEST_EVENTS.decline;
+const expectedKeys = (name) => [...CALL_REQUEST_EVENT_EXPECTED_KEYS[name]];
+
+// A staging page in a vm sandbox, with the recorder source run first, the
+// way Page.addScriptToEvaluateOnNewDocument runs it before the page.
+function recorderPage({ origin = STAGING_ORIGIN, inFrame = false } = {}) {
+  const host = new URL(origin).host;
+  const sandbox = {
+    location: { origin, host, hostname: host, pathname: '/messages' },
+    document: { addEventListener() {} },
+    addEventListener() {},
+    MutationObserver: function () {},
+    getComputedStyle: () => ({}),
+    setTimeout() {},
+    clearTimeout() {},
+    Error,
+    URL,
+  };
+  sandbox.window = sandbox;
+  sandbox.top = inFrame ? {} : sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(CAPTURE_RECORDER_SOURCE, sandbox);
+  return {
+    sandbox,
+    run: (source) => vm.runInContext(source, sandbox),
+    captures: () => plain(vm.runInContext(`(${pageCallRequestCaptures.toString()})`, sandbox)(STAGING_ORIGIN, CAPTURE_RECORDER_KEY, CAPTURE_RECORDER_MARK)),
+  };
+}
+
+// The PostHog head snippet's shape: window.posthog is an array whose stub
+// methods queue their calls, until the SDK replaces it with an instance.
+const SNIPPET = `
+  (function (e) {
+    window.posthog = e;
+    e._i = [];
+    e.init = function () {
+      var u = e;
+      ['capture', 'identify'].forEach(function (m) {
+        u[m] = function () { u.push([m].concat(Array.prototype.slice.call(arguments, 0))); };
+      });
+      e._i.push([].slice.call(arguments));
+    };
+  })(window.posthog || []);
+  posthog.init('phc_fixture', {});
+`;
+const SDK = `
+  class PostHog {
+    constructor() { this.sent = []; }
+    capture(name, props) { this.sent.push([name, props]); return { event: name }; }
+  }
+  window.posthog = new PostHog();
+`;
+
+test('US-007: the checker\'s event names and keys match the adapter\'s', () => {
+  assert.deepEqual(Object.values(CALL_REQUEST_EVENTS).sort(), Object.values(adapterModule.ANALYTICS_EVENTS).sort());
+  assert.deepEqual([...CALL_REQUEST_EVENT_KEYS], [...adapterModule.ANALYTICS_KEYS, 'platform']);
+  assert.ok(Object.values(CALL_REQUEST_EVENTS).every((name) => name.startsWith(CALL_REQUEST_EVENT_PREFIX)));
+  for (const [name, keys] of Object.entries(CALL_REQUEST_EVENT_EXPECTED_KEYS)) {
+    assert.ok(Object.values(CALL_REQUEST_EVENTS).includes(name), name);
+    assert.deepEqual([...keys], [...keys].sort(), name);
+    assert.ok(keys.every((key) => CALL_REQUEST_EVENT_KEYS.includes(key)), name);
+  }
+});
+
+test('US-007: the values the recorder allows are the ones the adapter\'s analyticsProps keeps', () => {
+  const props = (details) => adapterModule.analyticsProps(details, CAPTURE_NOW);
+  // Every event has the role of the side that sends it.
+  assert.deepEqual(Object.keys(CALL_REQUEST_EVENT_ROLES).sort(), Object.values(CALL_REQUEST_EVENTS).sort());
+  assert.deepEqual([...new Set(Object.values(CALL_REQUEST_EVENT_ROLES))].sort(), ['brand', 'starter']);
+  for (const role of ['starter', 'brand']) assert.equal(props({ role }).role, role);
+  assert.deepEqual(props({ role: 'admin' }), {});
+  // Statuses, sources and call types: the same sets, in the adapter's order.
+  assert.deepEqual([...CALL_REQUEST_EVENT_VALUES.status], [...adapterModule.STATUSES]);
+  for (const source of CALL_REQUEST_EVENT_VALUES.source) assert.equal(props({ source }).source, source);
+  assert.deepEqual(props({ source: 'gpt' }), {});
+  const lists = CALL_REQUEST_EVENT_VALUES.call_types.map((list) => [...list]);
+  assert.deepEqual(lists, [['free'], ['paid'], ['free', 'paid']]);
+  for (const list of [['free'], ['paid'], ['paid', 'free'], 'free,paid']) {
+    assert.ok(lists.some((allowed) => JSON.stringify(allowed) === JSON.stringify(props({ callTypes: list }).call_types)), String(list));
+  }
+  assert.equal(CALL_REQUEST_MAX_HOURS, adapterModule.MAX_HOURS_UNTIL_CALL);
+  assert.deepEqual(CAPTURE_RECORDER_RULES, { roles: CALL_REQUEST_EVENT_ROLES, values: CALL_REQUEST_EVENT_VALUES, maxHours: CALL_REQUEST_MAX_HOURS });
+  assert.deepEqual([...CALL_REQUEST_EVENT_VALUES.platform], ['v3']);
+});
+
+test('US-007: every signed-in /messages page gets the capture recorder before it navigates', () => {
+  const source = readFileSync(new URL('./staging-messages-e2e.mjs', import.meta.url), 'utf8');
+  const start = source.indexOf('async function checkMessages(');
+  const beforeNavigate = source.slice(start, source.indexOf('await navigate(', start));
+  assert.ok(beforeNavigate.includes('{ source: CAPTURE_RECORDER_SOURCE }'));
+});
+
+test('US-007: the recorder keeps call_request_* captures in the page and never forwards them, before and after the SDK loads', () => {
+  const page = recorderPage();
+  page.run(SNIPPET);
+  page.run(`posthog.capture('call_request_sent', { role: 'starter', call_types: ['free'], hours_until_call: 42 });`);
+  page.run(`window.posthog.capture('$pageview', { $current_url: 'https://the-starters-3-0.webflow.io/messages' });`);
+  // The stub queued the page view only.
+  assert.deepEqual(plain(page.run('window.posthog.filter(function (item) { return Array.isArray(item); })')), [
+    ['capture', '$pageview', { $current_url: 'https://the-starters-3-0.webflow.io/messages' }],
+  ]);
+  page.run(SDK);
+  const result = plain(page.run(`window.posthog.capture('$autocapture', { $event_type: 'click' })`));
+  assert.deepEqual(result, { event: '$autocapture' });
+  page.run(`window.posthog.capture('call_request_book_clicked', { status: 'open', role: 'brand' })`);
+  // The SDK instance got the autocapture only, with itself as this.
+  assert.deepEqual(plain(page.run('window.posthog.sent')), [['$autocapture', { $event_type: 'click' }]]);
+  const captures = page.captures();
+  assert.deepEqual(captures, {
+    onStaging: true,
+    installed: true,
+    active: true,
+    events: [
+      { name: 'call_request_sent', keys: ['call_types', 'hours_until_call', 'role'], bad: [] },
+      { name: 'call_request_book_clicked', keys: ['role', 'status'], bad: [] },
+    ],
+    dropped: 0,
+  });
+  // Names and keys only: no value is kept.
+  const record = JSON.stringify(captures);
+  for (const value of ['starter', 'brand', 'free', '42', 'open']) assert.equal(record.includes(value), false, value);
+  assert.equal(Object.keys(page.sandbox).includes(CAPTURE_RECORDER_KEY), false, 'not enumerable');
+  // A second install changes nothing.
+  page.run(CAPTURE_RECORDER_SOURCE);
+  page.run(`window.posthog.capture('call_request_cancelled', {})`);
+  assert.equal(page.captures().events.length, 3);
+});
+
+test('US-007: through the real posthog-track.js and the adapter\'s trackAction, the recorder sees the allowed keys and platform, and PostHog sees nothing', () => {
+  const page = recorderPage();
+  page.run(SNIPPET);
+  page.run(readFileSync(new URL('../utils/posthog-track.js', import.meta.url), 'utf8'));
+  const sent = adapterModule.trackAction(SENT, {
+    role: 'starter', callTypes: ['free'], status: 'open', source: 'ai', startUtc: '2026-12-17T16:00:00.000Z',
+    conversationId: CONVERSATION_ID, requestId: 'req-fixture', name: 'Fixture Brand',
+  }, { window: page.sandbox, now: () => CAPTURE_NOW });
+  assert.equal(sent, true);
+  const captures = page.captures();
+  // Every value, platform included, is one it may be.
+  assert.deepEqual(captures.events, [{ name: SENT, keys: expectedKeys(SENT), bad: [] }]);
+  assert.deepEqual(plain(page.run('window.posthog.filter(function (item) { return Array.isArray(item); })')), []);
+  assert.deepEqual(evaluateSentEvent(captures), { ...pass(CHECKS.suggestedSentEvent), detail: 'keys call_types, hours_until_call, platform, role, source, status' });
+});
+
+test('US-007: the recorder names the keys whose value is not allowed, never the value, and the checks fail on them', () => {
+  const page = recorderPage();
+  page.run(SDK);
+  const capture = (name, props) => page.run(`window.posthog.capture(${JSON.stringify(name)}, ${JSON.stringify(props)})`);
+  const good = { platform: 'v3', role: 'starter', call_types: ['free', 'paid'], status: 'open', source: 'ai', hours_until_call: 0 };
+  capture(SENT, good);
+  capture(SENT, { ...good, call_types: ['paid'], status: 'booked', source: 'text', hours_until_call: CALL_REQUEST_MAX_HOURS });
+  // Values that look like ours but are not: a member id as the role, the
+  // other side's role, a time of day as hours, a list written as one item,
+  // the wrong order, a status, source and platform that do not exist.
+  capture(SENT, {
+    platform: 'v9', role: 'mem_sb_fixture000000000000', call_types: ['free,paid'], status: 'pending', source: 'gpt', hours_until_call: 17.5,
+  });
+  capture(SENT, { ...good, role: 'brand', call_types: ['paid', 'free'], hours_until_call: -1 });
+  capture(SENT, { ...good, call_types: 'free', hours_until_call: CALL_REQUEST_MAX_HOURS + 1 });
+  capture(SENT, { ...good, hours_until_call: '42' });
+  // The Brand's press carries role brand; starter there is not allowed.
+  capture(BOOK, { platform: 'v3', role: 'brand', call_types: ['free'], status: 'expired', hours_until_call: 3 });
+  capture(BOOK, { platform: 'v3', role: 'starter', call_types: ['free'], status: 'expired', hours_until_call: 3 });
+  // A key outside the allowlist is left to the key check.
+  capture(SENT, { ...good, email: 'x@example.com' });
+  const captures = page.captures();
+  assert.deepEqual(captures.events.map((event) => event.bad), [
+    [],
+    [],
+    ['call_types', 'hours_until_call', 'platform', 'role', 'source', 'status'],
+    ['call_types', 'hours_until_call', 'role'],
+    ['call_types', 'hours_until_call'],
+    ['hours_until_call'],
+    [],
+    ['role'],
+    [],
+  ]);
+  const record = JSON.stringify(captures);
+  for (const value of ['mem_sb_fixture', 'v9', 'pending', 'gpt', '17.5', 'free,paid', 'x@example.com', 'starter', 'open']) {
+    assert.equal(record.includes(value), false, value);
+  }
+  // The send check fails on a value the recorder flagged.
+  const one = (event) => ({ ...captures, events: [event] });
+  assert.deepEqual(evaluateSentEvent(one(captures.events[0])), { ...pass(CHECKS.suggestedSentEvent), detail: 'keys call_types, hours_until_call, platform, role, source, status' });
+  assert.deepEqual(evaluateSentEvent(one(captures.events[2])),
+    fail(CHECKS.suggestedSentEvent, 'values outside the allowlist for call_types, hours_until_call, platform, role, source, status'));
+  assert.deepEqual(evaluateSentEvent(one(captures.events[5])), fail(CHECKS.suggestedSentEvent, 'values outside the allowlist for hours_until_call'));
+  assert.deepEqual(evaluateSentEvent(one(captures.events[8])), fail(CHECKS.suggestedSentEvent, 'keys outside the allowlist: email'));
+  // A capture the recorder did not check fails too.
+  assert.deepEqual(evaluateSentEvent(one({ name: SENT, keys: expectedKeys(SENT), bad: null })), fail(CHECKS.suggestedSentEvent, 'the recorder did not check the values'));
+  assert.deepEqual(evaluateSentEvent(one({ name: SENT, keys: expectedKeys(SENT) })), fail(CHECKS.suggestedSentEvent, 'the recorder did not check the values'));
+});
+
+test('US-007: the recorder caps what it keeps, and a page with no PostHog reads as not in place', () => {
+  const page = recorderPage();
+  assert.equal(page.captures().active, false);
+  page.run(SDK);
+  page.run(`for (var i = 0; i < ${CAPTURE_RECORD_LIMIT + 3}; i += 1) window.posthog.capture('call_request_suggestion_shown', { role: 'starter' })`);
+  const captures = page.captures();
+  assert.equal(captures.events.length, CAPTURE_RECORD_LIMIT);
+  assert.equal(captures.dropped, 3);
+  assert.equal(capturesProblem(captures), 'the capture recorder dropped 3 capture(s)');
+});
+
+test('US-007: off the staging top frame the recorder installs nothing and reads report off staging', () => {
+  for (const options of [{ origin: 'https://thestarters.com' }, { inFrame: true }]) {
+    const page = recorderPage(options);
+    assert.equal(Object.prototype.hasOwnProperty.call(page.sandbox, CAPTURE_RECORDER_KEY), false);
+    page.run(SDK);
+    assert.equal(Object.getOwnPropertyDescriptor(page.sandbox, 'posthog').value !== undefined, true, 'a plain property');
+    page.run(`window.posthog.capture('call_request_sent', {})`);
+    assert.deepEqual(plain(page.run('window.posthog.sent')), [['call_request_sent', {}]]);
+    assert.deepEqual(page.captures(), { onStaging: false });
+  }
+});
+
+test('US-007: capturesProblem says why captures cannot be judged', () => {
+  const ok = { onStaging: true, installed: true, active: true, events: [], dropped: 0 };
+  assert.equal(capturesProblem(ok), '');
+  assert.equal(capturesProblem(null), 'the page\'s captures could not be read');
+  assert.equal(capturesProblem({ onStaging: false }), 'the page\'s captures could not be read');
+  assert.equal(capturesProblem({ ...ok, installed: false }), 'the capture recorder is not in the page');
+  assert.equal(capturesProblem({ ...ok, active: false }), 'the capture recorder is not on window.posthog.capture (PostHog missing from the page?)');
+  assert.equal(capturesProblem({ ...ok, events: null }), 'the page\'s captures could not be read');
+});
+
+const capturesOf = (...events) => ({ onStaging: true, installed: true, active: true, events, dropped: 0 });
+
+test('US-007: the row run wants one call_request_suggestion_shown with exactly its keys and allowed values, and no event with Request sent', () => {
+  const name = CHECKS.rowShownEvent;
+  const shown = { name: SHOWN, keys: expectedKeys(SHOWN), bad: [] };
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown)), { ...pass(name), detail: 'keys hours_until_call, platform, role, source' });
+  assert.deepEqual(evaluateRowShownEvent(capturesOf()), fail(name, 'recorded 0 time(s)'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown, shown)), fail(name, 'recorded 2 time(s)'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown, { name: CALL_REQUEST_EVENTS.dismissed, keys: [], bad: [] }, { name: 'call_request_made_up', keys: [], bad: [] })),
+    fail(name, 'the page also recorded [other], call_request_suggestion_dismissed'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: [...expectedKeys(SHOWN), 'email', 'Fixture Name', 'x@example.com'], bad: [] })),
+    fail(name, 'keys outside the allowlist: [other], email'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: ['hours_until_call', 'platform', 'role'], bad: [] })), fail(name, 'missing source'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: [...expectedKeys(SHOWN), 'status'], bad: [] })), fail(name, 'unexpected status'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: expectedKeys(SHOWN), bad: ['role', 'source'] })),
+    fail(name, 'values outside the allowlist for role, source'));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SHOWN, keys: expectedKeys(SHOWN) })), fail(name, 'the recorder did not check the values'));
+  assert.deepEqual(evaluateRowShownEvent(null), fail(name, 'the page\'s captures could not be read'));
+
+  const none = CHECKS.rowNoShownEvent;
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(), 'sent'), pass(none));
+  assert.deepEqual(evaluateRowShownEvent(capturesOf(shown), 'sent'), fail(none, 'recorded call_request_suggestion_shown'));
+  // Nothing was pressed, so any call request event is one too many.
+  assert.deepEqual(evaluateRowShownEvent(capturesOf({ name: SENT, keys: [], bad: [] }, { name: CALL_REQUEST_EVENTS.cancelled, keys: [], bad: [] }, { name: 'call_request_made_up', keys: [], bad: [] }), 'sent'),
+    fail(none, 'recorded [other], call_request_cancelled, call_request_sent'));
+  assert.deepEqual(evaluateRowShownEvent({ onStaging: true, installed: false }, 'sent'), fail(none, 'the capture recorder is not in the page'));
+});
+
+test('US-007 e2e 1: the send run wants exactly one call_request_sent with exactly its keys and allowed values', () => {
+  const name = CHECKS.suggestedSentEvent;
+  const shown = { name: SHOWN, keys: expectedKeys(SHOWN), bad: [] };
+  const sent = { name: SENT, keys: expectedKeys(SENT), bad: [] };
+  assert.deepEqual(evaluateSentEvent(capturesOf(shown, sent)), { ...pass(name), detail: 'keys call_types, hours_until_call, platform, role, source, status' });
+  assert.deepEqual(evaluateSentEvent(capturesOf(shown)), fail(name, 'recorded 0 time(s)'));
+  assert.deepEqual(evaluateSentEvent(capturesOf(shown, sent, sent)), fail(name, 'recorded 2 time(s)'));
+  assert.deepEqual(evaluateSentEvent(capturesOf(sent, { name: CALL_REQUEST_EVENTS.cancelled, keys: [], bad: [] })), fail(name, 'the page also recorded call_request_cancelled'));
+  assert.deepEqual(evaluateSentEvent(capturesOf({ name: SENT, keys: [...expectedKeys(SENT), 'conversation_id'], bad: [] })), fail(name, 'keys outside the allowlist: conversation_id'));
+  assert.deepEqual(evaluateSentEvent(capturesOf({ name: SENT, keys: ['platform', 'role'], bad: [] })), fail(name, 'missing call_types, hours_until_call, source, status'));
+  assert.deepEqual(evaluateSentEvent(capturesOf({ ...sent, bad: ['hours_until_call'] })), fail(name, 'values outside the allowlist for hours_until_call'));
+  assert.deepEqual(evaluateSentEvent({ ...capturesOf(sent), active: false }), fail(name, 'the capture recorder is not on window.posthog.capture (PostHog missing from the page?)'));
+});
+
+const buttonsWith = (book, decline) => ({ snapshot: { counts: { book, decline } } });
+
+test('US-007: the card-buttons run wants one call_request_book_clicked per Book press the buttons counted', () => {
+  const name = CHECKS.cardButtonsBookEvents;
+  const book = { name: BOOK, keys: expectedKeys(BOOK), bad: [] };
+  const decline = { name: DECLINE, keys: expectedKeys(DECLINE), bad: [] };
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, book, decline), buttonsWith(2, 1)),
+    { ...pass(name), detail: '2 press(es); keys call_types, hours_until_call, platform, role, status' });
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book), buttonsWith(2, 0)), fail(name, 'recorded 1 time(s) for 2 press(es)'));
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, { name: SHOWN, keys: [], bad: [] }), buttonsWith(1, 0)), fail(name, 'the page also recorded call_request_suggestion_shown'));
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf({ name: BOOK, keys: [...expectedKeys(BOOK), 'source'], bad: [] }), buttonsWith(1, 0)), fail(name, 'unexpected source'));
+  // The second press's role is not the Brand's.
+  assert.deepEqual(evaluateBookClickedEvents(capturesOf(book, { ...book, bad: ['role'] }), buttonsWith(2, 0)), fail(name, 'values outside the allowlist for role'));
+  for (const buttons of [null, {}, { snapshot: null }, buttonsWith(0, 1)]) {
+    assert.deepEqual(evaluateBookClickedEvents(capturesOf(book), buttons), fail(name, 'not run: Book this call was not pressed'));
+  }
+});
+
+test('US-007: the card-buttons run wants one call_request_decline_clicked by the time the dialog asks, and none added by the confirm', () => {
+  const name = CHECKS.cardButtonsDeclineEvent;
+  const book = { name: BOOK, keys: expectedKeys(BOOK), bad: [] };
+  const decline = { name: DECLINE, keys: expectedKeys(DECLINE), bad: [] };
+  const asked = capturesOf(book, decline);
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, decline), buttonsWith(1, 1)),
+    { ...pass(name), detail: 'keys call_types, hours_until_call, platform, role, status' });
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, decline, { name: SENT, keys: [], bad: [] }), buttonsWith(1, 1)),
+    fail(name, 'the page also recorded call_request_sent'));
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, { ...decline, bad: ['status'] }), buttonsWith(1, 1)), fail(name, 'values outside the allowlist for status'));
+  assert.deepEqual(evaluateDeclineClickedEvent(capturesOf(book), capturesOf(book, decline), buttonsWith(1, 1)), fail(name, 'recorded 0 time(s) for 1 press(es) before the confirm'));
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(book, decline, decline), buttonsWith(1, 1)), fail(name, 'recorded 2 time(s) after the confirm'));
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, null, buttonsWith(1, 1)), fail(name, 'the page\'s captures could not be read'));
+  assert.deepEqual(evaluateDeclineClickedEvent({ onStaging: true, installed: false }, capturesOf(decline), buttonsWith(1, 1)), fail(name, 'before the confirm: the capture recorder is not in the page'));
+  assert.deepEqual(evaluateDeclineClickedEvent(null, capturesOf(decline), buttonsWith(1, 1)), fail(name, 'not run: the captures were not read while the Decline dialog asked'));
+  assert.deepEqual(evaluateDeclineClickedEvent(asked, capturesOf(decline), buttonsWith(1, 0)), fail(name, 'not run: Decline was not pressed'));
 });

@@ -86,6 +86,12 @@
     'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again.'
   const GOOGLE_SWITCH_OPEN =
     'Your calendar switch didn’t finish. Your calls are safe. Connect the Google account you chose for the switch again. If it still fails, contact support.'
+  // The server refused a switch before any change (fn 4946). The pop-up sends the
+  // server's own text as detail; this is only used if that text is missing.
+  const GOOGLE_SWITCH_REFUSED =
+    'Your calendar was not switched. Nothing was changed and your calls are safe. Connect Google again. If it still fails, contact support.'
+  // Only a refusal text from fn 4946 is shown as is: it always says nothing changed.
+  const SWITCH_REFUSED_TEXT = /nothing was changed/i
   const DISCONNECT_CONFIRM = 'Disconnect your Google Calendar? Brands will book from the hours above instead.'
   const PAID_NOT_RESTORED = 'Your calendar changed, but we couldn’t turn your paid call back on. Turn it on again in Edit Profile, under Calls. If it stays off, contact support.'
   const DISCONNECT_ERROR = 'We couldn’t disconnect your Google Calendar. Please try again.'
@@ -766,6 +772,12 @@
       if (kept === false && !paidOn && paidKeeper().kept(await memberId())) showCalendarError(root, message ? message + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
     }
 
+    // The server's own refusal text (it names what to do next), or a general one.
+    function switchRefusedText(detail) {
+      const text = typeof detail === 'string' ? detail.trim() : ''
+      return text && text.length <= 400 && SWITCH_REFUSED_TEXT.test(text) ? text : GOOGLE_SWITCH_REFUSED
+    }
+
     function watchReturn(tab, id, editor, root) {
       let channel = null
       let timer = null
@@ -800,7 +812,8 @@
             if (data.type === 'calendar-connected') finish().then(hoursThenReturn)
             if (data.type === 'calendar-connect-failed') {
               const message = data.reason === 'taken' ? GOOGLE_TAKEN : data.reason === 'active-calls' ? GOOGLE_ACTIVE_CALLS
-                : data.reason === 'switch-open' ? GOOGLE_SWITCH_OPEN : GOOGLE_ERROR
+                : data.reason === 'switch-open' ? GOOGLE_SWITCH_OPEN
+                : data.reason === 'switch-refused' ? switchRefusedText(data.detail) : GOOGLE_ERROR
               stop()
               showCalendarError(root, message)
               refreshStatus(editor).then(function () { return afterReturn(root, message) })
