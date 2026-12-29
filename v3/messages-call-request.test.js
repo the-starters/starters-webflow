@@ -339,7 +339,9 @@ function page(options = {}) {
     : options.selection
   const adapterEnv = { hostname: options.hostname || STAGING, now: () => options.now || NOW, randomId: () => 'req-new-1', setTimeout, clearTimeout }
   const adapter = options.adapter || Object.assign({
-    create: (createOptions) => adapterApi.create(Object.assign({}, createOptions, options.adapterOptions || {}, { getSession: () => session, getBearer: async () => 'bearer-1' }),
+    // Client mode unless a test asks for another: it needs no backend. The
+    // mode the page ships with has its own test ("as shipped").
+    create: (createOptions) => adapterApi.create(Object.assign({}, createOptions, { mode: 'client' }, options.adapterOptions || {}, { getSession: () => session, getBearer: async () => 'bearer-1' }),
       Object.assign({}, adapterEnv, options.serverFetch ? { fetch: options.serverFetch } : {})),
     parseCard: adapterApi.parseCard,
     REASONS: adapterApi.REASONS,
@@ -1120,6 +1122,25 @@ test('a card that closed before the send answered does not come back as Request 
   await settle()
   assert.equal(p.controller.snapshot().dialog, '')
   assert.notEqual(p.controller.snapshot().view.mode, 'sent')
+})
+
+test('as shipped, the row sends through JP\'s backend and posts no card of its own', async () => {
+  const posts = []
+  const p = await overlayPage({
+    adapterOptions: { mode: undefined },
+    serverFetch: async (url, init) => {
+      if (!url.endsWith('/talkjs/call-request/send/v3')) return json(500, {})
+      posts.push(JSON.parse(init.body))
+      return json(200, { request: { request_id: 'req-s1', status: 'open', start_utc: THURSDAY_5PM, closes_utc: '2026-12-16T16:00:00.000Z', starter_tz: TZ, brand_tz: TZ, call_types: ['free'] } })
+    },
+  })
+  rowButton(p, 'open-picker').click()
+  await settle()
+  p.container.querySelector('[data-starters-call-request-send]').click()
+  await settle()
+  assert.deepEqual(posts, [{ conversation_id: CONVERSATION, start_utc: THURSDAY_5PM, starter_tz: TZ, brand_tz: TZ, call_types: ['free'] }])
+  assert.equal(p.calls.sends.length, 0)
+  assert.deepEqual(p.controller.snapshot().view, { mode: 'sent', label: THURSDAY_LABEL, proposed: false })
 })
 
 test('a card from the Brand with the same request id does not end the Starter\'s request', async () => {

@@ -15,18 +15,15 @@ Install steps and staging checks live in the
   line with what JP built. New: the statuses `slot_taken` and
   `call_cancelled`, the card's booking fields, `check` and `set_timezone`.
   Gone: the `booked` and `expire` endpoints.
-- The adapter is built and unit tested, in client mode. Since US-004,
+- The adapter is built and unit tested, in server mode. Since US-004,
   `/messages` loads it for Starters on the staging site with the Starter row;
   since US-006 it also loads it for Brands, with the card buttons
   ([`v3/call-request-card-actions.js`](../../v3/call-request-card-actions.js)).
 - JP's endpoints are in Xano since 2026-12-24, for test members on the staging
-  site only. JP has not tested them with a signed-in member yet, and the job
-  that closes old cards is off. The front end is still in client mode: it
-  posts open cards on staging, and every other write answers
-  `backend_not_connected`.
-- The card already draws every status and field below. The page's calls to
-  `check` and `set_timezone` are built, and run only in server mode.
-- Client mode has sent cards live on staging. The first live send (US-002
+  site only. JP tested them signed in on 2026-12-28 and 2026-12-29, the job that
+  closes old cards is on, and staging uses them since 2026-12-29.
+- The card draws every status and field below.
+- Before that, client mode sent cards live on staging. The first live send (US-002
   e2e test 1) ran with the owner's go on 2026-12-15: one card sent as the
   test Starter, read back by both people with `call_request` custom data and
   status `open`. The steps and results are in the
@@ -294,7 +291,7 @@ There is no `booked` and no `expire` endpoint. The server finds the booking
 itself: a pending or confirmed booking between the same two members, at the
 card's exact start time, made after the request. So Book must use the card's
 exact start time; any other time leaves the card open. A job closes old
-requests every 2 minutes (off for now).
+requests every 2 minutes.
 
 ### send
 
@@ -375,7 +372,9 @@ and the card becomes `slot_taken` when it is not. The same card changes for
 both people; the backend sends no extra message and no email (JP, 2026-12-24).
 
 Join asks it too, for either person, and opens the `join_url` of a `booked`
-request whose `booking_state` is `confirmed`.
+request whose `booking_state` is `confirmed`. The link is saved 1 to 2 minutes
+after the Starter accepts, and `join_url` is `null` until then. After a cancel,
+`status` is `call_cancelled`, and `booking_state` and `join_url` are `null`.
 
 Response: `200` with the request, and for the Brand on an open card the call
 types to book:
@@ -524,18 +523,18 @@ method resolves, never rejects.
 ### Switching to JP's endpoints
 
 The mode is one value: `CALL_REQUEST_MODE` at the top of
-[`v3/call-request-adapter.js`](../../v3/call-request-adapter.js). Change
-`'client'` to `'server'` and release. Nothing else in the front end changes.
-If the endpoints live outside the TalkJS API group, change `XANO_API_BASE` in
-the same file.
+[`v3/call-request-adapter.js`](../../v3/call-request-adapter.js), `'server'`
+since 2026-12-29. Nothing else in the front end changes with it. If the
+endpoints live outside the TalkJS API group, change `XANO_API_BASE` in the same
+file.
 
 ### Client mode limits
 
 - Staging site and localhost only: the exact hosts
   `the-starters-3-0.webflow.io`, `localhost` and `127.0.0.1`.
   `window.STARTERS_DEBUG` cannot widen this. The team cuts releases from
-  `main` often, so a release can carry client mode to thestarters.com; there
-  it answers `client_mode_not_allowed` and posts nothing.
+  `main` often, so a release could carry client mode to thestarters.com; there
+  it would answer `client_mode_not_allowed` and post nothing.
 - Writes one thing: a new card with status `open`. It never edits a card, so a
   second send leaves two open cards, and cancel, change and decline write
   nothing.
@@ -544,6 +543,4 @@ the same file.
 
 ## Left to JP
 
-- Testing the endpoints with a signed-in member, and switching on the job that
-  closes old requests.
 - Letting production members in, at a later release.

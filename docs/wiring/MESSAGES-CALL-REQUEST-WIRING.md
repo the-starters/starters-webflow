@@ -22,18 +22,18 @@ Read with it:
 - [`v3/call-request-ai-contract.md`](../../v3/call-request-ai-contract.md):
   the read-time request and response.
 
-## Status on 2026-12-24
+## Status on 2026-12-29
 
 - US-001 to US-007 are built, merged to `main` and running on staging: the
   staging check, the adapter, the AI time reading, the Starter's row, the card
   in the theme with every state JP's backend sets, the Brand's card buttons and
   Join, the PostHog events, and the 24-hour booking notice.
-- The adapter is in client mode. JP's endpoints are in Xano since 2026-12-24
-  for test members; the page does not call them until
-  [the switch](#switching-to-server-mode).
-- What the page needs for server mode is built and tested behind that switch:
-  saving the timezone, `check`, booking the card's exact time, Join with the
-  backend's link, and a picker that offers only the Starter's open times. See
+- The adapter is in server mode since 2026-12-29: staging writes through JP's
+  endpoints, for test members only. JP tested them signed in on 2026-12-28 and
+  2026-12-29, and asked for [the switch](#switching-to-server-mode).
+- Server mode also saves the timezone, asks `check` before booking, books the
+  card's exact time, opens Join with the backend's link, and offers only the
+  Starter's open times in the picker. See
   [What server mode adds](#what-server-mode-adds).
 - Nothing new runs on thestarters.com. The released `messages.js` there
   holds the US-004 loader, and its host gate requests no call request file.
@@ -65,7 +65,7 @@ root.
 | TalkJS app | Test-mode app `tsvaeCVc` | Live app `LmYV8DIA` |
 | Theme `the-starters-3-0` | Draws the call request card | No card. Untouched. |
 | read-time endpoint | Answers test members from the staging origin | Refuses with 403 |
-| Adapter mode | Client: posts open cards as the Starter | Never loaded. If it were, client mode answers `client_mode_not_allowed`. |
+| Adapter mode | Server: JP's endpoints write the cards | Never loaded. JP's endpoints refuse production members. |
 
 `v3/talkjs-auth-session.js` picks the TalkJS environment from the host:
 `the-starters-3-0.webflow.io` is test, thestarters.com and
@@ -342,10 +342,10 @@ Every call request write the front end makes goes through
 
 ```js
 // The single switch between staging client mode and JP's endpoints.
-const CALL_REQUEST_MODE = 'client'
+const CALL_REQUEST_MODE = 'server'
 ```
 
-| Action | Who | Client mode (today) | Server mode |
+| Action | Who | Client mode | Server mode (today) |
 | --- | --- | --- | --- |
 | `send` | Starter | Posts an open card as the Starter through TalkJS, `closesUtc` = start minus 24 hours. Staging hosts only. | `POST talkjs/call-request/send/v3` |
 | `change` | Starter | Answers `backend_not_connected`, writes nothing | `POST talkjs/call-request/change/v3` |
@@ -367,8 +367,8 @@ with a fresh bearer on 401. Request and response shapes:
 
 ### What server mode adds
 
-None of this runs in client mode: no request, and the page looks as it does
-today.
+None of this runs in client mode: no request, and the page looks as it did
+before the switch.
 
 | What | When | How |
 | --- | --- | --- |
@@ -494,21 +494,23 @@ adapter).
 ### What JP built on the server
 
 In Xano since 2026-12-24 (API group `api:tCpV3oqd`), for test members on the
-staging site only. JP has not tested it with a signed-in member yet. The boxes
-are for that test; the details are in the
+staging site only. JP tested it with a signed-in Starter and Brand on 2026-12-28
+and 2026-12-29: every endpoint with its refusals, a Free Call booked, accepted
+and cancelled, and Join for both people. A ticked box is one JP reported; the
+others JP has not mentioned. The details are in the
 [contract](MESSAGES-CALL-REQUEST-CONTRACT.md#endpoints-jp-built):
 
 - [ ] A table that keeps both people, the conversation, the card's TalkJS
       message id, status, times, timezones and call types.
-- [ ] `send`, `change`, `cancel` and `decline` for the browser, each
+- [x] `send`, `change`, `cancel` and `decline` for the browser, each
       answering `200` with `{ "request": <CallRequest> }` in the contract's
       shape. The adapter refuses a response without a valid `request_id`,
       status, both times, both timezones and `call_types`.
-- [ ] `check`, for both people: brings the card up to date with its booking,
+- [x] `check`, for both people: brings the card up to date with its booking,
       and tells the Brand whether an open card's time is still free. It
       replaces the `booked` endpoint; the server finds the booking itself.
-- [ ] `member/set_timezone/v3`: saves the browser's timezone after sign-in.
-- [ ] A job that closes old requests every 2 minutes. Off for now.
+- [x] `member/set_timezone/v3`: saves the browser's timezone after sign-in.
+- [x] A job that closes old requests every 2 minutes. On since 2026-12-28.
 - [ ] Every endpoint finds the member from the bearer (the browser never
       sends a member id) and checks the caller is one of the conversation's
       two participants with the right role, as `talkjs/conversation/v3` does.
@@ -531,6 +533,23 @@ are for that test; the details are in the
       [JP's open items](#jps-open-items)).
 
 ### Switching to server mode
+
+Done on staging on 2026-12-29, after JP's go. To go back, set
+`CALL_REQUEST_MODE` to `'client'` and follow steps 4 to 6 again. Cards sent
+before the switch have ids JP's backend does not know, so their buttons answer
+"This call request could not be found."
+
+What to expect from the backend (JP, 2026-12-29):
+
+- After an accept, the Meet link takes 1 to 2 minutes to be saved. Until then
+  `check` has no link and Join says "The call link isn’t available right now."
+- After an accept or a cancel, the card can take up to about 17 minutes to
+  change by itself: the backend looks at booked calls every 15 minutes. Pressing
+  Join always asks first.
+- On `/hire` pages the staging scheduling adapter blocks these routes. The call
+  request files load only on `/messages`, so nothing here is affected.
+
+The steps, for the record:
 
 1. JP's `send`, `change`, `cancel` and `decline` exist on Xano and accept
    staging test members from `https://the-starters-3-0.webflow.io`.
@@ -558,13 +577,14 @@ are for that test; the details are in the
 
 ## JP's open items
 
-Updated on 2026-12-25 with JP's answers of 2026-12-24.
+Updated on 2026-12-29 with JP's messages of 2026-12-28 and 2026-12-29.
 
-- [ ] **Test it with a signed-in member**, then tell us staging can switch to
-      server mode. JP asked to keep the switch off until then.
-- [ ] **Switch on the job that closes old cards** (task 1229). JP turns it on
-      together with that test. Until then an open card keeps its buttons after
-      it closes.
+- [x] **Test it with a signed-in member**, then tell us staging can switch to
+      server mode. Done; JP asked for the switch on 2026-12-29.
+- [x] **Switch on the job that closes old cards** (task 1229). On since
+      2026-12-28, every 2 minutes.
+- [ ] **Not tested by anyone yet:** a Paid Call booked from the card, and a
+      time that was taken in the meantime (`slot_taken`).
 - [ ] **The 403 on `scheduler/get_availability/v3`**, "Provider configuration
       contract does not match the canonical service", is for `jp-dionisio`
       (Starter 643), not JP Staging Test as this list said before. JP's logs
@@ -1322,6 +1342,14 @@ Not checked: signed in on staging. The missing report could not be reproduced,
 so this removes its likely cause and adds the repeat; it does not prove the
 cause. `--call-request-row` measures the suggestion's time.
 
+The switch to server mode, 2026-12-29. JP ran the real `/messages` page signed
+in, with the adapter in server mode in one browser only: open times, send,
+change and cancel as the Starter; Book for the requested time only, and Decline,
+as the Brand; one Free Call booked, accepted and cancelled; Join refused early,
+opened in its window (with a simulated clock) and refused after the cancel.
+Not checked: our own signed-in run after the merge, a Paid Call from the card,
+and a time taken in the meantime.
+
 ## Hand-off contract and adapter
 
 JP builds the booking backend against
@@ -1333,14 +1361,13 @@ end makes goes through
 
 - **Status:** built and unit tested. Since US-004, `/messages` loads it for
   Starters on the staging site (with the row); since US-006 also for Brands,
-  with the [card buttons](#brand-card-buttons). JP's endpoints do not exist
-  yet, so the adapter is in client mode.
+  with the [card buttons](#brand-card-buttons). In server mode since
+  2026-12-29.
   One test card was sent live by `--send-test-card` (below).
 - **Mode:** `CALL_REQUEST_MODE` at the top of the adapter is the only switch.
   `'client'` posts an open card as the Starter through the TalkJS session, on
   the staging site and localhost only, and writes nothing else. `'server'`
-  calls JP's endpoints. To connect JP's backend, set it to `'server'` and
-  release; see
+  calls JP's endpoints, and is the mode since 2026-12-29; see
   [Switching to JP's endpoints](MESSAGES-CALL-REQUEST-CONTRACT.md#switching-to-jps-endpoints).
 - **Host gate:** client mode checks exact hosts and `STARTERS_DEBUG` cannot
   unlock it, so a release that carries it to thestarters.com posts nothing

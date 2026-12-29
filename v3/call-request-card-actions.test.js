@@ -256,7 +256,9 @@ function page(options = {}) {
   }
   const adapter = {
     ...adapterApi,
-    create: (createOptions) => adapterApi.create(Object.assign({}, createOptions, options.adapterOptions || {}, {
+    // Client mode unless a test asks for another: it needs no backend. The
+    // mode the page ships with has its own test ("as shipped").
+    create: (createOptions) => adapterApi.create(Object.assign({}, createOptions, { mode: 'client' }, options.adapterOptions || {}, {
       getSession: async () => {
         calls.sessions += 1
         return null
@@ -1198,6 +1200,16 @@ test('server mode: opening Messages saves the browser\'s timezone once, for eith
   assert.equal(client.calls.fetches.length, 0)
   // The switch is off: the chooser is asked for the chat alone, as before.
   assert.deepEqual(client.calls.chooserArgs, [[CONVERSATION]])
+})
+
+test('as shipped, the buttons ask JP\'s backend', async () => {
+  const p = page({ adapterOptions: { mode: undefined }, serverFetch: backend({ services: SERVICES }) })
+  await settle()
+  assert.deepEqual(p.calls.fetches.map((call) => call.url.split('/api:tCpV3oqd')[1]), ['/member/set_timezone/v3'])
+  await p.press('book', card())
+  assert.equal(p.calls.events[0].detail.mode, 'server')
+  assert.deepEqual(checks(p).map((call) => call.body), [{ conversation_id: CONVERSATION, request_id: 'req_c1' }])
+  assert.equal(p.calls.chooserArgs[0][1].startUtc, START)
 })
 
 test('server mode: Book asks the backend first, then opens booking for the backend\'s exact time only', async () => {
