@@ -368,6 +368,33 @@
   }
 
   /**
+   * A confirmed Paid call whose card hold failed: no money is held. Lockstep
+   * with the `$failed_no_pi` and `$failed_hold` admission of #2099. Without a
+   * PaymentIntent only reconciliation `failed` is proof that no hold exists.
+   * `mismatch` stays refused: staff check it first.
+   */
+  const PAID_FAILED_HOLD_STATUSES = [
+    'card_or_payment_declined',
+    'insufficient_funds',
+    'lost_or_stolen_card',
+    'expired_card',
+    'payment_intent_confirm_expired',
+    'auth_required',
+  ]
+
+  function paidFailedHoldState(booking) {
+    if (!paidFlag(booking) || bookingStatus(booking) !== 'confirmed') return false
+    if (!paidEnvironmentOpen(booking, PAID_HOLD_CANCEL_OPEN_ENVIRONMENTS)) return false
+    const status = clean(booking && booking.payment_status).toLowerCase()
+    const reconciliation = clean(booking && booking.payment_reconciliation_status).toLowerCase()
+    const failedStatus = PAID_FAILED_HOLD_STATUSES.includes(status)
+    if (clean(booking && booking.payment_intent) === '') {
+      return reconciliation === 'failed' && (failedStatus || status === 'waiting_for_intent')
+    }
+    return failedStatus && ['failed', 'reconciled', 'pending'].includes(reconciliation)
+  }
+
+  /**
    * The saved-card state P6 and P7 admit (no PaymentIntent yet): empty
    * payment_intent, `waiting_for_intent`, revision 0, reconciliation `ready`.
    * A missing revision fails closed.
@@ -748,12 +775,12 @@
           status === 'confirmed' &&
           Number.isFinite(start) &&
           start > reference + PAID_CONFIRMED_CANCEL_LEAD_MS) ||
-        // Gap B (JP 3a, 2026-10-23): a saved card with no hold yet stays
-        // cancellable until start. A Brand at or within 8 h is refused: there
+        // Gap B (JP 3a, 2026-10-23): a saved card with no hold yet, or with a
+        // failed hold (2026-12-30), stays cancellable until start. A Brand at or within 8 h is refused: there
         // is no hold to take the late-cancel fee from.
         (paid &&
           status === 'confirmed' &&
-          paidSavedCardState(booking) &&
+          (paidSavedCardState(booking) || paidFailedHoldState(booking)) &&
           (role === 'starter' ||
             (Number.isFinite(start) &&
               start > reference + PAID_LATE_CANCEL_FEE_WINDOW_MS))) ||
@@ -2800,6 +2827,7 @@
     PAID_PROPOSED_START_MESSAGE,
     FREE_CONFIRMED_PROPOSED_START_MESSAGE,
     paidHoldCancelAdmitted,
+    paidFailedHoldState,
     paidSavedCardState,
     paidPendingEditAdmitted,
     paidProposedStartAllowed,

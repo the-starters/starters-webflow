@@ -111,6 +111,37 @@ test('paidSavedCardState admits only the no-PaymentIntent saved-card state', () 
 
 /* ---------- P5: cancel a held confirmed Paid call ---------- */
 
+test('a failed hold can be cancelled by the Starter until start and by the Brand until 8 h before', () => {
+  const now = Date.now()
+  const failed = overrides => savedCard(Object.assign({
+    status: 'confirmed',
+    start: now + 20 * H,
+    payment_intent: 'pi_1',
+    payment_status: 'card_or_payment_declined',
+    payment_revision: 1,
+    payment_reconciliation_status: 'failed',
+  }, overrides))
+  for (const role of ['starter', 'brand']) {
+    for (const reconciliation of ['failed', 'reconciled', 'pending']) {
+      assert.equal(api.canCancel(role, failed({ payment_reconciliation_status: reconciliation }), now), true)
+    }
+    assert.equal(api.canCancel(role, failed({ payment_status: 'auth_required' }), now), true)
+    assert.equal(api.canCancel(role, failed({ payment_intent: null }), now), true)
+    // Wrong price terms: the hold was refused before any Stripe call.
+    assert.equal(api.canCancel(role, failed({ payment_intent: null, payment_status: 'waiting_for_intent', payment_revision: 0 }), now), true)
+    // Not proved: a hold can exist.
+    assert.equal(api.canCancel(role, failed({ payment_reconciliation_status: 'mismatch' }), now), false)
+    assert.equal(api.canCancel(role, failed({ payment_intent: null, payment_reconciliation_status: 'pending' }), now), false)
+    assert.equal(api.canCancel(role, failed({ payment_status: 'intent_captured' }), now), false)
+    assert.equal(api.canCancel(role, failed({ status: 'completed' }), now), false)
+    assert.equal(api.canCancel(role, failed({ start: now - 1 }), now), false)
+  }
+  assert.equal(api.canCancel('brand', failed({ start: now + LATE }), now), false)
+  assert.equal(api.canCancel('brand', failed({ start: now + LATE + 1 }), now), true)
+  assert.equal(api.canCancel('starter', failed({ start: now + 1000 }), now), true)
+  assert.equal(api.cancelFeeText('brand', failed(), now), api.CANCEL_FEE_TEXT.none)
+})
+
 test('P5: paidHoldCancelAdmitted needs a reconciled authorized hold on a confirmed Paid call', () => {
   assert.equal(api.paidHoldCancelAdmitted(held()), true)
   assert.equal(api.paidHoldCancelAdmitted(held({ is_paid: true, paid_meeting: undefined })), true)
@@ -150,13 +181,14 @@ test('P5: both participants can cancel a held Paid call until start, inside 48 h
   assert.equal(api.canCancel('brand', held({ start: now + H, brand_data: {} }), now), false)
 })
 
-test('P5: every other Paid payment state inside 48 h 15 min hides Cancel', () => {
+test('P5: every other Paid payment state inside 48 h 15 min hides Cancel, except a proved failed hold', () => {
   const now = Date.now()
   const states = [
     { payment_status: 'waiting_for_intent', payment_intent: null, payment_reconciliation_status: 'ready' },
-    { payment_status: 'auth_required' },
-    { payment_status: 'card_or_payment_declined' },
-    { payment_status: 'insufficient_funds' },
+    // A failed hold without a proved result stays hidden. The proved ones have their own test.
+    { payment_status: 'auth_required', payment_reconciliation_status: 'mismatch' },
+    { payment_status: 'card_or_payment_declined', payment_reconciliation_status: 'mismatch' },
+    { payment_status: 'insufficient_funds', payment_reconciliation_status: 'mismatch' },
     { payment_status: 'intent_cancelled' },
     { payment_status: 'intent_created', payment_reconciliation_status: 'pending' },
     { payment_status: 'intent_created', payment_reconciliation_status: 'failed' },
@@ -192,7 +224,7 @@ test('Gap B: a saved-card Paid call stays cancellable until start; a Brand is re
   for (const role of ['brand', 'starter']) {
     assert.equal(api.canCancel(role, { ...p4, start: now }, now), false, role + ' at start')
     assert.equal(api.canCancel(role, { ...p4, start: now - 1 }, now), false, role + ' after start')
-    // A failed hold keeps the JP 10-04 rule (3c): no cancel inside 48 h 15 min.
+    // A declined state with no PaymentIntent and no failed result is not proved, so it stays hidden.
     for (const state of ['card_or_payment_declined', 'auth_required']) {
       assert.equal(
         api.canCancel(role, { ...p4, payment_status: state, start: now + DAY }, now),
@@ -201,8 +233,10 @@ test('Gap B: a saved-card Paid call stays cancellable until start; a Brand is re
       )
     }
     // Every saved-card refusal inside 48 h 15 min stays hidden.
+    // The exception is a hold that failed before a PaymentIntent existed: it can be cancelled.
     for (const [label, override] of SAVED_CARD_REFUSALS) {
-      assert.equal(api.canCancel(role, { ...p4, ...override, start: now + DAY }, now), false, role + ' ' + label)
+      const open = label === 'reconciliation failed'
+      assert.equal(api.canCancel(role, { ...p4, ...override, start: now + DAY }, now), open, role + ' ' + label)
     }
   }
 })
