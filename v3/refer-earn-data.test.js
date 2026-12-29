@@ -805,6 +805,23 @@ test('Get paid: when earnings didn’t load the card sits above the columns on i
     assert.equal(slotted.panel.querySelector('[data-re-payout]'), null)
 })
 
+test('waiting for staff: the code shows, a note takes the place of the earnings, and there is no Get paid card', async () => {
+    const waiting = { status: 200, body: { ok: true, status: 'unconfirmed' } }
+    const { api } = load({ join: JOIN_READY, stats: waiting })
+    const result = await api.load({ base: API, memberstack: signedIn() })
+    assert.deepEqual([result.state, result.join.code, result.stats, result.unconfirmed], ['ready', 'MAYA', null, true])
+
+    const page = await earningsPage({ join: JOIN_READY, stats: waiting, 'payout-email': ON_FILE })
+    const note = page.layout.querySelector('.refer-earn_error')
+    assert.match(note.shown(), /^We’re checking your account\. Your code works, so you can share it now\./)
+    assert.equal(page.columns.style.display, 'none')
+    assert.equal(page.card, null)
+    assert.equal(page.payoutCalls().length, 0, 'the PayPal email isn’t even asked for')
+
+    const failed = await earningsPage({ join: JOIN_READY, stats: { status: 500, body: null }, 'payout-email': ON_FILE })
+    assert.match(failed.layout.querySelector('.refer-earn_error').shown(), /^We couldn’t load your earnings\./)
+})
+
 test('Get paid: a failed read shows a note and Try again, which reads again', async () => {
     const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': [{ status: 500, body: null }, NO_EMAIL] })
     assert.ok(page.card)
