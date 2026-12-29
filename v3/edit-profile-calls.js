@@ -52,8 +52,9 @@
  *              and keeps the Free call; the Paid call is created again. The calendar status and the call
  *              settings are read again (load()).
  *   Stripe     onboarding-v2-stripe.js + onboarding-stripe-view.js own the card
- *              ([data-onboarding-stripe="root"]); this module only listens to
- *              their 'starters:stripe-connect-state' event.
+ *              ([data-onboarding-stripe="root"]); this module listens to their
+ *              'starters:stripe-connect-state' event, and reads Stripe itself
+ *              only before a Paid save with an old status (refreshStripe()).
  *
  * One writer per action: each of hours, Free and Paid runs one request at a
  * time; a change made during a save runs once after it, and an unchanged
