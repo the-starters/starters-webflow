@@ -8,7 +8,7 @@ const { create, parseCard, toCustomData, cardText, fromMessageAction, EVENTS, EN
 
 const NOW = Date.parse('2026-12-15T12:00:00.000Z')
 const START = '2026-12-18T09:00:00.000Z'
-const CLOSES = '2026-12-18T07:00:00.000Z'
+const CLOSES = '2026-12-17T09:00:00.000Z'
 const CONVERSATION = 'conv_a1b2c3'
 const STAGING = 'the-starters-3-0.webflow.io'
 const BASE = 'https://x08a-5ko8-jj1r.n7c.xano.io/api:tCpV3oqd'
@@ -112,6 +112,7 @@ function setup(options = {}) {
     }),
   }
   if (options.getSession === null) delete adapterOptions.getSession
+  if (options.getBearer === null) delete adapterOptions.getBearer
   const adapter = create(adapterOptions, {
     window,
     fetch: http.fetch,
@@ -146,8 +147,37 @@ test('parseCard reads a well-formed card and returns callTypes as an array', () 
     brandTz: 'America/New_York',
     callTypes: ['free', 'paid'],
     callType: '',
+    bookingState: '',
+    previousStartUtc: '',
+    joinUrl: '',
+    cancelledBy: '',
   })
   assert.equal(parseCard({ ...OPEN_CUSTOM, status: 'booked', callType: 'paid' }).callType, 'paid')
+})
+
+test('parseCard reads what comes after a booking, and drops a value it cannot trust without losing the card', () => {
+  const booked = { ...OPEN_CUSTOM, status: 'booked', callType: 'free' }
+  for (const bookingState of ['pending', 'confirmed', 'completed']) assert.equal(parseCard({ ...booked, bookingState }).bookingState, bookingState)
+  assert.equal(parseCard({ ...booked, previousStartUtc: '2026-12-17T09:00:00Z' }).previousStartUtc, '2026-12-17T09:00:00.000Z')
+  for (const cancelledBy of ['starter', 'brand', 'expired']) {
+    const card = parseCard({ ...booked, status: 'call_cancelled', cancelledBy })
+    assert.deepEqual([card.status, card.cancelledBy], ['call_cancelled', cancelledBy])
+  }
+  assert.equal(parseCard({ ...OPEN_CUSTOM, status: 'slot_taken' }).status, 'slot_taken')
+  const odd = parseCard({ ...booked, bookingState: 'maybe', previousStartUtc: 'yesterday', cancelledBy: 'someone' })
+  assert.deepEqual([odd.status, odd.bookingState, odd.previousStartUtc, odd.cancelledBy], ['booked', '', '', ''])
+})
+
+test('a join link is any https address, on any call service, and nothing else', () => {
+  const joinUrl = (value) => parseCard({ ...OPEN_CUSTOM, status: 'booked', joinUrl: value }).joinUrl
+  for (const value of [
+    'https://meet.google.com/abc-defg-hij', 'https://us02web.zoom.us/j/123456789?pwd=abc', 'https://rooms.example:8443/abc',
+  ]) assert.equal(joinUrl(value), value)
+  for (const value of [
+    undefined, '', 'meet.google.com/abc', 'http://meet.google.com/abc', 'javascript:alert(1)', 'data:text/html,x',
+    // A name before the @ makes another host look like the call service.
+    'https://meet.google.com@evil.example/abc', 'https://user:pw@meet.google.com/abc',
+  ]) assert.equal(joinUrl(value), '', String(value))
 })
 
 test('parseCard rejects anything that is not a call_request card', () => {
@@ -175,9 +205,15 @@ test('toCustomData writes string values only, in the contract fields', () => {
   const custom = toCustomData(parseCard(OPEN_CUSTOM))
   assert.deepEqual(custom, OPEN_CUSTOM)
   for (const value of Object.values(custom)) assert.equal(typeof value, 'string')
-  assert.deepEqual(Object.keys(custom), api.CARD_FIELDS.filter((key) => key !== 'callType'))
-  const booked = toCustomData({ ...parseCard(OPEN_CUSTOM), status: 'booked', callType: 'free' })
-  assert.equal(booked.callType, 'free')
+  const afterBooking = ['callType', 'bookingState', 'previousStartUtc', 'joinUrl', 'cancelledBy']
+  assert.deepEqual(Object.keys(custom), api.CARD_FIELDS.filter((key) => !afterBooking.includes(key)))
+  // A card with everything set goes out and comes back the same.
+  const full = {
+    ...OPEN_CUSTOM, status: 'booked', callType: 'free', bookingState: 'confirmed', previousStartUtc: '2026-12-17T09:00:00.000Z',
+    joinUrl: 'https://meet.google.com/abc-defg-hij', cancelledBy: 'brand',
+  }
+  assert.deepEqual(toCustomData(parseCard(full)), full)
+  assert.deepEqual(Object.keys(toCustomData(parseCard(full))), [...api.CARD_FIELDS])
 })
 
 test('cardText shows the Brand time first, the Starter time when it differs, and no button markup', () => {
@@ -188,20 +224,50 @@ test('cardText shows the Brand time first, the Starter time when it differs, and
 })
 
 test('fromMessageAction maps a TalkJS custom message action event', () => {
-  const event = { action: 'book-call', conversation: { id: CONVERSATION }, message: { id: 'msg_card1', conversationId: 'other', custom: OPEN_CUSTOM } }
+  const event = { action: 'book-call', conversation: { id: CONVERSATION }, message: { id: 'msg_card1', conversationId: CONVERSATION, conversation: { id: CONVERSATION }, custom: OPEN_CUSTOM } }
   assert.deepEqual(fromMessageAction(event), { conversationId: CONVERSATION, messageId: 'msg_card1', custom: OPEN_CUSTOM })
   assert.deepEqual(fromMessageAction({ message: { id: 'm', conversationId: 'c2' } }), { conversationId: 'c2', messageId: 'm', custom: null })
+  // As TalkJS's UI raises it: the conversation sits on the message.
+  assert.deepEqual(
+    fromMessageAction({ action: 'starters-call-request-book', params: {}, message: { id: 'msg_card1', conversation: { id: CONVERSATION }, custom: OPEN_CUSTOM } }),
+    { conversationId: CONVERSATION, messageId: 'msg_card1', custom: OPEN_CUSTOM },
+  )
   assert.deepEqual(fromMessageAction(null), { conversationId: '', messageId: '', custom: null })
+})
+
+test('a click whose event names two different conversations is refused, with no event', async () => {
+  const mismatched = [
+    { conversation: { id: CONVERSATION }, message: { id: 'msg_card1', conversationId: 'dm_other', custom: OPEN_CUSTOM } },
+    { conversation: { id: 'dm_other' }, message: { id: 'msg_card1', conversation: { id: CONVERSATION }, custom: OPEN_CUSTOM } },
+    { message: { id: 'msg_card1', conversationId: CONVERSATION, conversation: { id: 'dm_other' }, custom: OPEN_CUSTOM } },
+  ]
+  for (const mode of ['client', 'server']) {
+    const { adapter, window, http } = setup({ mode, role: 'brand' })
+    const books = listen(window, EVENTS.book, false)
+    const declines = listen(window, EVENTS.decline, false)
+    for (const event of mismatched) {
+      const input = fromMessageAction({ action: 'starters-call-request-book', params: {}, ...event })
+      assert.equal(input.conversationId, '')
+      for (const action of ['book', 'decline']) {
+        const result = await adapter[action](input)
+        assert.equal(result.reason, 'invalid', mode + ' ' + action)
+        assert.equal(result.field, 'conversationId', mode + ' ' + action)
+      }
+    }
+    assert.equal(books.length, 0)
+    assert.equal(declines.length, 0)
+    assert.equal(http.calls.length, 0)
+  }
 })
 
 /* ------------------------------ config ------------------------------ */
 
-test('the mode is one value in the source, client until JP connects the backend', () => {
+test('the mode is one value in the source: JP\'s backend', () => {
   const source = fs.readFileSync(path.join(__dirname, 'call-request-adapter.js'), 'utf8')
   const assignments = source.match(/const CALL_REQUEST_MODE = '[a-z]+'/g)
-  assert.deepEqual(assignments, ["const CALL_REQUEST_MODE = 'client'"])
-  assert.equal(api.CALL_REQUEST_MODE, 'client')
-  assert.equal(create({}, { window: null, hostname: STAGING }).mode, 'client')
+  assert.deepEqual(assignments, ["const CALL_REQUEST_MODE = 'server'"])
+  assert.equal(api.CALL_REQUEST_MODE, 'server')
+  assert.equal(create({}, { window: null, hostname: STAGING }).mode, 'server')
 })
 
 test('create refuses an unknown mode, role or a non-https apiBase', () => {
@@ -289,15 +355,21 @@ test('client mode is refused off the staging site and localhost, even with START
   }
 })
 
-test('client mode answers too_soon when booking would already be closed', async () => {
+test('client mode answers too_soon when booking would already be closed: under 24 hours\' notice', async () => {
   const { adapter, talk } = setup()
-  const inside = new Date(NOW + 119 * 60 * 1000).toISOString()
+  assert.equal(api.CLIENT_CLOSE_HOURS, 24)
+  const day = 24 * 60 * 60 * 1000
+  const inside = new Date(NOW + day - 60 * 1000).toISOString()
+  const exactly = new Date(NOW + day).toISOString()
   const past = new Date(NOW - 1000).toISOString()
   assert.equal((await adapter.send({ ...SEND_INPUT, startUtc: inside })).reason, 'too_soon')
+  assert.equal((await adapter.send({ ...SEND_INPUT, startUtc: exactly })).reason, 'too_soon')
   assert.equal((await adapter.send({ ...SEND_INPUT, startUtc: past })).reason, 'too_soon')
   assert.equal(talk.calls.sends.length, 0)
-  const justOutside = new Date(NOW + 121 * 60 * 1000).toISOString()
-  assert.equal((await adapter.send({ ...SEND_INPUT, startUtc: justOutside })).ok, true)
+  const justOutside = new Date(NOW + day + 60 * 1000).toISOString()
+  const sent = await adapter.send({ ...SEND_INPUT, startUtc: justOutside })
+  assert.equal(sent.ok, true)
+  assert.equal(sent.request.closesUtc, new Date(NOW + 60 * 1000).toISOString())
 })
 
 test('client mode writes nothing for change and cancel', async () => {
@@ -443,6 +515,51 @@ test('server mode retries one 401 with a fresh bearer, then answers auth', async
   const noBearer = setup({ mode: 'server', getBearer: async () => '' })
   assert.equal((await noBearer.adapter.send(SEND_INPUT)).reason, 'auth')
   assert.equal(noBearer.http.calls.length, 0)
+})
+
+// The two shapes of window.getXanoAuthToken a Messages page can carry. Each
+// keeps one saved token and trades the Memberstack cookie for a new one only
+// when it has none or is told to refresh. The inline helper on the page reads
+// one value, getXanoAuthToken(forceRefresh = false), so any object counts as
+// "refresh"; scheduling-auth.js and scheduling-bridge.js read
+// getXanoAuthToken(options) and look at options.forceRefresh.
+function tokenHelper(shape) {
+  const helper = { trades: 0, args: [] }
+  let saved = null
+  helper.getXanoAuthToken = async function (value) {
+    helper.args.push(value)
+    const refresh = shape === 'inline' ? Boolean(value) : Boolean(value && value.forceRefresh)
+    if (refresh) saved = null
+    if (saved) return saved
+    helper.trades += 1
+    saved = 'xano-' + helper.trades
+    return saved
+  }
+  return helper
+}
+
+test('server mode reuses the page helper\'s saved Xano token and refreshes it only after a 401', async () => {
+  for (const shape of ['inline', 'options']) {
+    const helper = tokenHelper(shape)
+    const window = new EventTarget()
+    window.getXanoAuthToken = helper.getXanoAuthToken
+    const first = setup({
+      mode: 'server',
+      getBearer: null,
+      window,
+      responses: [{ status: 401, body: {} }, { status: 200, body: { request: serverRequest() } }],
+    })
+    assert.equal((await first.adapter.send(SEND_INPUT)).ok, true, shape)
+    assert.equal(first.http.calls[0].init.headers.Authorization, 'Bearer xano-1', shape)
+    assert.equal(first.http.calls[1].init.headers.Authorization, 'Bearer xano-2', shape)
+    // A later call on the same page reuses the saved token: no new trade.
+    const later = setup({ mode: 'server', getBearer: null, window, responses: [{ status: 200, body: { request: serverRequest() } }] })
+    assert.equal((await later.adapter.send(SEND_INPUT)).ok, true, shape)
+    assert.equal(later.http.calls[0].init.headers.Authorization, 'Bearer xano-2', shape)
+    // Never { forceRefresh: false }: the inline helper would read that object as "refresh".
+    assert.deepEqual(helper.args, [undefined, { forceRefresh: true }, undefined], shape)
+    assert.equal(helper.trades, 2, shape)
+  }
 })
 
 test('server mode reads the error reasons the UI shows', async () => {
@@ -763,7 +880,7 @@ test('as a browser script it sets window.StartersCallRequestAdapter once', () =>
   vm.runInContext(source, context)
   const loaded = window.StartersCallRequestAdapter
   assert.equal(typeof loaded.create, 'function')
-  assert.equal(loaded.CALL_REQUEST_MODE, 'client')
+  assert.equal(loaded.CALL_REQUEST_MODE, 'server')
   vm.runInContext(source, context)
   assert.equal(window.StartersCallRequestAdapter, loaded)
 })
@@ -832,14 +949,10 @@ function contractMismatches(markdown) {
 
   const paths = {}
   for (const cells of tableRows(section('### Who may call each endpoint'))) {
-    const match = /^`(talkjs\/[^`]+)`$/.exec(cells[1] || '')
+    const match = /^`((?:talkjs|member)\/[^`]+)`$/.exec(cells[1] || '')
     if (match) paths[cells[0]] = match[1]
   }
-  const expected = {
-    ...Object.fromEntries(Object.entries(ENDPOINTS).map(([name, endpoint]) => [name, endpoint.slice(1)])),
-    booked: 'talkjs/call-request/booked/v3',
-    expire: 'talkjs/call-request/expire/v3',
-  }
+  const expected = Object.fromEntries(Object.entries(ENDPOINTS).map(([name, endpoint]) => [name, endpoint.slice(1)]))
   if (!same(sorted(Object.entries(paths).map(String)), sorted(Object.entries(expected).map(String)))) problems.push('endpoints')
   for (const name of Object.keys(expected)) {
     if (!markdown.split('\n').includes('### ' + name)) problems.push(`no "### ${name}" section`)
@@ -866,7 +979,7 @@ test('the contract sync check fails on drift in either direction', () => {
     // A card field renamed in the contract.
     ['| `closesUtc` |', '| `closesAt` |'],
     // A reason in the contract that the adapter does not know.
-    ['| `calendar_clash` | 409 |', '| `calendar_full` | 409 | Made up | Made up. |\n| `calendar_clash` | 409 |'],
+    ['| `calendar_clash` | 400 |', '| `calendar_full` | 400 | Made up | Made up. |\n| `calendar_clash` | 400 |'],
     // A reason the adapter knows, missing from the contract.
     ['| `no_session` |', '| `no_chat` |'],
     // Changed UI text.
@@ -882,4 +995,265 @@ test('the contract sync check fails on drift in either direction', () => {
     assert.ok(CONTRACT.includes(from), 'fixture text is in the contract: ' + from)
     assert.notDeepEqual(contractMismatches(CONTRACT.replace(from, to)), [], 'drift not caught: ' + to)
   }
+})
+
+/* ------------------------------ analytics (US-007) ------------------------------ */
+
+const vm = require('node:vm')
+const { analyticsProps, trackAction, ANALYTICS_EVENTS, ANALYTICS_KEYS, MAX_HOURS_UNTIL_CALL } = api
+const HOUR = 3600 * 1000
+
+// A window on `hostname` whose StartersTrack records each call.
+function trackingWindow(hostname = STAGING, track) {
+  const calls = []
+  const win = { location: { hostname } }
+  win.StartersTrack = { track: track || ((name, props) => calls.push({ name, props: JSON.parse(JSON.stringify(props)) })) }
+  return { win, calls }
+}
+
+test('US-007: the six call request events and the five properties they may carry', () => {
+  assert.deepEqual(Object.values(ANALYTICS_EVENTS).sort(), [
+    'call_request_book_clicked',
+    'call_request_cancelled',
+    'call_request_decline_clicked',
+    'call_request_sent',
+    'call_request_suggestion_dismissed',
+    'call_request_suggestion_shown',
+  ])
+  assert.deepEqual([...ANALYTICS_KEYS], ['role', 'call_types', 'status', 'source', 'hours_until_call'])
+  assert.ok(Object.isFrozen(ANALYTICS_EVENTS) && Object.isFrozen(ANALYTICS_KEYS))
+})
+
+test('US-007: analyticsProps keeps the five allowed keys only and rejects every other key', () => {
+  const props = analyticsProps({
+    role: 'starter',
+    callTypes: ['paid', 'free'],
+    status: 'open',
+    source: 'ai',
+    startUtc: START,
+    // None of these may reach PostHog.
+    name: 'Brandy',
+    otherName: 'Brandy',
+    email: 'brandy@example.com',
+    memberId: 'mem_sb_brand00000000000000',
+    conversationId: CONVERSATION,
+    requestId: 'req_123',
+    messageId: 'msg_card1',
+    text: 'Yes, Thursday 5pm works for me',
+    quote: 'Thursday 5pm',
+    closesUtc: CLOSES,
+    starterTz: 'Asia/Manila',
+    brandTz: 'America/New_York',
+    label: 'Fri, 18 Dec · 5:00 PM',
+    platform: 'v9',
+    // The output names, passed in, are not read either.
+    call_types: ['free'],
+    hours_until_call: 1,
+  }, NOW)
+  assert.deepEqual(props, { role: 'starter', call_types: ['free', 'paid'], status: 'open', source: 'ai', hours_until_call: 69 })
+  assert.deepEqual(Object.keys(props).filter((key) => !ANALYTICS_KEYS.includes(key)), [])
+
+  // Any single key outside the allowlist gives an empty object.
+  for (const key of ['name', 'email', 'memberId', 'member_id', 'conversationId', 'conversation_id', 'requestId', 'request_id',
+    'messageId', 'text', 'message', 'startUtc_local', 'start_utc', 'time', 'timeOfDay', 'date', 'platform', 'call_types', 'hours_until_call', '__proto__']) {
+    const input = JSON.parse('{"' + key + '": "x"}')
+    assert.deepEqual(analyticsProps(input, NOW), {}, key)
+  }
+  // No details at all: no properties.
+  for (const input of [undefined, null, 'starter', 42, []]) assert.deepEqual(analyticsProps(input, NOW), {}, String(input))
+})
+
+test('US-007: each kept value must be one it may be', () => {
+  // Unknown values are dropped, not passed on.
+  assert.deepEqual(analyticsProps({ role: 'admin', callTypes: ['free', 'free'], status: 'pending', source: 'gpt' }, NOW), {})
+  assert.deepEqual(analyticsProps({ role: 'brand', callTypes: 'paid,free', status: 'expired', source: 'text' }, NOW),
+    { role: 'brand', call_types: ['free', 'paid'], status: 'expired', source: 'text' })
+  assert.deepEqual(analyticsProps({ callTypes: ['free', 'unknown'] }, NOW), {})
+  for (const status of api.STATUSES) assert.equal(analyticsProps({ status }, NOW).status, status)
+
+  // Whole hours from now to the start, rounded; never a time or a date.
+  const hoursFor = (startUtc, now = NOW) => analyticsProps({ startUtc }, now).hours_until_call
+  assert.equal(hoursFor(new Date(NOW + 26.4 * HOUR).toISOString()), 26)
+  assert.equal(hoursFor(new Date(NOW + 26.5 * HOUR).toISOString()), 27)
+  assert.equal(hoursFor(new Date(NOW + 26.5 * HOUR)), 27)
+  assert.equal(hoursFor('2026-12-15T14:00:00+01:00'), 1)
+  // A start already past counts as 0; one beyond a year and a day is capped.
+  assert.equal(hoursFor(new Date(NOW - 5 * HOUR).toISOString()), 0)
+  assert.equal(hoursFor(new Date(NOW + 900 * 24 * HOUR).toISOString()), MAX_HOURS_UNTIL_CALL)
+  assert.equal(MAX_HOURS_UNTIL_CALL, 366 * 24)
+  // No offset, not a time, or no clock: no hours at all.
+  for (const startUtc of ['2026-12-18T09:00', 'Thursday 5pm', '', null, 1734512400000]) {
+    assert.equal('hours_until_call' in analyticsProps({ startUtc }, NOW), false, String(startUtc))
+  }
+  assert.equal('hours_until_call' in analyticsProps({ startUtc: START }, NaN), false)
+  assert.equal(Number.isInteger(hoursFor(START)), true)
+})
+
+test('US-007: trackAction sends one event through window.StartersTrack with the allowed properties', () => {
+  const { win, calls } = trackingWindow()
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {
+    role: 'starter', callTypes: ['free'], status: 'open', source: 'ai', startUtc: START, conversationId: CONVERSATION, requestId: 'req_123',
+  }, { window: win, now: () => NOW }), true)
+  assert.deepEqual(calls, [{ name: 'call_request_sent', props: { role: 'starter', call_types: ['free'], status: 'open', source: 'ai', hours_until_call: 69 } }])
+  // localhost QA too.
+  for (const hostname of ['localhost', '127.0.0.1', 'The-Starters-3-0.Webflow.io']) {
+    const local = trackingWindow(hostname)
+    assert.equal(trackAction(ANALYTICS_EVENTS.bookClicked, { role: 'brand' }, { window: local.win, now: () => NOW }), true, hostname)
+    assert.equal(local.calls.length, 1, hostname)
+  }
+})
+
+test('US-007: trackAction refuses an unknown event name and every host but staging and localhost, even with STARTERS_DEBUG', () => {
+  const { win, calls } = trackingWindow()
+  for (const name of ['call_request_booked', 'form_submitted', '', undefined, 'CALL_REQUEST_SENT']) {
+    assert.equal(trackAction(name, { role: 'starter' }, { window: win, now: () => NOW }), false, String(name))
+  }
+  assert.deepEqual(calls, [])
+  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'hirethestarters.com', 'other-site.webflow.io',
+    'the-starters-3-0.webflow.io.evil.example', 'abc.trycloudflare.com', '']) {
+    const off = trackingWindow(hostname)
+    off.win.STARTERS_DEBUG = true
+    for (const name of Object.values(ANALYTICS_EVENTS)) {
+      assert.equal(trackAction(name, { role: 'starter' }, { window: off.win, now: () => NOW }), false, hostname)
+    }
+    assert.deepEqual(off.calls, [], hostname)
+  }
+})
+
+test('US-007: trackAction never throws: no window, no tracker, a tracker that throws, or a window that throws', () => {
+  const noTracker = { location: { hostname: STAGING } }
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {}, { window: noTracker }), false)
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {}, { window: { location: { hostname: STAGING }, StartersTrack: { track: 'no' } } }), false)
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {}, { window: null }), false)
+  const throwing = trackingWindow(STAGING, () => {
+    throw new Error('posthog down')
+  })
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, { role: 'starter' }, { window: throwing.win, now: () => NOW }), false)
+  const hostile = {}
+  Object.defineProperty(hostile, 'location', { get() { throw new Error('blocked') } })
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, {}, { window: hostile }), false)
+  const badNow = trackingWindow()
+  assert.equal(trackAction(ANALYTICS_EVENTS.sent, { startUtc: START }, { window: badNow.win, now: () => { throw new Error('clock') } }), false)
+  assert.deepEqual(badNow.calls, [])
+})
+
+// utils/posthog-track.js in a sandbox on `hostname`, with a posthog whose
+// capture records each call (or `capture`).
+function posthogTrackPage(hostname, capture) {
+  const captured = []
+  const sandbox = {
+    location: { host: hostname, hostname, pathname: '/messages' },
+    document: { addEventListener() {} },
+    addEventListener() {},
+    MutationObserver: function () {},
+    getComputedStyle: () => ({}),
+    setTimeout() {},
+    clearTimeout() {},
+    Error,
+    URL,
+  }
+  sandbox.window = sandbox
+  if (capture !== null) {
+    sandbox.posthog = { capture: capture || ((name, props) => captured.push({ name, props: JSON.parse(JSON.stringify(props)) })) }
+  }
+  vm.createContext(sandbox)
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'utils', 'posthog-track.js'), 'utf8'), sandbox)
+  return { sandbox, captured }
+}
+
+test('US-007: through the real utils/posthog-track.js, posthog.capture gets the event once with the allowed keys and platform only', () => {
+  const page = posthogTrackPage(STAGING)
+  assert.equal(trackAction(ANALYTICS_EVENTS.declineClicked, {
+    role: 'brand', callTypes: 'free,paid', status: 'open', startUtc: START, conversationId: CONVERSATION, messageId: 'msg_card1',
+  }, { window: page.sandbox, now: () => NOW }), true)
+  assert.equal(page.captured.length, 1)
+  assert.equal(page.captured[0].name, 'call_request_decline_clicked')
+  assert.deepEqual(page.captured[0].props, { platform: 'v3', role: 'brand', call_types: ['free', 'paid'], status: 'open', hours_until_call: 69 })
+  assert.deepEqual(Object.keys(page.captured[0].props).filter((key) => ![...ANALYTICS_KEYS, 'platform'].includes(key)), [])
+})
+
+test('US-007: with PostHog missing or throwing, the real posthog-track.js swallows it and trackAction returns normally', () => {
+  const missing = posthogTrackPage(STAGING, null)
+  assert.doesNotThrow(() => trackAction(ANALYTICS_EVENTS.sent, { role: 'starter' }, { window: missing.sandbox, now: () => NOW }))
+  const throwing = posthogTrackPage(STAGING, () => {
+    throw new Error('capture failed')
+  })
+  assert.doesNotThrow(() => trackAction(ANALYTICS_EVENTS.sent, { role: 'starter' }, { window: throwing.sandbox, now: () => NOW }))
+})
+
+/* ---------------------------- check and timezone ---------------------------- */
+
+test('server mode check brings the request up to date and names what can be booked at its time', async () => {
+  const { adapter, http } = setup({
+    mode: 'server',
+    role: 'brand',
+    responses: [{ status: 200, body: {
+      request: serverRequest(),
+      services: [
+        { call_type: 'free', config_id: 'cfg-free', duration: 30, price_cents: 0, currency: 'USD' },
+        { call_type: 'paid', config_id: 'cfg-paid', duration: 60, price_cents: 10000, currency: 'USD' },
+        // Nothing the page could book.
+        { call_type: 'group', config_id: 'cfg-x', duration: 30 },
+        { call_type: 'free', config_id: '', duration: 30 },
+        { call_type: 'free', config_id: 'cfg-y', duration: 0 },
+        null,
+      ],
+    } }],
+  })
+  const result = await adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })
+  assert.equal(http.calls.length, 1)
+  assert.equal(http.calls[0].url, BASE + '/talkjs/call-request/check/v3')
+  assert.deepEqual(http.calls[0].body, { conversation_id: CONVERSATION, request_id: 'req_123' })
+  assert.equal(result.ok, true)
+  assert.equal(result.request.status, 'open')
+  assert.equal(result.request.startUtc, START)
+  assert.deepEqual(result.services, [
+    { callType: 'free', configId: 'cfg-free', duration: 30 },
+    { callType: 'paid', configId: 'cfg-paid', duration: 60 },
+  ])
+})
+
+test('either person may check a request, and a closed one comes back with no services', async () => {
+  for (const role of ['starter', 'brand']) {
+    const { adapter } = setup({ mode: 'server', role, responses: [{ status: 200, body: { request: serverRequest({ status: 'slot_taken' }) } }] })
+    const result = await adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })
+    assert.equal(result.request.status, 'slot_taken')
+    assert.deepEqual(result.services, [])
+  }
+  const lost = setup({ mode: 'server', responses: [{ status: 404, body: { message: 'not_found' } }] })
+  assert.equal((await lost.adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })).reason, 'not_found')
+})
+
+test('saveTimezone sends the browser\'s zone, or the one it is given, and never a made-up one', async () => {
+  const { adapter, http } = setup({ mode: 'server', responses: [
+    { status: 200, body: { timezone: 'x' } }, { status: 200, body: { timezone: 'America/New_York' } },
+  ] })
+  const own = Intl.DateTimeFormat().resolvedOptions().timeZone
+  assert.deepEqual(await adapter.saveTimezone(), { ok: true, mode: 'server', timezone: own })
+  assert.equal((await adapter.saveTimezone('America/New_York')).ok, true)
+  assert.deepEqual(http.calls.map((call) => call.url), [BASE + '/member/set_timezone/v3', BASE + '/member/set_timezone/v3'])
+  assert.deepEqual(http.calls.map((call) => call.body), [{ timezone: own }, { timezone: 'America/New_York' }])
+  for (const zone of ['Mars/Olympus', '', null, 5]) {
+    const refused = await adapter.saveTimezone(zone)
+    assert.equal(refused.reason, 'invalid')
+    assert.equal(refused.field, 'timezone')
+  }
+  assert.equal(http.calls.length, 2)
+})
+
+test('saveTimezone and check retry one 401 with a fresh bearer', async () => {
+  const zone = setup({ mode: 'server', responses: [{ status: 401 }, { status: 200, body: { timezone: 'Asia/Dubai' } }] })
+  assert.equal((await zone.adapter.saveTimezone('Asia/Dubai')).ok, true)
+  assert.deepEqual(zone.bearerCalls, [{ forceRefresh: false }, { forceRefresh: true }])
+  const check = setup({ mode: 'server', responses: [{ status: 401 }, { status: 401 }] })
+  assert.equal((await check.adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })).reason, 'auth')
+})
+
+test('client mode calls neither: the switch is off', async () => {
+  const { adapter, http } = setup()
+  assert.equal((await adapter.check({ conversationId: CONVERSATION, requestId: 'req_123' })).reason, 'backend_not_connected')
+  assert.equal((await adapter.saveTimezone()).reason, 'backend_not_connected')
+  assert.equal(http.calls.length, 0)
+  assert.equal((await adapter.check({ conversationId: '', requestId: 'req_123' })).field, 'conversationId')
+  assert.equal((await adapter.check({ conversationId: CONVERSATION, requestId: 'no spaces' })).field, 'requestId')
 })

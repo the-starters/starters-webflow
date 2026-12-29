@@ -236,8 +236,8 @@ test('refresh gets a new server token for the same subject', async () => {
   assert.equal(issued, 2)
   assert.equal(refreshed, token({ exp: NOW_SECONDS + 302 }))
   assert.deepEqual(JSON.parse(JSON.stringify(state.calls.xanoTokenArgs)), [
-    { forceRefresh: false },
-    { forceRefresh: false },
+    null,
+    null,
   ])
 })
 
@@ -257,7 +257,62 @@ test('Xano bridge receives the force-refresh option on retry', async () => {
   })
   await open(state)
   assert.deepEqual(JSON.parse(JSON.stringify(state.calls.xanoTokenArgs)), [
-    { forceRefresh: false },
+    null,
+    { forceRefresh: true },
+  ])
+})
+
+// Models the inline Messages helper, getXanoAuthToken(forceRefresh = false):
+// any truthy argument drops the saved bearer and trades the Memberstack
+// cookie again. Opening the session and authorizing a conversation must share
+// one trade.
+function inlineMessagesHelper(trades) {
+  let saved = null
+  return async (forceRefresh = false) => {
+    if (forceRefresh) saved = null
+    if (saved) return saved
+    trades.count += 1
+    saved = 'xano-bearer-' + trades.count
+    return saved
+  }
+}
+
+test('inline Messages helper trades the Memberstack cookie once per page', async () => {
+  const trades = { count: 0 }
+  const state = harness()
+  state.xanoTokenLookup(inlineMessagesHelper(trades))
+  await open(state)
+  await state.api.authorizeConversation({
+    clientOwner: 'messages-v3',
+    counterpartId: 'mem_sb_memberb',
+  })
+  assert.equal(trades.count, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(state.calls.xanoTokenArgs)), [
+    null,
+    null,
+  ])
+})
+
+test('inline Messages helper trades again only after a 401', async () => {
+  const trades = { count: 0 }
+  let requests = 0
+  const state = harness({
+    fetch: async () => {
+      requests += 1
+      if (requests === 1) return jsonResponse({ error: 'expired bearer' }, 401)
+      return jsonResponse({
+        token: token(),
+        me_id: 'mem_sb_membera',
+        data_environment: 'test',
+        expires_in_seconds: 300,
+      })
+    },
+  })
+  state.xanoTokenLookup(inlineMessagesHelper(trades))
+  await open(state)
+  assert.equal(trades.count, 2)
+  assert.deepEqual(JSON.parse(JSON.stringify(state.calls.xanoTokenArgs)), [
+    null,
     { forceRefresh: true },
   ])
 })
@@ -282,7 +337,7 @@ test('token issuance retries one 401 with a refreshed Xano bearer', async () => 
   assert.equal(state.calls.sessions.length, 1)
   assert.equal(state.calls.fetches.length, 2)
   assert.deepEqual(JSON.parse(JSON.stringify(state.calls.xanoTokenArgs)), [
-    { forceRefresh: false },
+    null,
     { forceRefresh: true },
   ])
 })
@@ -1279,8 +1334,8 @@ test('conversation authorization retries one 401 without changing its intent', a
   assert.equal(receipt.conversationId, 'dm_v1_0123456789abcdef')
   assert.equal(authorizationRequests, 2)
   assert.deepEqual(JSON.parse(JSON.stringify(state.calls.xanoTokenArgs)), [
-    { forceRefresh: false },
-    { forceRefresh: false },
+    null,
+    null,
     { forceRefresh: true },
   ])
   const authorizationBodies = state.calls.fetches
@@ -1320,8 +1375,8 @@ test('conversation authorization denial is not retried', async () => {
 
   assert.equal(authorizationRequests, 1)
   assert.deepEqual(JSON.parse(JSON.stringify(state.calls.xanoTokenArgs)), [
-    { forceRefresh: false },
-    { forceRefresh: false },
+    null,
+    null,
   ])
 })
 

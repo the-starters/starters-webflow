@@ -277,9 +277,15 @@
     if (typeof window.getXanoAuthToken !== 'function') {
       throw authenticationError('Xano authentication bridge is unavailable')
     }
-    var sharedToken = await window.getXanoAuthToken({
-      forceRefresh: Boolean(forceRefresh),
-    })
+    // The page helpers treat any truthy argument as a refresh: the inline
+    // Messages helper reads getXanoAuthToken(forceRefresh = false), so even
+    // { forceRefresh: false } traded the Memberstack cookie again on every
+    // TalkJS token. Pass no argument to reuse the saved bearer, and
+    // { forceRefresh: true } only when a refresh is wanted. Both the inline
+    // helper and scheduling-auth.js read that object form correctly.
+    var sharedToken = forceRefresh
+      ? await window.getXanoAuthToken({ forceRefresh: true })
+      : await window.getXanoAuthToken()
     if (!sharedToken) throw authenticationError('Xano bearer is unavailable')
     return sharedToken
   }

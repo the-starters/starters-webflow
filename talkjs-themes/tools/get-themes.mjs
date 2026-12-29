@@ -9,10 +9,23 @@
 // of the tooling picks it up automatically as the newest snapshot. Naming it
 // yourself is supported but no longer required — the old flow, where you chose
 // a filename the tools did not know about, is what made stale snapshots easy.
+//
+// TALKJS_TARGET=test reads the TalkJS TEST app instead of the live one, and
+// its snapshot goes to the test snapshot folder (a named <outfile> must be in
+// that folder too, so a test snapshot can never pass for a live one).
 import { writeFileSync } from 'node:fs';
-import { getThemes, writeSnapshot, SNAPSHOT_DIR } from './lib.mjs';
+import { getThemes, writeSnapshot, mustTarget, assertPathForTarget, SNAPSHOT_DIR } from './lib.mjs';
 
+const target = mustTarget({ request: true });
 const out = process.argv.find((a, i) => i >= 2 && !a.startsWith('--'));
+if (out) {
+  try {
+    assertPathForTarget(out, target, 'snapshot file');
+  } catch (e) {
+    console.error(`ABORT — ${e.message}`);
+    process.exit(1);
+  }
+}
 
 const { text, json } = await getThemes();
 let path;

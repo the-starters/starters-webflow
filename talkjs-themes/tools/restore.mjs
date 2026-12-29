@@ -15,7 +15,14 @@
 //
 // If there is NO snapshot at all, this tool cannot help you — the committed
 // folder is the fallback and `promote-to-real.mjs` is the tool for it.
-import { mustLoadBackup, putThemes, getThemes, diffThemes, snapshotArg, resolveSnapshotPath, SNAPSHOT_DIR } from './lib.mjs';
+//
+// The LIVE app is the default. TALKJS_TARGET=test restores into the TalkJS
+// TEST app instead, and only from a test snapshot; a test snapshot is refused
+// on the live target, and a live one on the test target.
+import { mustLoadBackup, putThemes, getThemes, diffThemes, snapshotArg, resolveSnapshotPath, mustTarget, SNAPSHOT_DIR } from './lib.mjs';
+
+// First, before reading anything: which app, or a refusal (exit 1).
+const target = mustTarget();
 
 const argv = process.argv.slice(2);
 const KNOWN = new Set(['--all', '--yes', '--confirm', '--snapshot']);
@@ -43,7 +50,8 @@ for (let i = 0; i < argv.length; i++) {
 // variables set in a file nobody reads mid-incident, and restoring the wrong
 // snapshot looks exactly like restoring the right one.
 console.log(`restore:`);
-console.log(`  snapshot dir    : ${SNAPSHOT_DIR}  [${process.env.TALKJS_SNAPSHOT_DIR ? '$TALKJS_SNAPSHOT_DIR' : 'derived'}]`);
+console.log(`  talkjs app      : ${target.label}`);
+console.log(`  snapshot dir    : ${SNAPSHOT_DIR}  [${process.env.TALKJS_SNAPSHOT_DIR || process.env.TALKJS_TEST_SNAPSHOT_DIR ? 'from the environment' : 'derived'}]`);
 console.log(`  $TALKJS_SNAPSHOT: ${process.env.TALKJS_SNAPSHOT || '(unset)'}`);
 console.log(`  using snapshot  : ${resolveSnapshotPath(snapshotArg(argv)) || '(none found)'}`);
 
@@ -65,6 +73,8 @@ if (!confirm) {
   console.log('\ndry run — re-run with --confirm to actually PUT');
   process.exit(0);
 }
+// The confirmed path talks to TalkJS: the key must fit the target first.
+mustTarget({ request: true });
 
 const beforeRes = await getThemes().catch((e) => {
   console.error(`could not read the account before restoring: ${e.message}`);
