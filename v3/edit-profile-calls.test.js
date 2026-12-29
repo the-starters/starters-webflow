@@ -983,6 +983,17 @@ test('an edit of an active Paid call shows the Stripe reason when the new read s
   assert.match(page.paidStatus.textContent, /finish your Stripe setup/)
 })
 
+test('a second edit after the charges-off block still shows the Stripe reason and saves nothing', async () => {
+  const page = await ready({ paid: { services: [paidService()], readiness: STALE } })
+  page.server.stripeNow = { stripe_charges_enabled: false }
+  await turnPaidOn(page, 'New title', '250')
+  await turnPaidOn(page, 'Newer title', '300')
+  assert.equal(page.writesTo(STRIPE_STATUS).length, 1, 'the status is fresh after the first read')
+  assert.equal(page.writesTo(PAID_UPSERT).length, 0)
+  assert.equal(page.paidRow.getAttribute('data-edit-calls-state'), 'blocked')
+  assert.match(page.paidStatus.textContent, /finish your Stripe setup/)
+})
+
 test('an edit of an active Paid call still saves when the Stripe read fails (as before)', async () => {
   const page = await ready({ paid: { services: [paidService()], readiness: STALE }, fail: { [STRIPE_STATUS]: 500 } })
   await turnPaidOn(page, 'New title', '250')

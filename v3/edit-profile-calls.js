@@ -305,20 +305,18 @@
     // Only the dashboard kept the Stripe status fresh, so a Starter who came
     // straight here could not save a Paid call (Kaeser 2026-12-29). Reads Stripe
     // again when the status is older than 24 h. A failed read changes nothing.
-    // Returns true when Stripe was read.
     async function refreshStripe() {
       const readiness = paid.readiness
       if (readiness.calendar_connected !== true || readiness.availability_configured !== true ||
-          readiness.stripe_connect_linked !== true || readiness.stripe_readiness_fresh === true) return false
+          readiness.stripe_connect_linked !== true || readiness.stripe_readiness_fresh === true) return
       setRow('paid', 'saving')
       try {
         await controller.post(STRIPE_READ, {})
       } catch (error) {
         warn('stripe status read failed', error && error.message)
-        return false
+        return
       }
       paid = await readPaid()
-      return true
     }
 
     // An older onboarding-calendar.js has no kept Paid call: nothing to do then.
@@ -543,9 +541,11 @@
           }
           // The server takes an edited Paid call off the public profile when the
           // Stripe status is old, so read Stripe before the edit too.
-          if (current && await refreshStripe()) {
-            const blocker = paidBlocker(paid)
-            if (blocker) return setRow('paid', 'blocked', blocker)
+          if (current) {
+            await refreshStripe()
+            if (paid.readiness.stripe_connect_linked !== true || paid.readiness.stripe_charges_enabled !== true) {
+              return setRow('paid', 'blocked', paidBlocker(paid))
+            }
           }
           setRow('paid', 'saving')
           await controller.post(PAID + 'upsert/v3', {
