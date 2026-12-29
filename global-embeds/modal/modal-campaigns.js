@@ -26,8 +26,11 @@
     'July', 'August', 'September', 'October', 'November', 'December'];
   const normalize = (path) => path.replace(/\/+$/, '') || '/';
   const currentPath = () => normalize(window.location.pathname);
+  // The setup pop-up (v3/starter-setup-gate.js) does not block a campaign: the campaign gets ready
+  // behind it and opens once it has closed. Any other open dialog still stops the campaign.
+  const setupOpen = () => Boolean(document.querySelector('dialog[data-setup-gate][open]'));
   const blocked = () => SKIP_PATHS.some((path) => currentPath() === path || currentPath().startsWith(path + '/')) ||
-    Boolean(document.querySelector('dialog[open]'));
+    Array.from(document.querySelectorAll('dialog[open]')).some((dialog) => !dialog.hasAttribute('data-setup-gate'));
 
   function dateBoundary(value, end) {
     if (!value) return end ? Infinity : -Infinity;
@@ -114,6 +117,61 @@
     return null;
   }
 
+  // Rows with data-popup-skip-affiliates="true" (the Friends of The Starters invite) do not show
+  // to signed-in members who already joined the affiliate program. The answer comes from our own
+  // affiliate server (aff-api /me, the-starters/marketplace-ops), asked once per page with the
+  // member's Memberstack token; a joined member is then remembered in this browser under
+  // thestarters:aff-joined:<member id> (the sign-up page v3/affiliate-join.js writes it too).
+  // Any failure or timeout skips the row for this page view only. Under ?popup-as= the rule
+  // follows the override list: "affiliate" counts as joined, otherwise not.
+  const AFF_API = 'https://fquyhwkttuhxjzfrdhjt.supabase.co/functions/v1/aff-api';
+  const AFF_JOINED_PREFIX = 'thestarters:aff-joined:';
+  const AFF_JOINED_STATUSES = ['ready', 'pending', 'suspended', 'needs_review'];
+  const AFF_TIMEOUT_MS = 4000;
+  // aff-api runs next to its database (Singapore), not near the visitor: it makes several
+  // database calls per request (same pin as v3/affiliate-join.js).
+  const AFF_REGION_PIN = '?forceFunctionRegion=ap-southeast-1';
+  const skipsAffiliates = (entry) => entry.value('skip-affiliates') === 'true';
+
+  function affApiBase() {
+    const value = typeof window.STARTERS_AFF_API_BASE === 'string' ? window.STARTERS_AFF_API_BASE.trim() : '';
+    return /^https:\/\/[^\s/]+(\/\S*)?$/.test(value) ? value.replace(/\/+$/, '') : AFF_API;
+  }
+
+  async function askAffiliateServer() {
+    const memberstack = window.$memberstackDom;
+    if (!memberstack || typeof memberstack.getMemberCookie !== 'function') return 'affiliate-unknown';
+    const current = await memberstack.getCurrentMember();
+    const id = current?.data?.id;
+    if (typeof id !== 'string' || !id) return 'affiliate-unknown';
+    try { if (window.localStorage.getItem(AFF_JOINED_PREFIX + id) === '1') return 'affiliate'; } catch (_) {}
+    const token = await memberstack.getMemberCookie();
+    if (typeof token !== 'string' || !token) return 'affiliate-unknown';
+    const response = await window.fetch(affApiBase() + '/me' + AFF_REGION_PIN, {
+      method: 'POST', mode: 'cors', credentials: 'omit',
+      headers: { 'content-type': 'text/plain;charset=UTF-8' }, body: JSON.stringify({ member_token: token }),
+    });
+    const reply = response?.ok ? await response.json() : null;
+    if (reply?.ok !== true) return 'affiliate-unknown';
+    if (reply.status === 'none') return null;
+    if (reply.status === 'not_eligible') return 'affiliate-not-eligible';
+    if (!AFF_JOINED_STATUSES.includes(reply.status)) return 'affiliate-unknown';
+    try { window.localStorage.setItem(AFF_JOINED_PREFIX + id, '1'); } catch (_) {}
+    return 'affiliate';
+  }
+
+  let affiliateCheck;
+  function affiliateReason() {
+    if (overrides) return Promise.resolve(overrides.has('affiliate') ? 'affiliate' : null);
+    if (!affiliateCheck) {
+      affiliateCheck = Promise.race([
+        askAffiliateServer(),
+        new Promise((resolve) => setTimeout(() => resolve('affiliate-timeout'), AFF_TIMEOUT_MS)),
+      ]).catch(() => 'affiliate-unknown');
+    }
+    return affiliateCheck;
+  }
+
   function openOffsiteLinksInNewTab(dialog) {
     for (const link of dialog.querySelectorAll('a[href]')) {
       let url;
@@ -158,6 +216,17 @@
     return record('shown');
   }
 
+  // Waits for the next modal-close, which modal.js fires after the fade. Resolves true when this
+  // tab was hidden meanwhile: Connect Stripe opens a new tab and returns to the dashboard there,
+  // so the campaign may already have been shown in that tab.
+  function modalClosed() {
+    return new Promise((resolve) => {
+      let wasHidden = false;
+      document.addEventListener('visibilitychange', () => { wasHidden = true; }, { once: true });
+      window.addEventListener('modal-close', () => resolve(wasHidden), { once: true });
+    });
+  }
+
   async function choose(sourceUrl) {
     try {
       if (blocked()) return null;
@@ -184,6 +253,17 @@
         }
         if (blocked() || currentPath() !== path) return null;
       }
+      if (audience !== 'signed-out' && candidates.some(skipsAffiliates)) {
+        const reason = await affiliateReason();
+        if (blocked() || currentPath() !== path) return null;
+        if (reason) {
+          for (let i = candidates.length - 1; i >= 0; i -= 1) {
+            if (!skipsAffiliates(candidates[i])) continue;
+            debug(candidates[i].key, reason);
+            candidates.splice(i, 1);
+          }
+        }
+      }
       const requiresSignals = candidates.some((entry) => DATE_RULES.some((rule) => ruleValue(entry, rule) !== null));
       let signals;
       if (requiresSignals && !overrides) {
@@ -198,6 +278,11 @@
       const selected = unseen[0];
       if (!selected || blocked()) return null;
       const entry = await modal.load(sourceUrl, selected.key, { open: false });
+      while (entry && setupOpen()) {
+        const wasHidden = await modalClosed();
+        if (await modal.audience() !== audience) return null;
+        if (wasHidden && await modal.history.hasShown(selected.key) !== false) return null;
+      }
       if (!entry || blocked() || currentPath() !== path || selected.start > Date.now() || selected.end < Date.now() || behaviour(selected, audience, signals)) return null;
       openOffsiteLinksInNewTab(entry.el);
       entry.open();

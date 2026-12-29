@@ -30,6 +30,7 @@ explain how source changes reach Webflow.
 - [Auth route](AUTH-ROUTE-WIRING.md) — login routing and auth-page loader.
 - [Route guard](ROUTE-GUARD-WIRING.md) — sitewide access and role routing.
 - [Staff preview guard](STAFF-PREVIEW-GUARD-WIRING.md) — page-scoped, fail-closed staff-only gate for pages not launched yet.
+- [Google sign-up recovery](SIGNUP-GOOGLE-RECOVERY-WIRING.md) — next-step line and event when the Google window closes before a sign-up completes.
 - [Onboarding v2 Stripe step](ONBOARDING-V2-STRIPE-WIRING.md) — Stripe status, start and submit gate on the staff-only `/starter-onboarding-v2`.
 - [Edit Profile v2 Calls tab](EDIT-PROFILE-CALLS-WIRING.md) — load and autosave of hours, Free and Paid calls, Google and Stripe connect on the staff-only `/starter-edit-profile-test`.
 - [Onboarding v2 calendar step](ONBOARDING-CALENDAR-WIRING.md) — hours, platform-calendar default and Google connect on the staff-only `/starter-onboarding-v2`.
@@ -55,6 +56,7 @@ explain how source changes reach Webflow.
 
 - [Hire profile](HIRE-PROFILE-WIRING.md) — public profile data, ownership, and service routing.
 - [Starter profile claim](STARTER-PROFILE-CLAIM-WIRING.md) — premade-profile QR claim wiring, authority, and release proof.
+- [Affiliate sign-up page](AFFILIATE-JOIN-WIRING.md) — Friends of The Starters sign-up, code and link (unreleased).
 - [Agency profile](AGENCY-PROFILE-WIRING.md) — the public profile's Agency section.
 - [Profile portfolio](PROFILE-PORTFOLIO-WIRING.md) — Highlights and case studies.
 - [Direct-hire project form](PROJECT-FORM-WIRING.md) — Brand Contract Generation form.

@@ -11,6 +11,7 @@
 //   node scripts/staging-messages-e2e.mjs --send-test-card  # owner's go only
 //   node scripts/staging-messages-e2e.mjs --read-time [--expect-thursday-5pm]
 //   node scripts/staging-messages-e2e.mjs --seed-thursday-5pm  # owner's go only
+//   node scripts/staging-messages-e2e.mjs --seed-thursday-5pm --reseed  # owner's go only
 //   node scripts/staging-messages-e2e.mjs --local-code --call-request-row
 //   node scripts/staging-messages-e2e.mjs --local-code --send-suggested-request  # owner's go only
 //
@@ -44,7 +45,10 @@
 // --seed-thursday-5pm (owner's go only, once) runs the full check, then sends
 // the two owner-approved chat messages that set that time up: one as the test
 // Starter, then the reply as the test Brand, each through its own page's
-// TalkJS session, and reads each back.
+// TalkJS session, and reads each back. With --reseed (owner's go only) it
+// sends the same pair again, once, and only when the conversation already
+// has the pair, the newest pair's Thursday 17:00 has passed, and with a fresh
+// pair the row check would expect the next Thursday's suggestion.
 //
 // US-004, the Starter's call request row. --local-code makes this checker's
 // own Chrome serve this checkout's v3/messages.js, messages-calls.js,
@@ -64,6 +68,28 @@
 // --send-suggested-request (owner's go only, US-004 e2e 3) does all of that,
 // then sends the suggested time once through the row's own buttons and checks
 // the row shows Request sent for it.
+//
+// US-007, PostHog. Staging's PostHog is the real project, so every signed-in
+// /messages page this checker opens wraps window.posthog.capture before any
+// page script runs: call_request_* captures are recorded in the page as
+// their name, their property keys and the keys whose value is not allowed
+// (checked in the page, never kept), and are never sent; other captures go
+// through unchanged. --call-request-row checks one
+// call_request_suggestion_shown for the suggestion (no call_request_* event
+// with Request sent), --send-suggested-request exactly one call_request_sent
+// for its send, and --card-buttons one call_request_book_clicked per Book
+// press and one call_request_decline_clicked on the Decline press, before its
+// confirm. Every one carries exactly its allowed keys, each with a value it
+// may have. It prints names and keys, never a value.
+//
+// US-005, the call request card. --theme <name> (with --local-code) serves
+// messages.js with its TALKJS_THEME line naming that theme, a clone such as
+// the-starters-3-0-qa, in this checker's Chrome only. --screenshot <dir>
+// (with the full check or --call-request-row) saves one PNG of each role's
+// chat pane after its checks into <dir>, a folder outside git, and prints the
+// file names only. --screenshot-height <px> makes that tab taller and
+// stretches the chat pane (a fixed 45rem on the Messages page) to fill it, in
+// the checker's tab only. None of them sends anything.
 //
 // Exit codes: 0 every check passed, 1 a check failed, 2 setup missing (no
 // saved session, Chrome, or a bad argument). Guide:
@@ -167,15 +193,68 @@ const SEED_POLL_MS = 1000;
 const SEED_EXTRA_MS = 3 * 60 * 1000;
 // Page answers that end a wait for a seed message; others are retried.
 const FINAL_SEED_READ_REASONS = Object.freeze(['not_allowed', 'off_staging']);
+// The seed is a pair: the Starter's question and the Brand's reply.
+const SEED_PAIR = Object.keys(SEED_MESSAGES).length;
 
 // --local-code. Exactly these files, at exactly this jsDelivr folder (what
 // staging /messages loads since the 2026-12-15 head switch), are served from
 // this checkout in the checker's own Chrome. Nothing else is intercepted.
 export const LOCAL_CODE_BASE = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/';
-export const LOCAL_CODE_FILES = Object.freeze(['messages.js', 'messages-calls.js', 'messages-call-request.js', 'call-request-adapter.js']);
+export const LOCAL_CODE_FILES = Object.freeze(['messages.js', 'messages-calls.js', 'messages-call-request.js', 'call-request-adapter.js', 'call-request-card-actions.js']);
 export const LOCAL_CODE_DIR = fileURLToPath(new URL('../v3/', import.meta.url));
-// The files only a Starter's page may request.
+// The Starter's row files (US-004): the row and the adapter it sends with.
 export const CALL_REQUEST_FILES = Object.freeze(['messages-call-request.js', 'call-request-adapter.js']);
+// The file only a Starter's page may request.
+export const STARTER_ONLY_FILES = Object.freeze(['messages-call-request.js']);
+// What a Brand's page loads on staging since US-006: the two Messages files,
+// the adapter and the card buttons.
+export const BRAND_LOCAL_FILES = Object.freeze(['messages.js', 'messages-calls.js', 'call-request-adapter.js', 'call-request-card-actions.js']);
+
+// --card-buttons (US-006), on the Brand's page. Read only: it presses the
+// card's buttons inside the TalkJS chat, closes the Schedule a call chooser
+// without picking anything, and confirms Decline only in client mode, where
+// the adapter writes nothing.
+export const CARD_EVENTS_KEY = '__startersCardButtonsE2E';
+export const CARD_BOOK_EVENT = 'starters:call-request-book';
+export const CARD_DECLINE_EVENT = 'starters:call-request-decline';
+// A card counts as bookable for the check only when booking stays open at
+// least this long, so it cannot close while the check runs.
+export const CARD_BUTTONS_LEAD_MS = 10 * 60 * 1000;
+// Set in the page before the one Decline confirm, so a second press refuses.
+export const DECLINE_CONFIRM_KEY = '__startersCardDeclineConfirmed';
+export const CHOOSER_MODALS = Object.freeze(['popup-booking-main', 'popup-booking', 'popup-stripe-card']);
+const CARD_BUTTONS_WAIT_MS = 20000;
+// The booking modals close with an animation: how long the checker waits for
+// it, and how many times it asks.
+const CHOOSER_CLOSE_WAIT_MS = 1500;
+const CHOOSER_CLOSE_TRIES = 4;
+// The early Book check holds this availability read (a GET that
+// v3/messages-calls.js makes for the selected chat) until after the press.
+export const AVAILABILITY_READ_URL = 'https://x08a-5ko8-jj1r.n7c.xano.io/api:KZf7nFnk/profile/starter/calls/v3';
+const EARLY_BOOK_WAIT_MS = 1500;
+// The stuck Book check keeps that read held for good: Book gives up after
+// 10 s (ANSWER_MS in v3/messages-calls.js), so the note is due before this.
+const STUCK_BOOK_WAIT_MS = 15000;
+const CARD_BUTTONS_EXTRA_MS = 2 * 60 * 1000;
+
+// --theme <name> (with --local-code, US-005): the served v3/messages.js gets
+// this one line with the theme name swapped, in this checker's Chrome only, so
+// a clone theme (the-starters-3-0-qa) renders on staging. The file in the
+// checkout is never changed.
+export const MESSAGES_THEME_LINE = "const TALKJS_THEME = 'the-starters-3-0'";
+export const THEME_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+// --screenshot <dir> (US-005): after the role's checks, one PNG of its chat
+// pane (#talkjs-container), at a fixed desktop size, into a folder outside git.
+export const SCREENSHOT_CONTAINER = '#talkjs-container';
+export const SCREENSHOT_VIEWPORT = Object.freeze({ width: 1280, height: 900 });
+const SCREENSHOT_SETTLE_MS = 2500;
+// --screenshot-height <px>: a taller tab for the capture. The Messages page
+// gives #talkjs-container a fixed height (Webflow class messages-app_container,
+// height 45rem), so a taller tab alone shows no more chat; with this option
+// the checker also stretches the pane, in its own tab only, down to the
+// bottom of the taller tab, so older messages fit in the capture.
+export const SCREENSHOT_HEIGHT_RANGE = Object.freeze({ min: 600, max: 2400 });
 
 // --call-request-row and --send-suggested-request (US-004).
 export const ROW_SUGGEST_LIMIT_MS = 5000;
@@ -194,6 +273,63 @@ const SUGGESTED_EXTRA_MS = 3 * 60 * 1000;
 export const PANEL_MARKER = 'starters-call-request-panel';
 // Set in the Starter's page before the one suggested send, so a second click refuses.
 export const SUGGESTED_SENT_KEY = '__startersSuggestedRequestSent';
+
+// US-007, PostHog. Staging's PostHog posts to the real project, so every
+// signed-in /messages page this checker opens wraps window.posthog.capture
+// before any page script runs (installCaptureRecorder): call_request_*
+// captures are recorded in the page, as their name, their property keys and
+// the keys whose value is not one it may be (never a value), and never
+// forwarded; every other capture goes through unchanged. Checker only:
+// nothing in v3/ knows about it.
+export const CAPTURE_RECORDER_KEY = '__startersCallRequestCaptures';
+// Marks the recorder's own capture function.
+export const CAPTURE_RECORDER_MARK = '__startersE2eCaptureRecorder';
+export const CALL_REQUEST_EVENT_PREFIX = 'call_request_';
+// The six events (v3/call-request-adapter.js ANALYTICS_EVENTS; a unit test
+// fails on drift).
+export const CALL_REQUEST_EVENTS = Object.freeze({
+  shown: 'call_request_suggestion_shown',
+  dismissed: 'call_request_suggestion_dismissed',
+  sent: 'call_request_sent',
+  cancelled: 'call_request_cancelled',
+  book: 'call_request_book_clicked',
+  decline: 'call_request_decline_clicked',
+});
+// What a call_request_* capture may carry: the adapter's ANALYTICS_KEYS,
+// and `platform`, which utils/posthog-track.js adds to every event.
+export const CALL_REQUEST_EVENT_KEYS = Object.freeze(['role', 'call_types', 'status', 'source', 'hours_until_call', 'platform']);
+// The keys each checked event carries, exactly, as the checker's runs make
+// them: the suggestion has no call types or status; the send came from the
+// suggestion, so it has a source; the Brand's presses have no source.
+export const CALL_REQUEST_EVENT_EXPECTED_KEYS = Object.freeze({
+  [CALL_REQUEST_EVENTS.shown]: Object.freeze(['hours_until_call', 'platform', 'role', 'source']),
+  [CALL_REQUEST_EVENTS.sent]: Object.freeze(['call_types', 'hours_until_call', 'platform', 'role', 'source', 'status']),
+  [CALL_REQUEST_EVENTS.book]: Object.freeze(['call_types', 'hours_until_call', 'platform', 'role', 'status']),
+  [CALL_REQUEST_EVENTS.decline]: Object.freeze(['call_types', 'hours_until_call', 'platform', 'role', 'status']),
+});
+// The values each key may carry, checked in the page by the recorder, which
+// keeps only the names of the keys that fail (v3/call-request-adapter.js
+// analyticsProps; a unit test fails on drift). `role` is the side that sends
+// the event; `platform` is what utils/posthog-track.js sets on the staging
+// site; `hours_until_call` is a whole number from 0 to
+// CALL_REQUEST_MAX_HOURS.
+export const CALL_REQUEST_EVENT_ROLES = Object.freeze({
+  [CALL_REQUEST_EVENTS.shown]: 'starter',
+  [CALL_REQUEST_EVENTS.dismissed]: 'starter',
+  [CALL_REQUEST_EVENTS.sent]: 'starter',
+  [CALL_REQUEST_EVENTS.cancelled]: 'starter',
+  [CALL_REQUEST_EVENTS.book]: 'brand',
+  [CALL_REQUEST_EVENTS.decline]: 'brand',
+});
+export const CALL_REQUEST_EVENT_VALUES = Object.freeze({
+  call_types: Object.freeze([Object.freeze(['free']), Object.freeze(['paid']), Object.freeze(['free', 'paid'])]),
+  status: Object.freeze(['open', 'replaced', 'cancelled', 'declined', 'expired', 'booked', 'slot_taken', 'call_cancelled']),
+  source: Object.freeze(['ai', 'text']),
+  platform: Object.freeze(['v3']),
+});
+export const CALL_REQUEST_MAX_HOURS = 366 * 24;
+// The recorder keeps at most this many captures per page.
+export const CAPTURE_RECORD_LIMIT = 200;
 
 export const CHECK_TIMEOUT_MS = 30000;
 const POLL_MS = 250;
@@ -250,8 +386,12 @@ export const CHECKS = Object.freeze({
   seedSent: (role) => `${role}: Thursday seed message sent`,
   seedShows: (role) => `${role}: Thursday seed message shows in the conversation`,
   seedStarterSeen: 'brand: the Starter\'s Thursday seed message shows for the Brand',
+  reseedAllowed: 'starter: re-seed allowed: the newest seed\'s Thursday 5pm has passed and the row would suggest the next one',
   localCodeSource: 'setup: local code files',
   localCodeServed: (role) => `${role}: this checkout's Messages code served`,
+  localCodeTheme: (theme) => `setup: served messages.js uses theme ${theme}`,
+  screenshotDir: 'setup: screenshot folder',
+  screenshot: (role) => `${role}: chat pane screenshot saved`,
   rowShows: 'starter: call request row shows',
   rowQuery: 'starter: the row files carry the page tag\'s query',
   // The one state the row must show, decided from the conversation's cards
@@ -271,11 +411,26 @@ export const CHECKS = Object.freeze({
   suggestedSent: 'starter: suggested request sent through the row',
   suggestedShows: 'starter: the row shows Request sent for the suggested time',
   suggestedCard: 'starter: the sent card is the newest open card at the suggested time',
+  cardButtonsInstalled: 'brand: card buttons installed as a Brand',
+  cardButtonsNotOpen: 'brand: Book this call on a card that is no longer open shows the note and nothing else',
+  // Whether the chat holds an open card from the Starter to press (e2e 1, 2).
+  cardButtonsOpenCard: (found) => `brand: an open, bookable card from the Starter: ${found ? 'found' : 'not decided'}`,
+  cardButtonsBookEvent: 'brand: Book this call raises the book event with the card\'s requestId',
+  cardButtonsChooser: 'brand: Book this call opens the Schedule a call chooser (closed again, nothing booked)',
+  cardButtonsEarlyBook: 'brand: Book this call pressed while availability is still loading waits, then opens the chooser (closed again, nothing booked)',
+  cardButtonsStuckBook: 'brand: Book this call whose availability recheck hangs gives up with a note, and the next press opens the chooser (closed again, nothing booked)',
+  cardButtonsDecline: 'brand: Decline asks first, then calls adapter.decline (client mode writes nothing)',
+  // US-007: PostHog captures, recorded in the page and never sent.
+  rowShownEvent: 'starter: one call_request_suggestion_shown recorded for the suggestion, allowed keys and values only',
+  rowNoShownEvent: 'starter: no call_request_* event recorded while the row shows Request sent',
+  suggestedSentEvent: 'starter: exactly one call_request_sent recorded for the send, allowed keys and values only',
+  cardButtonsBookEvents: 'brand: one call_request_book_clicked recorded per Book this call press, allowed keys and values only',
+  cardButtonsDeclineEvent: 'brand: one call_request_decline_clicked recorded on the Decline press, before the confirm, allowed keys and values only',
   run: 'run',
 });
 
 const USAGE = [
-  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time [--expect-thursday-5pm] | --seed-thursday-5pm | [--local-code] [--call-request-row | --send-suggested-request]]',
+  'Usage: node scripts/staging-messages-e2e.mjs [--sign-in [starter|brand] | --canary-only | --smoke | --forget-sessions [starter|brand] | --send-test-card | --read-time [--expect-thursday-5pm] | --seed-thursday-5pm [--reseed] | [--local-code [--theme <name>]] [--call-request-row | --send-suggested-request | --card-buttons] [--screenshot <dir> [--screenshot-height <px>]]]',
   '  (no flag)                          check /messages for the test Starter and Brand with their saved sessions',
   '  --sign-in [starter|brand]          open Chrome so a person signs in by hand, then save that session',
   '                                     (no role: Starter, then Brand)',
@@ -290,15 +445,39 @@ const USAGE = [
   '                                     in the Starter\'s timezone (run it right after --seed-thursday-5pm)',
   '  --seed-thursday-5pm                the full check, then SENDS TWO chat messages: the Starter asks for Thursday',
   '                                     at 5pm, the Brand accepts (owner\'s go only, once; TalkJS may notify both)',
-  '  --local-code                       with the full check, --call-request-row or --send-suggested-request: this',
-  '                                     checker\'s Chrome serves this checkout\'s four Messages files instead of @main',
+  '  --seed-thursday-5pm --reseed       the same two messages AGAIN (owner\'s go only, once), only when the newest',
+  '                                     pair\'s Thursday 5pm has passed and the row would then suggest the next one',
+  '  --local-code                       with the full check, --call-request-row, --send-suggested-request or',
+  '                                     --card-buttons: this checker\'s Chrome serves this checkout\'s five Messages files',
+  '                                     instead of @main',
   '  --call-request-row                 the full check, then the Starter\'s call request row (panel or overlay, the',
   '                                     row files carry the tag\'s query, then the one state the conversation\'s cards',
   '                                     call for: the Thursday 5pm suggestion within 5 s and the picker, or Request',
-  '                                     sent for it with Change and Cancel; read-time count) and no row for the Brand;',
+  '                                     sent for it with Change and Cancel; read-time count; one PostHog',
+  '                                     call_request_suggestion_shown recorded) and no row for the Brand;',
   '                                     sends nothing (read-time may make one OpenAI call on Xano)',
   '  --send-suggested-request           --call-request-row, then SENDS ONE call request card through the row\'s own',
-  '                                     buttons and checks Request sent for (owner\'s go only; TalkJS may email the Brand)',
+  '                                     buttons and checks Request sent for and exactly one call_request_sent recorded',
+  '                                     (owner\'s go only; TalkJS may email the Brand)',
+  '  --card-buttons                     the full check, then on the Brand\'s page the card\'s Book this call and Decline',
+  '                                     (US-006): Book on a card that is no longer open shows the note; with an open',
+  '                                     card, Book raises the event and opens the Schedule a call chooser (closed again,',
+  '                                     nothing picked) and Decline asks first, then calls adapter.decline (client mode',
+  '                                     only, which writes nothing); one PostHog call_request_book_clicked or',
+  '                                     call_request_decline_clicked recorded per press. Sends, books and pays',
+  '                                     nothing. Needs no --theme: staging\'s TalkJS app draws the card with the',
+  '                                     default the-starters-3-0 theme',
+  '  (PostHog)                          every signed-in /messages page records its call_request_* captures in the',
+  '                                     page (names, keys and the keys whose value is not allowed; never a value)',
+  '                                     and never sends them to PostHog',
+  '  --theme <name>                     with --local-code: the served messages.js uses this TalkJS theme (a clone such',
+  '                                     as the-starters-3-0-qa); checker only, the checkout is not changed',
+  '  --screenshot <dir>                 with the full check, --call-request-row or --card-buttons: after each role\'s',
+  '                                     checks, save a PNG of its chat pane into <dir> (outside git); with',
+  '                                     --card-buttons also the Brand\'s notes and Decline dialog as they show;',
+  '                                     prints file names only',
+  '  --screenshot-height <px>           with --screenshot: a tab 1280 x <px> (600 to 2400, default 900), with the chat',
+  '                                     pane stretched to its bottom in this tab only, so older messages fit',
   'To switch a role to another account: --forget-sessions <role>, then --sign-in <role>.',
   `Saved sessions live in ${SESSION_DIR_ENV} (default ~/${DEFAULT_SESSION_SUBDIR}), never inside git.`,
   'Exit codes: 0 all checks passed, 1 a check failed, 2 setup missing.',
@@ -396,16 +575,49 @@ export function errorReason(error) {
 // `--flag=<role>`) and the mode each one selects. No role means both.
 const ROLE_FLAGS = Object.freeze({ '--sign-in': 'sign-in', '--forget-sessions': 'forget' });
 // The modes --local-code may go with: the ones that open signed-in /messages.
-const LOCAL_CODE_MODES = Object.freeze(['full', 'call-request-row', 'send-suggested-request']);
+const LOCAL_CODE_MODES = Object.freeze(['full', 'call-request-row', 'send-suggested-request', 'card-buttons']);
+// The modes --screenshot may go with: the ones that send nothing.
+const SCREENSHOT_MODES = Object.freeze(['full', 'call-request-row', 'card-buttons']);
+// What a screenshot shows: the chat pane after a role's checks, or (with
+// --card-buttons) the Brand's pane while a card note or the Decline dialog
+// is up.
+export const SCREENSHOT_MOMENTS = Object.freeze(['chat', 'not-open-note', 'book-note', 'book-checking', 'decline-confirm', 'decline-note']);
+// Flags that take a value (`--flag <value>` or `--flag=<value>`). The value is
+// never echoed in an error: it may be something typed by mistake.
+const VALUE_FLAGS = Object.freeze({ '--theme': 'theme', '--screenshot': 'screenshot', '--screenshot-height': 'screenshotHeight' });
 
 export function parseArgs(argv) {
   const modes = new Set();
   let roles = null;
   let expectThursday = false;
   let localCode = false;
+  let reseed = false;
+  const values = {};
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     const flag = Object.keys(ROLE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
+    const valueFlag = Object.keys(VALUE_FLAGS).find((name) => arg === name || arg.startsWith(`${name}=`));
+    if (valueFlag) {
+      const key = VALUE_FLAGS[valueFlag];
+      if (key in values) throw new Error(`use ${valueFlag} once`);
+      let value;
+      if (arg === valueFlag) {
+        value = argv[index + 1];
+        index += 1;
+      } else value = arg.slice(valueFlag.length + 1);
+      if (typeof value !== 'string' || !value.trim() || value.startsWith('-')) throw new Error(`${valueFlag} needs a value`);
+      if (key === 'theme' && !THEME_NAME_PATTERN.test(value)) throw new Error('--theme takes a TalkJS theme name, for example the-starters-3-0-qa');
+      if (key === 'screenshotHeight') {
+        const px = /^\d{1,5}$/.test(value) ? Number(value) : NaN;
+        if (!(px >= SCREENSHOT_HEIGHT_RANGE.min && px <= SCREENSHOT_HEIGHT_RANGE.max)) {
+          throw new Error(`--screenshot-height takes a whole number of pixels from ${SCREENSHOT_HEIGHT_RANGE.min} to ${SCREENSHOT_HEIGHT_RANGE.max}`);
+        }
+        values[key] = px;
+        continue;
+      }
+      values[key] = value;
+      continue;
+    }
     if (arg === '--canary-only') modes.add('canary');
     else if (arg === '--smoke') modes.add('smoke');
     // Exact flag only: it sends a message, so no other spelling selects it.
@@ -416,6 +628,7 @@ export function parseArgs(argv) {
     else if (arg === '--call-request-row') modes.add('call-request-row');
     // Exact flag only: it sends a call request card.
     else if (arg === '--send-suggested-request') modes.add('send-suggested-request');
+    else if (arg === '--card-buttons') modes.add('card-buttons');
     else if (arg === '--local-code') {
       if (localCode) throw new Error('use --local-code once');
       localCode = true;
@@ -423,6 +636,11 @@ export function parseArgs(argv) {
     else if (arg === '--expect-thursday-5pm') {
       if (expectThursday) throw new Error('use --expect-thursday-5pm once');
       expectThursday = true;
+    }
+    // Exact flag only: with --seed-thursday-5pm it sends two chat messages again.
+    else if (arg === '--reseed') {
+      if (reseed) throw new Error('use --reseed once');
+      reseed = true;
     }
     else if (flag) {
       if (modes.has(ROLE_FLAGS[flag])) throw new Error(`use ${flag} once`);
@@ -439,13 +657,23 @@ export function parseArgs(argv) {
     // Echo only flag-shaped arguments: a value typed by mistake may be a secret.
     else throw new Error(/^--?[A-Za-z][A-Za-z-]{0,40}$/.test(arg) ? `unknown argument ${arg}` : 'unknown argument');
   }
-  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions, --send-test-card, --read-time, --seed-thursday-5pm, --call-request-row and --send-suggested-request');
+  if (modes.size > 1) throw new Error('use only one of --canary-only, --smoke, --sign-in, --forget-sessions, --send-test-card, --read-time, --seed-thursday-5pm, --call-request-row, --send-suggested-request and --card-buttons');
   const mode = modes.size ? [...modes][0] : 'full';
   if (expectThursday && mode !== 'read-time') throw new Error('use --expect-thursday-5pm only with --read-time');
-  if (localCode && !LOCAL_CODE_MODES.includes(mode)) throw new Error('use --local-code only with the full check, --call-request-row or --send-suggested-request');
+  if (reseed && mode !== 'seed-thursday-5pm') throw new Error('use --reseed only with --seed-thursday-5pm');
+  if (localCode && !LOCAL_CODE_MODES.includes(mode)) throw new Error('use --local-code only with the full check, --call-request-row, --send-suggested-request or --card-buttons');
+  if ('theme' in values && !localCode) throw new Error('use --theme only with --local-code');
+  if ('screenshot' in values && !SCREENSHOT_MODES.includes(mode)) throw new Error('use --screenshot only with the full check, --call-request-row or --card-buttons');
+  if ('screenshotHeight' in values && !('screenshot' in values)) throw new Error('use --screenshot-height only with --screenshot');
   if (expectThursday) return { mode, expect: 'thursday-5pm' };
-  if (localCode) return { mode, localCode: true };
-  return Object.values(ROLE_FLAGS).includes(mode) ? { mode, roles } : { mode };
+  if (Object.values(ROLE_FLAGS).includes(mode)) return { mode, roles };
+  const result = { mode };
+  if (reseed) result.reseed = true;
+  if (localCode) result.localCode = true;
+  if ('theme' in values) result.theme = values.theme;
+  if ('screenshot' in values) result.screenshotDir = values.screenshot;
+  if ('screenshotHeight' in values) result.screenshotHeight = values.screenshotHeight;
+  return result;
 }
 
 // The process watchdog: --sign-in waits for a person, the other modes do not.
@@ -456,6 +684,7 @@ export function runTimeoutMs(args) {
   if (args && args.mode === 'seed-thursday-5pm') return RUN_TIMEOUT_MS + SEED_EXTRA_MS;
   if (args && args.mode === 'call-request-row') return RUN_TIMEOUT_MS + ROW_EXTRA_MS;
   if (args && args.mode === 'send-suggested-request') return RUN_TIMEOUT_MS + ROW_EXTRA_MS + SUGGESTED_EXTRA_MS;
+  if (args && args.mode === 'card-buttons') return RUN_TIMEOUT_MS + CARD_BUTTONS_EXTRA_MS;
   return RUN_TIMEOUT_MS;
 }
 
@@ -1168,6 +1397,7 @@ const LOCAL_CODE_SIGNATURES = Object.freeze({
   'messages-calls.js': 'StartersMessagesCalls',
   'messages-call-request.js': 'StartersMessagesCallRequest',
   'call-request-adapter.js': 'StartersCallRequestAdapter',
+  'call-request-card-actions.js': 'StartersCallRequestCardActions',
 });
 
 export function evaluateLocalCodeSources(sources) {
@@ -1180,19 +1410,91 @@ export function evaluateLocalCodeSources(sources) {
   return pass(name);
 }
 
-// Which local files a role's page was served. Both roles load messages.js
-// and messages-calls.js; only the Starter also loads the two call request files.
+// Which local files a role's page was served. The Starter loads all five;
+// the Brand loads the two Messages files, the adapter and the card buttons
+// (US-006), never the row.
 export function evaluateLocalCodeServed(role, served) {
   const name = CHECKS.localCodeServed(role);
   const count = (file) => (served && Number(served[file])) || 0;
-  const wanted = role === 'starter' ? LOCAL_CODE_FILES : ['messages.js', 'messages-calls.js'];
+  const wanted = role === 'starter' ? LOCAL_CODE_FILES : BRAND_LOCAL_FILES;
   const missing = wanted.filter((file) => count(file) === 0);
   if (missing.length) return fail(name, `the page did not load ${missing.join(', ')} from this checkout`);
   if (role !== 'starter') {
-    const extra = CALL_REQUEST_FILES.filter((file) => count(file) > 0);
+    const extra = STARTER_ONLY_FILES.filter((file) => count(file) > 0);
     if (extra.length) return fail(name, `the Brand's page loaded ${extra.join(', ')}`);
   }
   return { ...pass(name), detail: wanted.join(', ') };
+}
+
+// --theme: the local messages.js with its one TALKJS_THEME line naming
+// `theme`, or null when the file does not hold exactly one such line (then
+// the run stops at setup rather than serve an unknown theme).
+export function withThemeName(source, theme) {
+  if (typeof source !== 'string' || typeof theme !== 'string' || !THEME_NAME_PATTERN.test(theme)) return null;
+  const parts = source.split(MESSAGES_THEME_LINE);
+  if (parts.length !== 2) return null;
+  return parts.join(`const TALKJS_THEME = '${theme}'`);
+}
+
+export function evaluateLocalCodeTheme(theme, swapped) {
+  const name = CHECKS.localCodeTheme(theme);
+  return typeof swapped === 'string' && swapped.includes(`const TALKJS_THEME = '${theme}'`)
+    ? pass(name)
+    : fail(name, 'v3/messages.js does not hold exactly one TALKJS_THEME line to swap', { setup: true });
+}
+
+// --screenshot: the folder, with ~ expanded, refused inside a git work tree
+// (a screenshot of a member's chat must never be committed).
+export function checkScreenshotDir(value, { cwd = process.cwd(), home = homedir() } = {}) {
+  const raw = String(value || '').trim();
+  const expanded = raw === '~' ? home : raw.startsWith('~/') ? join(home, raw.slice(2)) : raw;
+  const dir = resolve(cwd, expanded);
+  const result = !raw
+    ? fail(CHECKS.screenshotDir, 'no folder given', { setup: true })
+    : findGitWorkTree(dir)
+      ? fail(CHECKS.screenshotDir, 'the folder is inside a git work tree; pick one outside git', { setup: true })
+      : pass(CHECKS.screenshotDir);
+  return { dir, result };
+}
+
+// "starter-chat.20261216-101500.png" (UTC). Dots between the parts keep every
+// run of letters, digits and dashes short, so the printed name is never
+// mistaken for a token by sanitize().
+export function screenshotFileName(role, date = new Date(), moment = 'chat') {
+  if (!ROLES.includes(role)) throw new Error('unknown role');
+  if (!SCREENSHOT_MOMENTS.includes(moment)) throw new Error('unknown screenshot moment');
+  const iso = date.toISOString();
+  return `${role}-${moment}.${iso.slice(0, 10).replace(/-/g, '')}-${iso.slice(11, 19).replace(/:/g, '')}.png`;
+}
+
+// A --card-buttons capture of the Brand's pane while a note or the Decline
+// dialog shows. The PASS line names the file only.
+export const momentCheckName = (moment) => `brand: screenshot of the ${moment.replace(/-/g, ' ')} saved`;
+export function evaluateMomentScreenshot(moment, saved) {
+  const name = momentCheckName(moment);
+  if (!saved || typeof saved.file !== 'string' || !saved.file) return fail(name, (saved && saved.reason) || 'no screenshot was taken');
+  return { ...pass(name), detail: saved.file };
+}
+
+// The DevTools capture clip for the chat pane's box ({ x, y, width, height }
+// in page pixels), or null when the box is missing or empty.
+export function screenshotClip(box) {
+  if (!box || typeof box !== 'object') return null;
+  const values = [box.x, box.y, box.width, box.height].map(Number);
+  if (!values.every(Number.isFinite)) return null;
+  const [x, y, width, height] = values;
+  if (width < 1 || height < 1 || x < 0 || y < 0) return null;
+  return { x: Math.floor(x), y: Math.floor(y), width: Math.ceil(width), height: Math.ceil(height), scale: 1 };
+}
+
+// The PASS line names the file only, never the folder.
+export function evaluateScreenshot(role, saved) {
+  const name = CHECKS.screenshot(role);
+  if (!saved || typeof saved.file !== 'string' || !saved.file) return fail(name, (saved && saved.reason) || 'no screenshot was taken');
+  // With --screenshot-height, the stretched pane's height too, so a run shows
+  // the pane really grew.
+  const detail = Number.isInteger(saved.paneHeight) ? `${saved.file}, pane ${saved.paneHeight} px` : saved.file;
+  return { ...pass(name), detail };
 }
 
 // The conversation_id of a read-time POST body, or ''.
@@ -1325,20 +1627,32 @@ export function evaluateRowInTime(value, mode = 'suggest') {
   return result({ ...pass(name), detail: `${seconds.toFixed(1)} s` });
 }
 
+// The row's booked call (Figma G, bookedCall in v3/messages-call-request.js)
+// stays until the call ends: start plus 30 minutes for a Free Call, 60 for a
+// Paid Call or an unknown type.
+export const BOOKED_CALL_MINUTES = Object.freeze({ free: 30, paid: 60 });
+
 // The one state the Starter's row must show, decided from the conversation
 // alone (pageRowConversation), never from the row, with the row's own rules
-// (openRequest and rowView in v3/messages-call-request.js):
+// (openRequest, bookedCall and rowView in v3/messages-call-request.js):
 //   'sent'     this Starter's newest open, still-bookable card is at the agreed
 //              time, and no chat message newer than it could settle another
 //              time (only the seed messages, which agree that time, may be
 //              newer). The suggestion would be the open request's own time,
 //              which the row never suggests.
-//   'suggest'  no such card; or the newest one is at another time and older
-//              than every seed message, so the agreed time is the newer word.
-//   null       anything else: the check cannot know what the row should show,
-//              and `reason` says why in fixed words.
-// `read`: { ok, now, cards: [{ status, startUtc, closesUtc, createdAt }],
-// chat: [{ createdAt, seed }] }; `expectedStartUtc`: the agreed Thursday 5pm.
+//   'suggest'  no open card and no booked call that has not ended; or the
+//              newest such card (the open one first) is at another time and
+//              older than both messages of the newest seed pair, so the agreed
+//              time is the newer word. Only the newest pair counts: a re-seed
+//              (--reseed) leaves older pairs behind, and the row pins its
+//              suggestion to the newest message holding the AI's quote.
+//   null       anything else, including a booked call at the agreed time (the
+//              row shows the booked call, which no check reads): the check
+//              cannot know what the row should show, and `reason` says why in
+//              fixed words.
+// `read`: { ok, now, cards: [{ status, startUtc, closesUtc, callType,
+// createdAt }], chat: [{ createdAt, seed }] }; `expectedStartUtc`: the agreed
+// Thursday 5pm.
 export function expectedRowState(read, expectedStartUtc) {
   const expectedAt = Date.parse(expectedStartUtc || '');
   if (!Number.isFinite(expectedAt)) return { state: null, reason: 'no send time for the Starter\'s seed message' };
@@ -1351,17 +1665,28 @@ export function expectedRowState(read, expectedStartUtc) {
   const cards = (Array.isArray(read.cards) ? read.cards : []).filter(Boolean).slice().sort((a, b) => at(b.createdAt) - at(a.createdAt));
   const chat = (Array.isArray(read.chat) ? read.chat : []).filter(Boolean);
   const open = cards.find((card) => card.status === 'open' && Date.parse(card.closesUtc) > now) || null;
-  if (!open) return { state: 'suggest', detail: 'no open request' };
-  const newer = chat.filter((message) => at(message.createdAt) > at(open.createdAt));
+  const callMs = (card) => (card.callType === 'free' ? BOOKED_CALL_MINUTES.free : BOOKED_CALL_MINUTES.paid) * 60000;
+  const booked = cards.find((card) => card.status === 'booked' && Date.parse(card.startUtc) + callMs(card) > now) || null;
+  // The row never suggests a booked call's own time: with no open request at
+  // the agreed time it shows the booked call or the open request at another time.
+  if (booked && Date.parse(booked.startUtc) === expectedAt && !(open && Date.parse(open.startUtc) === expectedAt)) {
+    return { state: null, reason: 'the Starter has a booked call at the agreed time' };
+  }
+  const anchor = open || booked;
+  if (!anchor) return { state: 'suggest', detail: 'no open request' };
+  const what = open ? 'the open request' : 'the booked call';
+  const newer = chat.filter((message) => at(message.createdAt) > at(anchor.createdAt));
   if (newer.some((message) => message.seed !== true)) {
-    return { state: null, reason: 'a chat message newer than the open request may settle another time' };
+    return { state: null, reason: `a chat message newer than ${what} may settle another time` };
   }
-  if (Date.parse(open.startUtc) === expectedAt) return { state: 'sent', detail: 'open request at the agreed time' };
-  const seeds = chat.filter((message) => message.seed === true);
-  if (seeds.length && seeds.every((message) => at(message.createdAt) > at(open.createdAt))) {
-    return { state: 'suggest', detail: 'the open request is at another time, older than the agreed time' };
+  if (open && Date.parse(open.startUtc) === expectedAt) return { state: 'sent', detail: 'open request at the agreed time' };
+  const seeds = chat.filter((message) => message.seed === true)
+    .sort((a, b) => at(b.createdAt) - at(a.createdAt))
+    .slice(0, SEED_PAIR);
+  if (seeds.length && seeds.every((message) => at(message.createdAt) > at(anchor.createdAt))) {
+    return { state: 'suggest', detail: `${what} is at another time, older than the agreed time` };
   }
-  return { state: null, reason: 'an open request at another time is newer than the agreed time' };
+  return { state: null, reason: `${open ? 'an open request' : 'a booked call'} at another time is newer than the agreed time` };
 }
 
 export function evaluateRowExpected(decision) {
@@ -1372,11 +1697,63 @@ export function evaluateRowExpected(decision) {
   return { ...pass(CHECKS.rowExpected(decision.state)), detail: decision.detail || '', slot };
 }
 
+// --seed-thursday-5pm --reseed, in the Starter's page, before any send. A
+// re-seed goes ahead only when all of these hold:
+//   1. the conversation already has the seed pair (the Starter's question,
+//      the Brand's reply after it): there is something to follow;
+//   2. the coming Thursday 17:00 of the newest Starter seed message, in the
+//      page's timezone, has passed: an agreed time still ahead is still
+//      checkable, so nothing is sent;
+//   3. with a fresh pair sent now, expectedRowState would expect the
+//      suggestion for the next Thursday 17:00 (not Request sent, not
+//      undecided), so the re-seed can lead to the row checks.
+// `seedRead` is pageThursdaySeed's read (with the page's timeZone) and
+// `conversation` pageRowConversation's. Returns the check, with `after` (the
+// newest seed message's time: the page's send guard lets seed messages up to
+// it through and refuses any newer one) when it passes. Fixed reasons only.
+export function decideReseed(seedRead, conversation) {
+  const name = CHECKS.reseedAllowed;
+  const refuse = (reason) => fail(name, `not sent: ${reason}`);
+  const found = evaluateThursdaySeedFound(seedRead);
+  if (!found.ok) return refuse(`no earlier seed pair to follow (${found.reason})`);
+  const sentAt = seedSentAt(seedRead);
+  const timeZone = seedRead && typeof seedRead.timeZone === 'string' ? seedRead.timeZone : '';
+  if (sentAt === null || !timeZone) return refuse('the page did not give the seed\'s send time and timezone');
+  if (!conversation || typeof conversation !== 'object' || conversation.ok !== true) {
+    return refuse(`the conversation could not be read (${reasonCode(conversation && conversation.reason)})`);
+  }
+  const now = Number(conversation.now);
+  if (!(now > 0)) return refuse('the page clock was not read');
+  let previous;
+  let next;
+  try {
+    previous = comingThursday5pmUtc(sentAt, timeZone);
+    next = comingThursday5pmUtc(now, timeZone);
+  } catch {
+    return refuse('the page timezone is unknown');
+  }
+  if (Date.parse(previous) > now) return refuse('the newest seed\'s Thursday 5pm is still ahead');
+  const chat = Array.isArray(conversation.chat) ? conversation.chat : [];
+  const fresh = Array.from({ length: SEED_PAIR }, (_, index) => ({ createdAt: now + SEED_PAIR - index, seed: true }));
+  const decision = expectedRowState({ ...conversation, chat: [...fresh, ...chat] }, next);
+  if (decision.state === 'sent') return refuse('the Starter already has an open request at the next Thursday 5pm, so the row would show Request sent');
+  if (decision.state !== 'suggest') return refuse(`the row check could not decide after a re-seed: ${decision.reason || 'not decided'}`);
+  const after = Math.max(...seedRead.found.slice(0, SEED_PAIR).map((entry) => Number(entry.createdAt) || 0));
+  return { ...pass(name), detail: decision.detail || '', after };
+}
+
 // `visible` (what the surface shows: { mode, text, controls }) is exactly
-// Request sent for `expectedLabel`.
+// Request sent for `expectedLabel`. The Figma row (US-004 restyle) puts
+// "Request sent" over the time, so its text runs them together; the older
+// one-line row read "Request sent for <time>".
 export function rowShowsSent(visible, expectedLabel) {
   return Boolean(visible && visible.mode === 'sent' && typeof visible.text === 'string' && expectedLabel &&
-    visible.text.includes(`Request sent for ${expectedLabel}`));
+    (visible.text.includes(`Request sent${expectedLabel}`) || visible.text.includes(`Request sent for ${expectedLabel}`)));
+}
+
+// The sent row's own words, in either layout.
+function showsRequestSent(text) {
+  return String(text || '').includes('Request sent');
 }
 
 // Expected state 'sent': the surface and the row's own state both show
@@ -1387,7 +1764,7 @@ export function evaluateRowSent(visible, value, expectedLabel) {
   if (!expectedLabel) return result(fail(name, 'not run: no send time for the Starter\'s seed message'));
   if (!visible || typeof visible !== 'object') return result(fail(name, 'the row could not be read'));
   if (visible.mode === 'suggest') return result(fail(name, 'the row shows a suggestion, not Request sent for'));
-  if (visible.mode !== 'sent' || !String(visible.text || '').includes('Request sent for')) return result(fail(name, 'the row does not show Request sent for'));
+  if (visible.mode !== 'sent' || !showsRequestSent(visible.text)) return result(fail(name, 'the row does not show Request sent for'));
   if (!rowShowsSent(visible, expectedLabel)) return result(fail(name, 'the row shows Request sent for another time'));
   const view = value && value.row && value.row.view;
   if (!view || view.mode !== 'sent' || view.label !== expectedLabel) return result(fail(name, 'the row\'s own state is not Request sent for that time'));
@@ -1456,6 +1833,257 @@ export function evaluateBrandNoReadTime(count) {
   return count === 0 ? pass(name) : fail(name, `${count} read-time call(s) from the Brand's page`);
 }
 
+// --- Card buttons (--card-buttons, US-006): pure pieces -----------------------
+
+function classTokens(node) {
+  const attributes = node && Array.isArray(node.attributes) ? node.attributes : [];
+  for (let i = 0; i + 1 < attributes.length; i += 2) {
+    if (attributes[i] === 'class') return String(attributes[i + 1]).split(/\s+/).filter(Boolean);
+  }
+  return [];
+}
+
+// TalkJS scopes a theme's classes by component: the template's `call-card`
+// is drawn as `UserMessage__call-card`. A node has theme class `name` when a
+// token is `name` or ends in `__name`.
+function hasThemeClass(node, name) {
+  return classTokens(node).some((token) => token === name || token.endsWith(`__${name}`));
+}
+
+// A node's contents in document order: its shadow roots (open or closed),
+// a frame's document, then its children.
+function domChildren(node) {
+  return [
+    ...(Array.isArray(node.shadowRoots) ? node.shadowRoots : []),
+    ...(node.contentDocument ? [node.contentDocument] : []),
+    ...(Array.isArray(node.children) ? node.children : []),
+  ];
+}
+
+// The first <button> with class `token` inside `node` (shadow roots too).
+function buttonIn(node, token) {
+  const stack = domChildren(node).reverse();
+  while (stack.length) {
+    const current = stack.pop();
+    if (current.nodeType === 1 && String(current.nodeName).toUpperCase() === 'BUTTON' && hasThemeClass(current, token)) return current.nodeId;
+    stack.push(...domChildren(current).reverse());
+  }
+  return null;
+}
+
+/**
+ * The call request cards a DevTools DOM tree draws (DOM.getDocument with
+ * pierce: true, so shadow roots and same-process frames are in it). Oldest
+ * first, as drawn: each { nodeId, book, decline } with the nodeId of the
+ * card's Book this call and Decline buttons, or null; and `rows`, how many
+ * theme message rows are drawn. Matches TalkJS's scoped class names
+ * (hasThemeClass). Reads classes only, never text.
+ */
+export function cardsInDomTree(root) {
+  const cards = [];
+  let rows = 0;
+  const stack = root ? [root] : [];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (node.nodeType === 1) {
+      if (hasThemeClass(node, 'message-row')) rows += 1;
+      if (hasThemeClass(node, 'call-card')) {
+        cards.push({ nodeId: node.nodeId, book: buttonIn(node, 'call-book'), decline: buttonIn(node, 'call-decline') });
+        continue;
+      }
+    }
+    stack.push(...domChildren(node).reverse());
+  }
+  return { cards, rows };
+}
+
+/**
+ * Which drawn card to press for each case. `conversation` is
+ * pageRowConversation's read with from: 'other' (the Starter's cards, newest
+ * first, with the page clock); `domCards` is the TalkJS frame's `list`
+ * (oldest first). The newest drawn cards are the newest read cards, so they
+ * pair from the end. The template draws the buttons on status open only, so
+ * a pair whose buttons do not match its status means the pairing is off.
+ * Returns { notOpen, bookable } (each { domIndex, card } or null) or
+ * { problem } with a fixed reason.
+ */
+export function decideCardButtons(conversation, domCards, leadMs = CARD_BUTTONS_LEAD_MS) {
+  if (!conversation || conversation.ok !== true) {
+    return { problem: `the conversation could not be read${conversation && conversation.reason ? ` (${reasonCode(conversation.reason)})` : ''}` };
+  }
+  const dom = Array.isArray(domCards) ? domCards : [];
+  if (!dom.length) return { problem: 'no call request card is drawn in the chat' };
+  const cards = Array.isArray(conversation.cards) ? conversation.cards : [];
+  const pairs = cards.slice(0, dom.length).map((card, i) => ({ card, domIndex: dom.length - 1 - i, buttons: Boolean(dom[dom.length - 1 - i] && dom[dom.length - 1 - i].book) }));
+  if (pairs.some((pair) => pair.buttons !== (pair.card.status === 'open'))) {
+    return { problem: 'the drawn cards do not line up with the conversation\'s cards' };
+  }
+  const now = Number(conversation.now) || 0;
+  const closes = (pair) => Date.parse(pair.card.closesUtc);
+  const notOpen = pairs.find((pair) => pair.buttons && closes(pair) <= now) || null;
+  const bookable = pairs.find((pair) => pair.buttons && closes(pair) > now + leadMs) || null;
+  return { notOpen, bookable };
+}
+
+// What the card buttons module reports, read by pageCardButtons.
+export function cardButtonsSettled(value) {
+  return Boolean(value && value.snapshot && value.snapshot.installed);
+}
+
+export function evaluateCardButtonsInstalled(value) {
+  const name = CHECKS.cardButtonsInstalled;
+  if (!value || !value.onStaging) return fail(name, 'the page left the staging site');
+  if (!value.apiPresent) return fail(name, 'the page has no card buttons (call-request-card-actions.js did not load)');
+  const snapshot = value.snapshot;
+  if (!snapshot || !snapshot.installed) return fail(name, 'the card buttons did not install');
+  if (snapshot.role !== 'brand') return fail(name, `the card buttons run as ${snapshot.role === 'starter' ? 'a Starter' : 'no role'}`);
+  return { ...pass(name), detail: `${snapshot.mode || 'unknown'} mode, Schedule a call ${snapshot.chooserAvailable ? 'on the page' : 'missing'}` };
+}
+
+function cardEventsOf(value, type) {
+  return (value && Array.isArray(value.events) ? value.events : []).filter((event) => event && event.type === type);
+}
+
+function chooserOpenIn(value) {
+  const open = value && value.chooser;
+  return Boolean(open && CHOOSER_MODALS.some((name) => open[name] === true));
+}
+
+// Which input an `invalid` answer refused, from the module's fixed names.
+function refusedField(last) {
+  if (!last || !['conversationId', 'messageId', 'custom'].includes(last.field)) return '';
+  if (last.field !== 'custom') return ` (${last.field})`;
+  return ` (custom, card data ${last.custom === 'missing' ? 'missing from the event' : 'not readable'})`;
+}
+
+// e2e 3: after Book on a card that is no longer open, the not-open note
+// shows, and no event, chooser or dialog follows.
+export function evaluateCardButtonsNotOpen(before, after) {
+  const name = CHECKS.cardButtonsNotOpen;
+  const snapshot = after && after.snapshot;
+  if (!snapshot) return fail(name, 'the card buttons could not be read after the press');
+  const last = snapshot.last;
+  if (!last || last.action !== 'book') return fail(name, 'the press did not reach the card buttons');
+  if (last.result !== 'not_open') return fail(name, `the adapter answered ${reasonCode(last.result)}${refusedField(last)}, not not_open`);
+  if (!snapshot.note || snapshot.note !== after.notOpenText) return fail(name, 'the not-open note did not show');
+  if (cardEventsOf(after, CARD_BOOK_EVENT).length !== cardEventsOf(before, CARD_BOOK_EVENT).length) return fail(name, 'a book event was raised');
+  if (chooserOpenIn(after)) return fail(name, 'the Schedule a call chooser opened');
+  if (snapshot.dialog) return fail(name, 'a dialog opened');
+  return pass(name);
+}
+
+export function evaluateCardButtonsOpenCard(decision) {
+  if (decision && decision.bookable) return pass(CHECKS.cardButtonsOpenCard(true));
+  const why = decision && decision.problem
+    ? decision.problem
+    : 'no open card from the test Starter whose booking stays open 10 minutes or more';
+  return fail(CHECKS.cardButtonsOpenCard(false), `${why}; e2e 1 and 2 need one fresh open call request card from the test Starter in the shared chat (one --send-test-card run, owner's go, sends one)`);
+}
+
+// e2e 1, the event: one book event since the press, for the pressed card,
+// with its start time and call types, and nobody took it over.
+export function evaluateCardButtonsBookEvent(before, after, requestId) {
+  const name = CHECKS.cardButtonsBookEvent;
+  const events = cardEventsOf(after, CARD_BOOK_EVENT).slice(cardEventsOf(before, CARD_BOOK_EVENT).length);
+  if (events.length === 0) return fail(name, 'no book event was raised');
+  if (events.length > 1) return fail(name, `${events.length} book events were raised for one press`);
+  const event = events[0];
+  if (!requestId || event.requestId !== requestId) return fail(name, 'the event names another card');
+  if (!event.startUtc) return fail(name, 'the event has no start time');
+  if (!(event.callTypes > 0)) return fail(name, 'the event has no call types');
+  return { ...pass(name), detail: `${event.callTypes} call type(s)` };
+}
+
+// e2e 1, the chooser: the module opened it (no booking flow took the event),
+// the page shows it, and the checker closed it again.
+export function evaluateCardButtonsChooser(after, closed) {
+  const name = CHECKS.cardButtonsChooser;
+  const last = after && after.snapshot && after.snapshot.last;
+  if (!last || last.action !== 'book') return fail(name, 'the press did not reach the card buttons');
+  if (last.handled) return fail(name, 'a booking flow took the event, so the chooser was not needed');
+  if (last.chooser !== 'opened') {
+    const schedule = after.schedule || null;
+    const why = !schedule ? ''
+      : schedule.greyed ? ' (Schedule a call is greyed: the test Starter takes no calls, so there is nothing to book)'
+        : !schedule.shown ? ' (Schedule a call is hidden: the test Starter\'s call availability could not be confirmed)'
+          : '';
+    return fail(name, (after.snapshot.note ? `the chooser did not open: ${after.snapshot.note}` : 'the chooser did not open') + why);
+  }
+  if (!chooserOpenIn(after)) return fail(name, 'the module says it opened, but no booking modal is open on the page');
+  if (!closed || closed.ok !== true) return fail(name, 'the chooser could not be closed again');
+  if (closed.stillOpen) return fail(name, 'the chooser is still open after closing it');
+  return pass(name);
+}
+
+// Book pressed while the chat's availability was still loading (JP's review
+// of #1236): no note while it waits, then the chooser opens. `before` is read
+// just before the press and `waiting` while the read is still held.
+export function evaluateCardButtonsEarlyBook(before, waiting, after, closed) {
+  const name = CHECKS.cardButtonsEarlyBook;
+  if (!before || !before.snapshot || !before.schedule || before.schedule.shown) return fail(name, 'not decided: availability had already loaded before the press');
+  if (!waiting || !waiting.snapshot || !(waiting.snapshot.counts && waiting.snapshot.counts.book > before.snapshot.counts.book)) return fail(name, 'the press did not reach the card buttons');
+  if (waiting.snapshot.note) return fail(name, `a note showed while availability was still loading: ${waiting.snapshot.note}`);
+  if (chooserOpenIn(waiting)) return fail(name, 'the chooser opened before availability had loaded');
+  if (!waiting.snapshot.checking) return fail(name, 'the press looked dead: no "Checking availability" while it waited');
+  const opened = evaluateCardButtonsChooser(after, closed);
+  return opened.ok ? pass(name) : fail(name, opened.reason);
+}
+
+// Book pressed with the recheck held for good (JP's review of #1236,
+// 2026-12-23). `waiting` is read while it waits, `gaveUp` once a note shows,
+// `late` after the held read got through, and `after` once the second press
+// answered.
+export function evaluateCardButtonsStuckBook({ before, waiting, gaveUp, late, after, closed } = {}) {
+  const name = CHECKS.cardButtonsStuckBook;
+  const presses = (value) => (value && value.snapshot && value.snapshot.counts ? value.snapshot.counts.book : 0);
+  if (!before || !before.snapshot) return fail(name, 'the card buttons could not be read before the press');
+  if (!waiting || presses(waiting) <= presses(before)) return fail(name, 'the press did not reach the card buttons');
+  if (!waiting.snapshot.checking) return fail(name, 'the press looked dead: no "Checking availability" while it waited');
+  if (chooserOpenIn(waiting)) return fail(name, 'the chooser opened before the recheck had answered');
+  const last = gaveUp && gaveUp.snapshot && gaveUp.snapshot.last;
+  if (!last || last.action !== 'book' || last.chooser !== 'unavailable' || !gaveUp.snapshot.note) return fail(name, 'Book never gave up on the hung recheck');
+  if (gaveUp.snapshot.checking) return fail(name, '"Checking availability" stayed after Book gave up');
+  if (!late || chooserOpenIn(late)) return fail(name, 'the late answer opened the chooser by itself');
+  if (!after || presses(after) <= presses(waiting)) return fail(name, 'the next press did nothing');
+  const opened = evaluateCardButtonsChooser(after, closed);
+  return opened.ok ? pass(name) : fail(name, `the next press: ${opened.reason}`);
+}
+
+// e2e 2 in client mode: the dialog asked first, the confirm reached the
+// adapter, the decline event named the card, and the note says it goes live
+// later.
+export function evaluateCardButtonsDecline(asked, after, before, requestId) {
+  const name = CHECKS.cardButtonsDecline;
+  if (!asked || !asked.snapshot || asked.snapshot.dialog !== 'decline') return fail(name, 'Decline did not ask first');
+  if (cardEventsOf(asked, CARD_DECLINE_EVENT).length !== cardEventsOf(before, CARD_DECLINE_EVENT).length) return fail(name, 'a decline event was raised before the confirm');
+  const snapshot = after && after.snapshot;
+  const last = snapshot && snapshot.last;
+  if (!last || last.action !== 'decline') return fail(name, 'the confirm did not reach adapter.decline');
+  const events = cardEventsOf(after, CARD_DECLINE_EVENT).slice(cardEventsOf(before, CARD_DECLINE_EVENT).length);
+  if (events.length !== 1 || !requestId || events[0].requestId !== requestId) return fail(name, 'adapter.decline did not raise one decline event for the card');
+  // The guard before the press allows only the checker's own recorder, which
+  // never takes the event over; anything else may have declined for real.
+  if (last.handled) return fail(name, 'another listener took the decline over, which this check must never let happen');
+  if (last.result !== 'backend_not_connected') return fail(name, `the adapter answered ${reasonCode(last.result)}, not backend_not_connected`);
+  if (!snapshot.note || snapshot.note !== after.notConnectedText) return fail(name, 'the goes-live note did not show');
+  if (snapshot.dialog) return fail(name, 'the dialog stayed open');
+  return { ...pass(name), detail: 'client mode, nothing written' };
+}
+
+// Before Decline is pressed: the page's window must hold exactly one
+// starters:call-request-decline listener, the checker's own recorder (which
+// never calls preventDefault). Any other listener, such as JP's booking flow
+// once it lands, could take the confirm over and decline for real, client
+// mode or not. `count` comes from DevTools' DOMDebugger.getEventListeners
+// (null when it could not be read): it fails closed.
+export function declineListenersGuard(count) {
+  if (count === 1) return { ok: true };
+  if (!Number.isInteger(count) || count < 0) return { ok: false, reason: 'not run: the page\'s decline listeners could not be read, so the confirm could reach another flow' };
+  if (count === 0) return { ok: false, reason: 'not run: the checker\'s own decline recorder is missing' };
+  return { ok: false, reason: `not run: ${count - 1} other listener(s) on the decline event could take the decline over for real; this check never declines for real` };
+}
+
 // What the row reported after the one Send click.
 export function suggestedSendSettled(value) {
   const row = value && value.row;
@@ -1478,7 +2106,7 @@ export function evaluateSuggestedSent(click, value, expectedLabel) {
 export function evaluateSuggestedShows(visible, expectedLabel) {
   const name = CHECKS.suggestedShows;
   if (!visible || typeof visible !== 'object') return fail(name, 'the row could not be read');
-  if (visible.mode !== 'sent' || !String(visible.text || '').includes('Request sent for')) return fail(name, 'the row does not show Request sent for');
+  if (visible.mode !== 'sent' || !showsRequestSent(visible.text)) return fail(name, 'the row does not show Request sent for');
   if (!String(visible.text).includes(expectedLabel)) return fail(name, 'the row shows Request sent for another time');
   return pass(name);
 }
@@ -1510,6 +2138,154 @@ export function adapterInjectionSource(adapterSource, origin = STAGING_ORIGIN, k
     '  return true;',
     '})()',
   ].join('\n');
+}
+
+// --- PostHog captures (US-007): pure pieces -----------------------------------
+
+// A property key printed as itself only when it looks like one of ours.
+const PRINTABLE_KEY = /^[a-z][a-z0-9_]{0,39}$/;
+const KNOWN_EVENT_NAMES = Object.freeze(Object.values(CALL_REQUEST_EVENTS));
+
+// Why the recorded captures cannot be judged, or ''.
+export function capturesProblem(value) {
+  if (!value || typeof value !== 'object' || value.onStaging !== true) return 'the page\'s captures could not be read';
+  if (value.installed !== true) return 'the capture recorder is not in the page';
+  if (value.active !== true) return 'the capture recorder is not on window.posthog.capture (PostHog missing from the page?)';
+  if (value.dropped) return `the capture recorder dropped ${value.dropped} capture(s)`;
+  if (!Array.isArray(value.events)) return 'the page\'s captures could not be read';
+  return '';
+}
+
+const eventsNamed = (value, name) => value.events.filter((event) => event && event.name === name);
+
+// The names recorded besides `allowed`, printable: known names as
+// themselves, anything else as [other].
+function strayNames(value, allowed) {
+  const stray = new Set();
+  for (const event of value.events) {
+    const name = event && event.name;
+    if (!allowed.includes(name)) stray.add(KNOWN_EVENT_NAMES.includes(name) ? name : '[other]');
+  }
+  return [...stray].sort();
+}
+
+// What is wrong with the properties of these events, or ''. Every key must
+// be in CALL_REQUEST_EVENT_KEYS, the event must carry exactly its expected
+// keys, and the recorder must have found every value one it may be (it
+// keeps the names of the keys whose value is not, never the value).
+function keysProblem(events, eventName) {
+  const outside = new Set();
+  const badValues = new Set();
+  let unchecked = false;
+  const expected = CALL_REQUEST_EVENT_EXPECTED_KEYS[eventName] || [];
+  for (const event of events) {
+    const keys = Array.isArray(event.keys) ? event.keys : [];
+    for (const key of keys) {
+      if (!CALL_REQUEST_EVENT_KEYS.includes(key)) outside.add(PRINTABLE_KEY.test(key) ? key : '[other]');
+    }
+    if (Array.isArray(event.bad)) {
+      for (const key of event.bad) badValues.add(PRINTABLE_KEY.test(key) ? key : '[other]');
+    } else {
+      unchecked = true;
+    }
+    if (outside.size) continue;
+    const missing = expected.filter((key) => !keys.includes(key));
+    const extra = keys.filter((key) => !expected.includes(key));
+    if (missing.length || extra.length) {
+      return [missing.length ? `missing ${missing.join(', ')}` : '', extra.length ? `unexpected ${extra.join(', ')}` : ''].filter(Boolean).join('; ');
+    }
+  }
+  if (outside.size) return `keys outside the allowlist: ${[...outside].sort().join(', ')}`;
+  if (unchecked) return 'the recorder did not check the values';
+  return badValues.size ? `values outside the allowlist for ${[...badValues].sort().join(', ')}` : '';
+}
+
+const keysDetail = (eventName) => `keys ${CALL_REQUEST_EVENT_EXPECTED_KEYS[eventName].join(', ')}`;
+
+// --call-request-row: once the row has shown its one state. With the
+// suggestion, exactly one call_request_suggestion_shown and nothing else on
+// the Starter's page; with Request sent (`state` 'sent'), no call_request_*
+// event at all (nothing has been pressed, and an open request leaves no
+// suggestion to draw).
+export function evaluateRowShownEvent(value, state = 'suggest') {
+  const sentState = state === 'sent';
+  const name = sentState ? CHECKS.rowNoShownEvent : CHECKS.rowShownEvent;
+  const problem = capturesProblem(value);
+  if (problem) return fail(name, problem);
+  const shown = eventsNamed(value, CALL_REQUEST_EVENTS.shown);
+  if (sentState) {
+    const recorded = strayNames(value, []);
+    return recorded.length ? fail(name, `recorded ${recorded.join(', ')}`) : pass(name);
+  }
+  if (shown.length !== 1) return fail(name, `recorded ${shown.length} time(s)`);
+  const stray = strayNames(value, [CALL_REQUEST_EVENTS.shown]);
+  if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
+  const keys = keysProblem(shown, CALL_REQUEST_EVENTS.shown);
+  if (keys) return fail(name, keys);
+  return { ...pass(name), detail: keysDetail(CALL_REQUEST_EVENTS.shown) };
+}
+
+// --send-suggested-request, after the one send: exactly one call_request_sent.
+export function evaluateSentEvent(value) {
+  const name = CHECKS.suggestedSentEvent;
+  const problem = capturesProblem(value);
+  if (problem) return fail(name, problem);
+  const sent = eventsNamed(value, CALL_REQUEST_EVENTS.sent);
+  if (sent.length !== 1) return fail(name, `recorded ${sent.length} time(s)`);
+  const stray = strayNames(value, [CALL_REQUEST_EVENTS.shown, CALL_REQUEST_EVENTS.sent]);
+  if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
+  const keys = keysProblem(sent, CALL_REQUEST_EVENTS.sent);
+  if (keys) return fail(name, keys);
+  return { ...pass(name), detail: keysDetail(CALL_REQUEST_EVENTS.sent) };
+}
+
+// How many presses the card buttons counted (their own snapshot), or 0.
+function pressesOf(buttons, action) {
+  const counts = buttons && buttons.snapshot && buttons.snapshot.counts;
+  const count = counts ? Number(counts[action]) : 0;
+  return Number.isInteger(count) && count > 0 ? count : 0;
+}
+
+// --card-buttons, after every press: one call_request_book_clicked per Book
+// this call press the buttons counted, and nothing but the two press events
+// on the Brand's page.
+export function evaluateBookClickedEvents(value, buttons) {
+  const name = CHECKS.cardButtonsBookEvents;
+  const presses = pressesOf(buttons, 'book');
+  if (!presses) return fail(name, 'not run: Book this call was not pressed');
+  const problem = capturesProblem(value);
+  if (problem) return fail(name, problem);
+  const booked = eventsNamed(value, CALL_REQUEST_EVENTS.book);
+  if (booked.length !== presses) return fail(name, `recorded ${booked.length} time(s) for ${presses} press(es)`);
+  const stray = strayNames(value, [CALL_REQUEST_EVENTS.book, CALL_REQUEST_EVENTS.decline]);
+  if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
+  const keys = keysProblem(booked, CALL_REQUEST_EVENTS.book);
+  if (keys) return fail(name, keys);
+  return { ...pass(name), detail: `${presses} press(es); ${keysDetail(CALL_REQUEST_EVENTS.book)}` };
+}
+
+// --card-buttons: `asked` is the captures read while the Decline dialog was
+// up, before the confirm; `value` after the confirm. One
+// call_request_decline_clicked by then, none added by the confirm, and
+// nothing but the two press events on the Brand's page.
+export function evaluateDeclineClickedEvent(asked, value, buttons) {
+  const name = CHECKS.cardButtonsDeclineEvent;
+  const presses = pressesOf(buttons, 'decline');
+  if (!presses) return fail(name, 'not run: Decline was not pressed');
+  if (!asked) return fail(name, 'not run: the captures were not read while the Decline dialog asked');
+  const askedProblem = capturesProblem(asked);
+  if (askedProblem) return fail(name, `before the confirm: ${askedProblem}`);
+  const before = eventsNamed(asked, CALL_REQUEST_EVENTS.decline).length;
+  if (before !== presses) return fail(name, `recorded ${before} time(s) for ${presses} press(es) before the confirm`);
+  const problem = capturesProblem(value);
+  if (problem) return fail(name, problem);
+  const declined = eventsNamed(value, CALL_REQUEST_EVENTS.decline);
+  if (declined.length !== presses) return fail(name, `recorded ${declined.length} time(s) after the confirm`);
+  const stray = strayNames(value, [CALL_REQUEST_EVENTS.book, CALL_REQUEST_EVENTS.decline]);
+  if (stray.length) return fail(name, `the page also recorded ${stray.join(', ')}`);
+  const keys = keysProblem(declined, CALL_REQUEST_EVENTS.decline);
+  if (keys) return fail(name, keys);
+  return { ...pass(name), detail: keysDetail(CALL_REQUEST_EVENTS.decline) };
 }
 
 // --- Functions that run inside the page --------------------------------------
@@ -1551,6 +2327,10 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
 
   const seen = new WeakSet();
   const lastSelected = new WeakMap();
+  // What each inbox was asked to select. v3/messages.js selects a deep link's
+  // conversation before the mount, when the probe cannot tell yet which inbox
+  // is the page's own.
+  const askedSelect = new WeakMap();
   let mainInbox = null;
 
   const isObject = (value) => value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -1601,6 +2381,12 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
         mainInbox = inbox;
         state.mountCalls += 1;
         if (lastSelected.has(inbox)) state.selectedId = lastSelected.get(inbox);
+        const asked = askedSelect.get(inbox);
+        if (asked) {
+          state.selectCalls += asked.calls;
+          state.selectRequestedId = asked.requestedId;
+          state.selectFailed = asked.failed;
+        }
       }
       let result;
       try {
@@ -1617,25 +2403,31 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
     });
     wrap(inbox, 'select', (original) => function select(conversation) {
       const main = inbox === mainInbox;
+      // The latest call wins: what v3/messages.js asked TalkJS to show.
+      const asked = { calls: main ? 0 : ((askedSelect.get(inbox) || { calls: 0 }).calls + 1), requestedId: null, failed: false };
+      quiet(() => {
+        const id = isObject(conversation) ? conversation.id : conversation;
+        if (typeof id === 'string' && id) asked.requestedId = id;
+      })();
+      askedSelect.set(inbox, asked);
       if (main) {
-        // The latest call wins: what v3/messages.js asked TalkJS to show.
         state.selectCalls += 1;
         state.selectFailed = false;
-        state.selectRequestedId = null;
-        quiet(() => {
-          const id = isObject(conversation) ? conversation.id : conversation;
-          if (typeof id === 'string' && id) state.selectRequestedId = id;
-        })();
+        state.selectRequestedId = asked.requestedId;
       }
+      // A call that fails after a newer one says nothing about the newer one.
+      const failed = () => {
+        asked.failed = true;
+        if (inbox === mainInbox && askedSelect.get(inbox) === asked) state.selectFailed = true;
+      };
       let result;
       try {
         result = original.apply(this, arguments);
       } catch (error) {
-        if (main) state.selectFailed = true;
+        failed();
         throw error;
       }
-      if (!main) return result;
-      return observe(result, () => {}, () => { state.selectFailed = true; });
+      return observe(result, () => {}, failed);
     });
     // Registered before mount, like v3/messages.js, so the first selection is seen.
     if (typeof inbox.onConversationSelected === 'function') {
@@ -1725,6 +2517,131 @@ export function installMessagesProbe(win, origin, key, clientOwner) {
 }
 
 export const PROBE_SOURCE = `(${installMessagesProbe.toString()})(window, ${JSON.stringify(STAGING_ORIGIN)}, ${JSON.stringify(PROBE_KEY)}, ${JSON.stringify(MESSAGES_CLIENT_OWNER)});`;
+
+// US-007, installed with Page.addScriptToEvaluateOnNewDocument before
+// /messages loads, in the staging top frame only. Every window.posthog the
+// page sets or reads (the head snippet's stub, then the SDK instance) gets
+// its capture wrapped: a call_request_* capture is recorded as its name, its
+// sorted property keys and the sorted keys whose value `rules` does not allow
+// (never a value), on a non-enumerable window property, and is not
+// forwarded, so it never reaches PostHog; any other capture goes to the
+// original unchanged. A recording failure never breaks the page.
+// `rules`: { roles: event name -> role, values: key -> allowed values
+// (call_types: allowed lists), maxHours }.
+export function installCaptureRecorder(win, origin, key, prefix, limit, mark, rules) {
+  if (!win || win.top !== win || !win.location || win.location.origin !== origin) return;
+  if (Object.prototype.hasOwnProperty.call(win, key)) return;
+  const state = { events: [], dropped: 0, wraps: 0 };
+  Object.defineProperty(win, key, { value: state, enumerable: false, configurable: false, writable: false });
+  const own = (object, field) => Boolean(object) && Object.prototype.hasOwnProperty.call(object, field);
+
+  // The keys whose value is not one it may be, for an event named `name`.
+  // Keys outside the rules are left to the checker's key check.
+  function badValues(name, props) {
+    const bad = [];
+    for (const field of Object.keys(props)) {
+      const value = props[field];
+      let ok;
+      if (field === 'hours_until_call') {
+        ok = typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= rules.maxHours;
+      } else if (field === 'role') {
+        ok = own(rules.roles, name) && value === rules.roles[name];
+      } else if (field === 'call_types') {
+        ok = Array.isArray(value) && rules.values.call_types.some((list) =>
+          list.length === value.length && list.every((item, index) => value[index] === item));
+      } else if (own(rules.values, field)) {
+        ok = typeof value === 'string' && rules.values[field].indexOf(value) !== -1;
+      } else {
+        continue;
+      }
+      if (!ok) bad.push(field);
+    }
+    return bad.sort();
+  }
+
+  function wrap(posthog) {
+    try {
+      if (!posthog || (typeof posthog !== 'object' && typeof posthog !== 'function')) return posthog;
+      const original = posthog.capture;
+      if (typeof original !== 'function' || original[mark] === true) return posthog;
+      const recorder = function (name) {
+        if (typeof name === 'string' && name.indexOf(prefix) === 0) {
+          try {
+            const props = arguments[1];
+            const object = props && typeof props === 'object' ? props : {};
+            const keys = Object.keys(object).sort();
+            const bad = badValues(name, object);
+            if (state.events.length < limit) state.events.push({ name, keys, bad });
+            else state.dropped += 1;
+          } catch (error) {
+            state.dropped += 1;
+          }
+          return undefined;
+        }
+        return original.apply(this, arguments);
+      };
+      Object.defineProperty(recorder, mark, { value: true });
+      posthog.capture = recorder;
+      state.wraps += 1;
+    } catch (error) {
+      // pageCallRequestCaptures reports a recorder that is not in place.
+    }
+    return posthog;
+  }
+
+  let current = win.posthog;
+  wrap(current);
+  try {
+    Object.defineProperty(win, 'posthog', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return wrap(current);
+      },
+      set(value) {
+        current = value;
+        wrap(current);
+      },
+    });
+  } catch (error) {
+    // Reported as not in place.
+  }
+}
+
+export const CAPTURE_RECORDER_RULES = Object.freeze({
+  roles: CALL_REQUEST_EVENT_ROLES,
+  values: CALL_REQUEST_EVENT_VALUES,
+  maxHours: CALL_REQUEST_MAX_HOURS,
+});
+
+export const CAPTURE_RECORDER_SOURCE = `(${installCaptureRecorder.toString()})(window, ${JSON.stringify(STAGING_ORIGIN)}, ${JSON.stringify(CAPTURE_RECORDER_KEY)}, ${JSON.stringify(CALL_REQUEST_EVENT_PREFIX)}, ${CAPTURE_RECORD_LIMIT}, ${JSON.stringify(CAPTURE_RECORDER_MARK)}, ${JSON.stringify(CAPTURE_RECORDER_RULES)});`;
+
+// US-007, in the page: the call_request_* captures recorded so far (names,
+// keys and the keys whose value is not allowed; never a value), and whether
+// window.posthog.capture is the recorder now.
+export function pageCallRequestCaptures(origin, key, mark) {
+  if (window.top !== window || location.origin !== origin) return { onStaging: false };
+  const state = Object.prototype.hasOwnProperty.call(window, key) ? window[key] : null;
+  if (!state || !Array.isArray(state.events)) return { onStaging: true, installed: false, active: false, events: [], dropped: 0 };
+  let active = false;
+  try {
+    const posthog = window.posthog;
+    active = Boolean(posthog && typeof posthog.capture === 'function' && posthog.capture[mark] === true);
+  } catch (error) {
+    active = false;
+  }
+  return {
+    onStaging: true,
+    installed: true,
+    active,
+    events: state.events.map((event) => ({
+      name: String(event.name),
+      keys: event.keys.map(String),
+      bad: Array.isArray(event.bad) ? event.bad.map(String) : null,
+    })),
+    dropped: Number(state.dropped) || 0,
+  };
+}
 
 export function pageMessagesState(origin, key) {
   const probe = Object.prototype.hasOwnProperty.call(window, key) ? window[key] : null;
@@ -1916,10 +2833,15 @@ export async function pageReadTime(origin, endpoint, expectedEndpoint, requests,
 // and outside the top frame.
 //   action 'read': for each of input.texts, the newest message with exactly
 //     that text: how many there are, whether this page's member sent it,
-//     when, and whether input.ids[i] (an id this run sent) is among them.
+//     when, and whether input.ids[i] (an id this run sent) is among them;
+//     and the page's timezone.
 //   action 'send': sends input.text once as this page's member. Refuses a
 //     second time in the same page and, before sending, when the
-//     conversation already has any of input.guardTexts. Never retried.
+//     conversation already has any of input.guardTexts. With
+//     input.guardAfter (--reseed: the newest seed message's time when the
+//     re-seed was allowed) a guard text sent at or before that time is the
+//     earlier seed and passes; a newer one, or one with no time, still
+//     refuses. Never retried.
 // Never returns message text; the only id it returns is the sent message's.
 export async function pageThursdaySeed(origin, clientOwner, sentKey, input) {
   if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
@@ -2021,12 +2943,23 @@ export async function pageThursdaySeed(origin, clientOwner, sentKey, input) {
       }
       found.push({ count, fromMe: newest ? newest.fromMe : false, createdAt: newest ? newest.at : 0, idSeen });
     }
-    return { ok: true, found };
+    let timeZone = '';
+    try {
+      timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    } catch (error) {
+      timeZone = '';
+    }
+    return { ok: true, found, timeZone };
   }
 
   const guards = Array.isArray(input.guardTexts) ? input.guardTexts : [];
+  const after = typeof input.guardAfter === 'number' && Number.isFinite(input.guardAfter) && input.guardAfter > 0 ? input.guardAfter : null;
   for (let j = 0; j < read.list.length; j += 1) {
-    if (guards.indexOf(textOf(read.list[j])) !== -1) return { ok: false, reason: 'already_seeded' };
+    const message = read.list[j];
+    if (guards.indexOf(textOf(message)) === -1) continue;
+    const at = message && typeof message.createdAt === 'number' ? message.createdAt : 0;
+    if (after !== null && at > 0 && at <= after) continue;
+    return { ok: false, reason: 'already_seeded' };
   }
   if (typeof input.text !== 'string' || !input.text) return { ok: false, reason: 'invalid' };
   Object.defineProperty(window, sentKey, { value: true, enumerable: false, configurable: false, writable: false });
@@ -2045,9 +2978,13 @@ export async function pageThursdaySeed(origin, clientOwner, sentKey, input) {
 // Cards are parsed with the page's own adapter (StartersCallRequestAdapter.
 // parseCard, the parse listCards uses); only this Starter's cards count.
 // Returns the page clock, this Starter's cards as { status, startUtc,
-// closesUtc, createdAt } and each chat message (not a card, not a system
+// closesUtc, callType, createdAt } and each chat message (not a card, not a system
 // message) as { createdAt, seed }, where seed means its text is one of
 // input.seedTexts. Never an id or message text. Read only.
+// With input.from 'other' (--card-buttons, on the Brand's page) the cards are
+// the other member's instead, each with its requestId so the checker can
+// match the book event to the pressed card; it stays in this process and is
+// never printed.
 export async function pageRowConversation(origin, clientOwner, input) {
   if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
   const adapter = window.StartersCallRequestAdapter;
@@ -2125,8 +3062,11 @@ export async function pageRowConversation(origin, clientOwner, input) {
       } catch (error) {
         card = null;
       }
-      if (card && senderId && senderId === memberId) {
-        cards.push({ status: String(card.status), startUtc: String(card.startUtc), closesUtc: String(card.closesUtc), createdAt });
+      const fromOther = input.from === 'other';
+      if (card && senderId && (fromOther ? senderId !== memberId : senderId === memberId)) {
+        const entry = { status: String(card.status), startUtc: String(card.startUtc), closesUtc: String(card.closesUtc), callType: String(card.callType || ''), createdAt };
+        if (fromOther) entry.requestId = String(card.requestId);
+        cards.push(entry);
       }
       continue;
     }
@@ -2201,6 +3141,113 @@ export function pageNoCallRequestRow(origin) {
     scripts,
     layer: Boolean(document.querySelector('[data-starters-call-request-layer]')),
   };
+}
+
+// --card-buttons, in the Brand's page: record the two card events on window
+// (type, requestId, whether they had a start time, how many call types,
+// whether a listener took them over), without ever taking them over. Once
+// per page. The record stays in the page and in this process.
+export function pageCardButtonsListen(origin, key, types) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  if (Object.prototype.hasOwnProperty.call(window, key)) return { ok: true };
+  const record = [];
+  Object.defineProperty(window, key, { value: record, enumerable: false, configurable: false, writable: false });
+  for (let i = 0; i < types.length; i += 1) {
+    window.addEventListener(types[i], (event) => {
+      const detail = (event && event.detail) || {};
+      record.push({
+        type: event.type,
+        requestId: String(detail.requestId || ''),
+        startUtc: Boolean(detail.startUtc),
+        callTypes: Array.isArray(detail.callTypes) ? detail.callTypes.length : 0,
+        defaultPrevented: Boolean(event.defaultPrevented),
+      });
+    });
+  }
+  return { ok: true };
+}
+
+// --card-buttons, in the Brand's page: the card buttons' own id-free
+// snapshot, the events recorded so far, which booking modals are open, and
+// the adapter's two texts the checks compare. Read only.
+export function pageCardButtons(origin, key, modals) {
+  if (window.top !== window || location.origin !== origin) return { onStaging: false };
+  const api = window.StartersCallRequestCardActions;
+  let snapshot = null;
+  try {
+    snapshot = api && typeof api.snapshot === 'function' ? api.snapshot() : null;
+  } catch (error) {
+    snapshot = null;
+  }
+  const list = window.lumos && window.lumos.modal && window.lumos.modal.list;
+  const chooser = {};
+  for (let i = 0; i < modals.length; i += 1) {
+    const entry = list && list[modals[i]];
+    chooser[modals[i]] = Boolean(entry && entry.el && entry.el.open);
+  }
+  const reasons = (window.StartersCallRequestAdapter && window.StartersCallRequestAdapter.REASONS) || {};
+  const events = Object.prototype.hasOwnProperty.call(window, key) && Array.isArray(window[key]) ? window[key].slice() : [];
+  // The page's Schedule a call button (v3/messages-calls.js): hidden when the
+  // Starter's call availability could not be confirmed, greyed when the
+  // Starter takes no calls. Says why the chooser stayed shut.
+  const wrapper = document.querySelector('[booking-button-wrapper]');
+  const scheduleButton = wrapper && wrapper.querySelector('[data-messages-call-trigger] button');
+  const schedule = {
+    shown: Boolean(wrapper && !wrapper.hasAttribute('data-messages-call-hidden')),
+    greyed: Boolean(scheduleButton && scheduleButton.getAttribute('aria-disabled') === 'true'),
+  };
+  return {
+    onStaging: true,
+    apiPresent: Boolean(api),
+    snapshot: snapshot ? JSON.parse(JSON.stringify(snapshot)) : null,
+    events: JSON.parse(JSON.stringify(events)),
+    chooser,
+    schedule,
+    notOpenText: String(reasons.not_open || ''),
+    notConnectedText: String(reasons.backend_not_connected || ''),
+  };
+}
+
+// --card-buttons, in the Brand's page: close the booking modals the
+// chooser opened, the way v3/messages-calls.js closes them, without pressing
+// anything inside them. Returns whether any is still open.
+export function pageCloseChooser(origin, modals) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  const list = window.lumos && window.lumos.modal && window.lumos.modal.list;
+  if (!list) return { ok: false, reason: 'no_modals' };
+  for (let i = 0; i < modals.length; i += 1) {
+    const entry = list[modals[i]];
+    try {
+      if (entry && entry.el && entry.el.open && typeof entry.close === 'function') entry.close();
+    } catch (error) {
+      // Checked below.
+    }
+  }
+  const popup = document.querySelector('[popup-booking]');
+  try {
+    if (popup && window.StartersBookingSurfaceLifecycle && typeof window.StartersBookingSurfaceLifecycle.reset === 'function') window.StartersBookingSurfaceLifecycle.reset(popup);
+  } catch (error) {
+    // Only a reset of the page's own booking surface.
+  }
+  let stillOpen = false;
+  for (let i = 0; i < modals.length; i += 1) {
+    const entry = list[modals[i]];
+    if (entry && entry.el && entry.el.open) stillOpen = true;
+  }
+  return { ok: true, stillOpen };
+}
+
+// --card-buttons, in the Brand's page: the one Decline confirm, inside the
+// card buttons' own dialog only. Refuses a second press in the same page.
+export function pageDeclineConfirm(origin, guardKey) {
+  if (window.top !== window || location.origin !== origin) return { ok: false, reason: 'off_staging' };
+  const target = document.querySelector('[data-starters-call-request-actions] [data-starters-call-request-decline-confirm]');
+  if (!target) return { ok: false, reason: 'missing' };
+  if (target.disabled) return { ok: false, reason: 'disabled' };
+  if (Object.prototype.hasOwnProperty.call(window, guardKey)) return { ok: false, reason: 'already_confirmed' };
+  Object.defineProperty(window, guardKey, { value: true, enumerable: false, configurable: false, writable: false });
+  target.click();
+  return { ok: true };
 }
 
 // --send-suggested-request, in the Starter's page: the newest call request
@@ -2802,6 +3849,9 @@ async function runForget(env, roles, report) {
 
 async function checkMessages(cdp, page, role, target, expectedConversationId, report, sensitive) {
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: PROBE_SOURCE }, page.sessionId);
+  // US-007: before any page script, so no call_request_* capture from this
+  // run reaches PostHog, in every mode that opens signed-in /messages.
+  await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: CAPTURE_RECORDER_SOURCE }, page.sessionId);
   await navigate(cdp, page, messagesUrlFor(target));
 
   const read = (isDone) => pollPage(cdp, page, pageMessagesState, [STAGING_ORIGIN, PROBE_KEY], isDone, {
@@ -2972,7 +4022,9 @@ async function runReadTime(cdp, page, selectedId, report, sensitive, { expectThu
 // work for a call?" and the Brand answers "Yes, Thursday 5pm works for me.",
 // each through its own /messages page's TalkJS session, after that role's
 // /messages checks pass. `seed` is the run's state: { conversationId,
-// attempted: { starter, brand }, ids: { starter, brand }, starterShown }.
+// attempted: { starter, brand }, ids: { starter, brand }, starterShown,
+// reseed, guardAfter }. With reseed (--reseed) the Starter's page first runs
+// decideReseed and sends nothing unless it passes.
 
 // One role's one send. Never retried: a timeout may still have sent it.
 async function sendSeed(cdp, page, role, seed, guardTexts, report, sensitive) {
@@ -2984,13 +4036,16 @@ async function sendSeed(cdp, page, role, seed, guardTexts, report, sensitive) {
   seed.attempted[role] = true;
   let sent;
   try {
-    sent = await callInPage(cdp, page, pageThursdaySeed, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, SEED_SENT_KEY, {
+    const input = {
       action: 'send',
       conversationId: seed.conversationId,
       text: SEED_MESSAGES[role],
       guardTexts,
       timeoutMs: SEED_READ_TIMEOUT_MS,
-    }], SEED_SEND_TIMEOUT_MS);
+    };
+    // --reseed: the earlier pair (up to the time the re-seed was allowed at) passes the guard.
+    if (seed.reseed && seed.guardAfter > 0) input.guardAfter = seed.guardAfter;
+    sent = await callInPage(cdp, page, pageThursdaySeed, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, SEED_SENT_KEY, input], SEED_SEND_TIMEOUT_MS);
   } catch (error) {
     report(fail(name, `${errorReason(error)}; the message may still have been sent, so look at the conversation before running again`));
     return false;
@@ -3000,6 +4055,20 @@ async function sendSeed(cdp, page, role, seed, guardTexts, report, sensitive) {
   report(result);
   if (result.ok) seed.ids[role] = typeof sent.messageId === 'string' ? sent.messageId : '';
   return result.ok;
+}
+
+// --reseed: reads the seed pair (with the page's timezone) and the
+// conversation's cards and chat, then decideReseed. Read only.
+async function checkReseed(cdp, page, conversationId) {
+  const seedRead = await readSeed(cdp, page, conversationId, ['', ''], evaluateThursdaySeedFound);
+  // The page's adapter may still be loading with the row: retried until it
+  // answers or refuses for good.
+  const conversation = await pollPage(cdp, page, pageRowConversation, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, {
+    conversationId,
+    seedTexts: [SEED_MESSAGES.starter, SEED_MESSAGES.brand],
+    timeoutMs: SEED_READ_TIMEOUT_MS,
+  }], (value) => Boolean(value && (value.ok === true || FINAL_SEED_READ_REASONS.includes(value.reason))), { pollMs: SEED_POLL_MS });
+  return withWait(decideReseed(seedRead.value, conversation.value), seedRead.timedOut || conversation.timedOut);
 }
 
 async function runSeed(cdp, page, role, selectedId, seed, report, sensitive) {
@@ -3013,7 +4082,18 @@ async function runSeed(cdp, page, role, selectedId, seed, report, sensitive) {
 
   if (role === 'starter') {
     seed.conversationId = selectedId;
-    // Refuses when either seed message is already there: one seed only.
+    if (seed.reseed) {
+      const allowed = await checkReseed(cdp, page, selectedId);
+      report(allowed.ok ? { name: allowed.name, ok: true, detail: allowed.detail } : allowed);
+      if (!allowed.ok) {
+        report(fail(CHECKS.seedSent('starter'), 'not run: the re-seed was refused, so nothing was sent'));
+        report(fail(CHECKS.seedShows('starter'), 'not run: the Starter\'s message was not sent'));
+        return;
+      }
+      seed.guardAfter = allowed.after;
+    }
+    // Refuses when either seed message is already there: one seed only (with
+    // --reseed: one newer than the pair the re-seed follows).
     if (!await sendSeed(cdp, page, 'starter', seed, [SEED_MESSAGES.starter, SEED_MESSAGES.brand], report, sensitive)) {
       report(fail(CHECKS.seedShows('starter'), 'not run: the Starter\'s message was not sent'));
       return;
@@ -3067,15 +4147,21 @@ async function instrumentPage(cdp, page, { localCode = null, network = false, fr
     // { file, query } (messagesScriptOf). Never printed.
     scriptRequests: [],
     frameSessions: new Set(),
+    localCode: Boolean(localCode),
+    // Set by holdAvailability: the paused availability reads' request ids.
+    held: null,
     stop: () => {},
   };
   const owned = (sessionId) => sessionId === page.sessionId || state.frameSessions.has(sessionId);
   state.stop = cdp.onEvent((message) => {
     const params = message.params || {};
-    if (message.method === 'Fetch.requestPaused' && localCode && message.sessionId === page.sessionId) {
-      const file = localCodeFileFor(params.request && params.request.url);
+    if (message.method === 'Fetch.requestPaused' && message.sessionId === page.sessionId) {
+      const url = String((params.request && params.request.url) || '');
+      const file = localCode ? localCodeFileFor(url) : null;
       const source = file ? localCode.sources[file] : null;
-      if (source) {
+      if (state.held && url.startsWith(AVAILABILITY_READ_URL)) {
+        state.held.push(params.requestId);
+      } else if (source) {
         state.served[file] = (state.served[file] || 0) + 1;
         cdp.send('Fetch.fulfillRequest', {
           requestId: params.requestId,
@@ -3109,6 +4195,26 @@ async function instrumentPage(cdp, page, { localCode = null, network = false, fr
   if (network) await cdp.send('Network.enable', {}, page.sessionId);
   if (frames) await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, page.sessionId);
   return state;
+}
+
+// Pauses the page's availability reads until the returned release() runs.
+// Reads only are held, and release() lets each one through unchanged.
+async function holdAvailability(cdp, page, instrumentation) {
+  const base = instrumentation.localCode ? localCodePatterns() : [];
+  const held = [];
+  instrumentation.held = held;
+  await cdp.send('Fetch.enable', { patterns: [...base, { urlPattern: `${AVAILABILITY_READ_URL}*`, requestStage: 'Request' }] }, page.sessionId);
+  let released = false;
+  return {
+    held,
+    async release() {
+      if (released) return;
+      released = true;
+      instrumentation.held = null;
+      for (const requestId of held) await cdp.send('Fetch.continueRequest', { requestId }, page.sessionId).catch(() => {});
+      await cdp.send(base.length ? 'Fetch.enable' : 'Fetch.disable', base.length ? { patterns: base } : {}, page.sessionId).catch(() => {});
+    },
+  };
 }
 
 function findFrame(tree, test) {
@@ -3191,9 +4297,12 @@ export function rowStateNote(value) {
 
 const ROW_STARTER_CHECKS = Object.freeze([
   CHECKS.readTimeSeedFound, CHECKS.rowShows, CHECKS.rowQuery, CHECKS.rowExpected(null),
-  CHECKS.rowSuggests, CHECKS.rowInTime, CHECKS.rowReadTime, CHECKS.rowPicker,
+  CHECKS.rowSuggests, CHECKS.rowInTime, CHECKS.rowReadTime, CHECKS.rowShownEvent, CHECKS.rowPicker,
 ]);
-const SUGGESTED_CHECKS = Object.freeze([CHECKS.suggestedSent, CHECKS.suggestedShows, CHECKS.suggestedCard]);
+const SUGGESTED_CHECKS = Object.freeze([CHECKS.suggestedSent, CHECKS.suggestedShows, CHECKS.suggestedCard, CHECKS.suggestedSentEvent]);
+
+// US-007: the page's recorded call_request_* captures, or null.
+const readCaptures = (cdp, page) => callInPage(cdp, page, pageCallRequestCaptures, [STAGING_ORIGIN, CAPTURE_RECORDER_KEY, CAPTURE_RECORDER_MARK]).catch(() => null);
 
 // US-004 e2e 1 and 2 on the Starter's page, and with `suggested` (the run's
 // state for --send-suggested-request) e2e 3: one send through the row.
@@ -3268,6 +4377,7 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
       total: posts.length,
       quiet: posts.length - before,
     }));
+    say({ ...evaluateRowShownEvent(await readCaptures(cdp, page), 'sent'), slot: CHECKS.rowShownEvent });
     // --send-suggested-request: the row offers nothing to send at that time.
     return notRun('not run: this Starter already has an open request at the agreed time');
   }
@@ -3292,6 +4402,8 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
   }));
 
   if (!suggests.ok) return notRun('not run: the row does not suggest the agreed time');
+  // US-007: after the quiet wait, the suggestion was counted once.
+  say(evaluateRowShownEvent(await readCaptures(cdp, page)));
   // Open the picker through the row's own button.
   let opened = false;
   if (surface === 'panel') opened = await evalInPanel(cdp, instrumentation, PANEL_OPEN_PICKER_SOURCE).catch(() => false);
@@ -3329,7 +4441,80 @@ async function runCallRequestRow(cdp, page, selectedId, instrumentation, report,
     (value) => Boolean(value && (value.ok !== true ? FINAL_READ_REASONS.includes(value.reason) : value.newest && Date.parse(value.newest.startUtc) === Date.parse(expected))),
     { pollMs: CARD_POLL_MS });
   say(withWait(evaluateSuggestedCard(card.value, expected), card.timedOut));
+  // US-007 e2e 1: the one send recorded exactly one call_request_sent.
+  say(evaluateSentEvent(await readCaptures(cdp, page)));
   return undefined;
+}
+
+// --screenshot: the chat pane's box in page pixels, from the top frame of the
+// staging page only.
+export function pageChatPaneBox(origin, selector) {
+  if (window.location.origin !== origin || window.top !== window) return null;
+  const pane = document.querySelector(selector);
+  if (!pane) return null;
+  const box = pane.getBoundingClientRect();
+  return { x: box.left + window.scrollX, y: box.top + window.scrollY, width: box.width, height: box.height };
+}
+
+// --screenshot-height: the tab size for the capture. Without the option it is
+// the fixed 1280 x 900 it always was.
+export function screenshotViewport(height = null) {
+  return { width: SCREENSHOT_VIEWPORT.width, height: height === null || height === undefined ? SCREENSHOT_VIEWPORT.height : height };
+}
+
+// --screenshot-height: in the staging top frame only, scroll to the top and
+// stretch the chat pane down to the bottom of a tab `viewportHeight` tall
+// (never shorter than it already is), in this tab only. Returns the pane's
+// new height, or null.
+export function pageStretchChatPane(origin, selector, viewportHeight) {
+  if (window.location.origin !== origin || window.top !== window) return null;
+  const pane = document.querySelector(selector);
+  if (!pane || !(viewportHeight > 0)) return null;
+  window.scrollTo(0, 0);
+  const box = pane.getBoundingClientRect();
+  const px = Math.max(Math.ceil(box.height), Math.floor(viewportHeight - (box.top + window.scrollY)));
+  pane.style.setProperty('height', `${px}px`, 'important');
+  return pane.getBoundingClientRect().height;
+}
+
+// --screenshot: one PNG of this role's chat pane, taken after its checks. The
+// page is set to a fixed desktop size first (this tab only; the saved profile
+// keeps nothing), then given a moment to lay out. With `height`
+// (--screenshot-height) the tab is that tall and the chat pane, which the
+// Messages page sizes at a fixed 45rem, is stretched to the bottom of it, so
+// TalkJS lays out a taller chat and older messages fit. Returns { file, paneHeight }
+// with the file name only, or { reason } with a fixed reason that never names
+// the folder.
+async function saveChatPaneScreenshot(cdp, page, role, dir, height = null, moment = 'chat') {
+  let clip;
+  let paneHeight = null;
+  try {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { ...screenshotViewport(height), deviceScaleFactor: 1, mobile: false }, page.sessionId);
+    if (height !== null) {
+      paneHeight = await callInPage(cdp, page, pageStretchChatPane, [STAGING_ORIGIN, SCREENSHOT_CONTAINER, height]);
+      if (!(paneHeight > 0)) return { reason: 'the chat pane was not found on the page' };
+    }
+    await sleep(SCREENSHOT_SETTLE_MS);
+    clip = screenshotClip(await callInPage(cdp, page, pageChatPaneBox, [STAGING_ORIGIN, SCREENSHOT_CONTAINER]));
+  } catch (error) {
+    return { reason: `the page could not be measured (${errorReason(error)})` };
+  }
+  if (!clip) return { reason: 'the chat pane was not found on the page' };
+  let data;
+  try {
+    ({ data } = await cdp.send('Page.captureScreenshot', { format: 'png', clip, captureBeyondViewport: true }, page.sessionId, CDP_TIMEOUT_MS));
+  } catch (error) {
+    return { reason: `Chrome did not capture the pane (${errorReason(error)})` };
+  }
+  if (typeof data !== 'string' || !data) return { reason: 'Chrome returned no image' };
+  const file = screenshotFileName(role, new Date(), moment);
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(join(dir, file), Buffer.from(data, 'base64'), { mode: 0o600, flag: 'wx' });
+  } catch {
+    return { reason: 'the file could not be written to the screenshot folder' };
+  }
+  return paneHeight === null ? { file } : { file, paneHeight: Math.round(paneHeight) };
 }
 
 // US-004 e2e 4 on the Brand's page: no row, no read-time call.
@@ -3338,6 +4523,306 @@ async function runBrandNoRow(cdp, page, instrumentation, report) {
   const value = await callInPage(cdp, page, pageNoCallRequestRow, [STAGING_ORIGIN]);
   report(evaluateBrandNoRow(value, instrumentation.callRequestRequests));
   report(evaluateBrandNoReadTime(instrumentation.readTimePosts.length));
+}
+
+// Why no document draws a card, from counts only: how many cards the
+// conversation holds from the Starter, the most theme message rows drawn in
+// one document, and how many documents (the page and each attached frame
+// target) could be read.
+export function noCardDrawnReason(stats = {}) {
+  const count = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+  const facts = `conversation ${count(stats.conversationCards)} Starter cards; ${count(stats.rows)} message rows drawn; ${count(stats.read)} of ${count(stats.documents)} documents read`;
+  if (count(stats.rows) > 0) return `the theme draws message rows but no call request card (${facts})`;
+  return `no call request card is drawn in the chat (${facts})`;
+}
+
+// The page's documents and each attached frame target's (the TalkJS chat is
+// an out-of-process frame), frame targets first.
+const chatSessions = (instrumentation) => [...instrumentation.frameSessions, instrumentation.pageSessionId];
+
+async function chatDomCards(cdp, sessionId) {
+  const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, sessionId, 10000);
+  return cardsInDomTree(root);
+}
+
+// The drawn cards: from whichever document draws the most cards (then the
+// most rows), with that document's session for the presses.
+// { sessionId, cards: [{ book, decline }], rows, stats } or { problem, stats }.
+async function readTalkJsChat(cdp, instrumentation) {
+  const sessions = chatSessions(instrumentation);
+  const stats = { documents: sessions.length, read: 0, rows: 0 };
+  let best = null;
+  for (const sessionId of sessions) {
+    const found = await chatDomCards(cdp, sessionId).catch(() => null);
+    if (!found) continue;
+    stats.read += 1;
+    stats.rows = Math.max(stats.rows, found.rows);
+    if (!best || found.cards.length > best.cards.length || (found.cards.length === best.cards.length && found.rows > best.rows)) {
+      best = { sessionId, cards: found.cards.map((card) => ({ book: Boolean(card.book), decline: Boolean(card.decline) })), rows: found.rows };
+    }
+  }
+  if (!best) return { problem: 'the chat could not be read', stats };
+  return { ...best, stats };
+}
+
+async function pollTalkJsChat(cdp, instrumentation, timeoutMs = CARD_BUTTONS_WAIT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const chat = await readTalkJsChat(cdp, instrumentation).catch(() => ({ problem: 'the chat could not be read' }));
+    if (chat.cards && chat.cards.length) return chat;
+    if (Date.now() >= deadline) return chat;
+    await sleep(500);
+  }
+}
+
+// Clicks one card's own Book this call or Decline button, in the document
+// the cards were read from: the drawn cards are read again so the node is
+// current, and the press is refused if the chat changed since. The click is
+// the button element's own click(), the same as a person's.
+async function pressCard(cdp, chat, op, domIndex) {
+  if (op !== 'book' && op !== 'decline') return { ok: false, reason: 'unknown' };
+  try {
+    const found = await chatDomCards(cdp, chat.sessionId);
+    if (found.cards.length !== chat.cards.length) return { ok: false, reason: 'changed' };
+    const card = found.cards[domIndex];
+    if (!card) return { ok: false, reason: 'missing' };
+    const nodeId = op === 'book' ? card.book : card.decline;
+    if (!nodeId) return { ok: false, reason: 'no_button' };
+    const { object } = await cdp.send('DOM.resolveNode', { nodeId }, chat.sessionId, 5000);
+    if (!object || !object.objectId) return { ok: false, reason: 'missing' };
+    await cdp.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: 'function () { this.click(); }', silent: true }, chat.sessionId, 5000);
+    return { ok: true };
+  } catch {
+    return null;
+  }
+}
+
+const CARD_BUTTONS_CHECKS = Object.freeze([
+  CHECKS.cardButtonsInstalled, CHECKS.cardButtonsNotOpen, CHECKS.cardButtonsOpenCard(false),
+  CHECKS.cardButtonsBookEvent, CHECKS.cardButtonsChooser, CHECKS.cardButtonsDecline,
+]);
+
+// Closes whatever booking modal is open and waits for its closing animation.
+// Still fails (stillOpen) when a modal stays open.
+async function closeChooser(cdp, page) {
+  let closed = null;
+  for (let i = 0; i < CHOOSER_CLOSE_TRIES; i += 1) {
+    closed = await callInPage(cdp, page, pageCloseChooser, [STAGING_ORIGIN, CHOOSER_MODALS]).catch(() => null);
+    if (!closed || closed.ok !== true || !closed.stillOpen) return closed;
+    const shut = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+      (value) => Boolean(value && value.chooser && !chooserOpenIn(value)), { timeoutMs: CHOOSER_CLOSE_WAIT_MS, pollMs: 200 });
+    if (!shut.timedOut) return { ok: true, stillOpen: false };
+  }
+  return closed;
+}
+
+const readCardButtons = (cdp, page) => callInPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS]).catch(() => null);
+
+// How many `type` listeners the page's window holds, through DevTools
+// (the list Chrome's getEventListeners(window) shows). Types only, never a
+// handler's source. null when it cannot be read.
+async function windowListenerCount(cdp, page, type) {
+  const objectGroup = 'staging-messages-e2e-listeners';
+  try {
+    const { result: win } = await cdp.send('Runtime.evaluate', { expression: 'window', objectGroup }, page.sessionId, EVAL_TIMEOUT_MS);
+    if (!win || !win.objectId) return null;
+    const { listeners } = await cdp.send('DOMDebugger.getEventListeners', { objectId: win.objectId }, page.sessionId, EVAL_TIMEOUT_MS);
+    return Array.isArray(listeners) ? listeners.filter((listener) => listener && listener.type === type).length : null;
+  } catch {
+    return null;
+  } finally {
+    cdp.send('Runtime.releaseObjectGroup', { objectGroup }, page.sessionId).catch(() => {});
+  }
+}
+
+const CARD_BUTTON_EVENT_CHECKS = Object.freeze([CHECKS.cardButtonsBookEvents, CHECKS.cardButtonsDeclineEvent]);
+
+// US-006 e2e 1 to 3 on the Brand's page, then (US-007) the PostHog captures
+// those presses recorded in the page: one per Book press, and one Decline
+// counted before its confirm. Never sent to PostHog.
+async function runCardButtons(cdp, page, selectedId, instrumentation, report, shots = null) {
+  const marks = { declineAsked: null };
+  await runCardButtonSteps(cdp, page, selectedId, instrumentation, report, shots, marks);
+  const captures = await readCaptures(cdp, page);
+  const buttons = await readCardButtons(cdp, page);
+  report(evaluateBookClickedEvents(captures, buttons));
+  report(evaluateDeclineClickedEvent(marks.declineAsked, captures, buttons));
+}
+
+// US-006 e2e 1 to 3 on the Brand's page. Presses the card's own buttons in
+// the TalkJS chat; never books, pays or sends: the chooser is closed again
+// without anything picked, and Decline is confirmed only in client mode,
+// where the adapter writes nothing. e2e 3 runs on a card whose booking has
+// closed; e2e 1 and 2 need an open card and say "not decided" without one.
+// `marks.declineAsked` gets the page's captures while the Decline dialog is
+// up, before the confirm.
+async function runCardButtonSteps(cdp, page, selectedId, instrumentation, report, shots, marks) {
+  const done = new Set();
+  const say = (result) => {
+    done.add(result.slot || result.name);
+    report(result);
+  };
+  // With --screenshot: the Brand's pane while a note or the dialog is up
+  // (a note stays 12 s; the capture settles 2.5 s). Never a check of its own.
+  const shoot = async (moment, showing) => {
+    if (!shots || !showing) return;
+    report(evaluateMomentScreenshot(moment, await saveChatPaneScreenshot(cdp, page, 'brand', shots.dir, null, moment)));
+  };
+  const notRun = (reason) => {
+    for (const name of CARD_BUTTONS_CHECKS) if (!done.has(name)) say(fail(name, reason));
+  };
+
+  const installed = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS], cardButtonsSettled, { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 500 });
+  const installedResult = withWait(evaluateCardButtonsInstalled(installed.value), installed.timedOut);
+  say(installedResult);
+  if (!installedResult.ok) return notRun('not run: the card buttons are not installed');
+  await callInPage(cdp, page, pageCardButtonsListen, [STAGING_ORIGIN, CARD_EVENTS_KEY, [CARD_BOOK_EVENT, CARD_DECLINE_EVENT]]).catch(() => null);
+
+  const conversation = await callInPage(cdp, page, pageRowConversation, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, {
+    conversationId: selectedId, seedTexts: [], timeoutMs: SEED_READ_TIMEOUT_MS, from: 'other',
+  }]).catch(() => null);
+  const chat = await pollTalkJsChat(cdp, instrumentation);
+  let decision = decideCardButtons(conversation, chat.cards);
+  // Why no card was drawn: the chat could not be read, or its theme drew
+  // messages but no card.
+  if (decision.problem === 'no call request card is drawn in the chat') decision = {
+    problem: chat.problem || noCardDrawnReason({ ...chat.stats, conversationCards: conversation && Array.isArray(conversation.cards) ? conversation.cards.length : 0 }),
+  };
+
+  // e2e 3: Book on a card that is no longer open.
+  if (decision.problem) say(fail(CHECKS.cardButtonsNotOpen, `not decided: ${decision.problem}`));
+  else if (!decision.notOpen) say(fail(CHECKS.cardButtonsNotOpen, 'not decided: no card with its buttons whose booking has closed (an open card past its close time)'));
+  else {
+    const before = await readCardButtons(cdp, page);
+    const press = await pressCard(cdp, chat, 'book', decision.notOpen.domIndex);
+    if (!press || press.ok !== true) say(fail(CHECKS.cardButtonsNotOpen, `the card's Book this call could not be pressed${press && press.reason ? ` (${reasonCode(press.reason)})` : ''}`));
+    else {
+      const after = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+        (value) => Boolean(value && value.snapshot && value.snapshot.counts && before && before.snapshot && value.snapshot.counts.book > before.snapshot.counts.book && value.snapshot.last && value.snapshot.last.action === 'book'),
+        { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 500 });
+      say(withWait(evaluateCardButtonsNotOpen(before, after.value), after.timedOut));
+      await shoot('not-open-note', Boolean(after.value && after.value.snapshot && after.value.snapshot.note));
+    }
+  }
+
+  const openCard = evaluateCardButtonsOpenCard(decision);
+  say({ ...openCard, slot: CHECKS.cardButtonsOpenCard(false) });
+  if (!openCard.ok) return notRun('not run: no open card to press (see the line above for the card it needs)');
+  const target = decision.bookable;
+
+  // e2e 1: Book this call raises the event and opens the chooser.
+  const beforeBook = await readCardButtons(cdp, page);
+  const book = await pressCard(cdp, chat, 'book', target.domIndex);
+  if (!book || book.ok !== true) {
+    say(fail(CHECKS.cardButtonsBookEvent, 'the card\'s Book this call could not be pressed'));
+    say(fail(CHECKS.cardButtonsChooser, 'not run: Book this call was not pressed'));
+  } else {
+    const afterBook = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+      (value) => Boolean(value && value.snapshot && value.snapshot.last && value.snapshot.last.action === 'book' && value.snapshot.last.chooser && beforeBook && beforeBook.snapshot && value.snapshot.counts.book > beforeBook.snapshot.counts.book),
+      { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 500 });
+    say(withWait(evaluateCardButtonsBookEvent(beforeBook, afterBook.value, target.card.requestId), afterBook.timedOut));
+    // The chooser stayed shut and a note says so (nothing opened to close).
+    const bookNote = Boolean(afterBook.value && afterBook.value.snapshot && afterBook.value.snapshot.note && !chooserOpenIn(afterBook.value));
+    await shoot('book-note', bookNote);
+    // Close whatever opened, before anything else, and never press inside it.
+    const closed = await closeChooser(cdp, page);
+    say(withWait(evaluateCardButtonsChooser(afterBook.value, closed), afterBook.timedOut));
+  }
+
+  // e2e 2: Decline asks first, then calls adapter.decline. Client mode only.
+  const beforeDecline = await readCardButtons(cdp, page);
+  if (!beforeDecline || !beforeDecline.snapshot || beforeDecline.snapshot.mode !== 'client') {
+    return notRun('not run: the adapter is not in client mode, where Decline writes nothing; this check never declines for real');
+  }
+  // Client mode alone is not enough: a listener that takes the event over
+  // (JP's flow, later) would decline for real. Only the checker's recorder.
+  const guard = declineListenersGuard(await windowListenerCount(cdp, page, CARD_DECLINE_EVENT));
+  if (!guard.ok) return notRun(guard.reason);
+  const decline = await pressCard(cdp, chat, 'decline', target.domIndex);
+  if (!decline || decline.ok !== true) return notRun('the card\'s Decline could not be pressed');
+  const asked = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+    (value) => Boolean(value && value.snapshot && value.snapshot.dialog === 'decline'), { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 500 });
+  if (!asked.value || !asked.value.snapshot || asked.value.snapshot.dialog !== 'decline') {
+    return say(withWait(evaluateCardButtonsDecline(asked.value, null, beforeDecline, target.card.requestId), asked.timedOut));
+  }
+  marks.declineAsked = await readCaptures(cdp, page);
+  await shoot('decline-confirm', true);
+  const confirm = await callInPage(cdp, page, pageDeclineConfirm, [STAGING_ORIGIN, DECLINE_CONFIRM_KEY]).catch(() => null);
+  if (!confirm || confirm.ok !== true) return notRun(`the Decline confirm could not be pressed${confirm && confirm.reason ? ` (${reasonCode(confirm.reason)})` : ''}`);
+  const afterDecline = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+    (value) => Boolean(value && value.snapshot && value.snapshot.last && value.snapshot.last.action === 'decline'), { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 500 });
+  say(withWait(evaluateCardButtonsDecline(asked.value, afterDecline.value, beforeDecline, target.card.requestId), afterDecline.timedOut));
+  await shoot('decline-note', Boolean(afterDecline.value && afterDecline.value.snapshot && afterDecline.value.snapshot.note));
+  return undefined;
+}
+
+// Opens the chat again with its availability read held, presses Book on the
+// open card, checks nothing shows yet, lets the read through, and checks the
+// chooser opens. Closes the chooser; never presses anything inside it.
+async function runEarlyBook(cdp, page, target, selectedId, instrumentation, report, shots = null) {
+  const name = CHECKS.cardButtonsEarlyBook;
+  const hold = await holdAvailability(cdp, page, instrumentation);
+  try {
+    await navigate(cdp, page, messagesUrlFor(target));
+    const selected = await pollPage(cdp, page, pageMessagesState, [STAGING_ORIGIN, PROBE_KEY],
+      (state) => Boolean(state && state.probe && state.probe.selectedId === selectedId));
+    if (selected.timedOut) return report(fail(name, 'not run: the shared conversation was not selected again'));
+    const installed = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+      (value) => cardButtonsSettled(value) && hold.held.length > 0, { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 200 });
+    if (installed.timedOut) return report(fail(name, 'not decided: the page made no availability read to hold'));
+    const conversation = await callInPage(cdp, page, pageRowConversation, [STAGING_ORIGIN, MESSAGES_CLIENT_OWNER, {
+      conversationId: selectedId, seedTexts: [], timeoutMs: SEED_READ_TIMEOUT_MS, from: 'other',
+    }]).catch(() => null);
+    const chat = await pollTalkJsChat(cdp, instrumentation);
+    const decision = decideCardButtons(conversation, chat.cards);
+    if (decision.problem || !decision.bookable) return report(fail(name, 'not run: no open card to press'));
+    const before = await readCardButtons(cdp, page);
+    const press = await pressCard(cdp, chat, 'book', decision.bookable.domIndex);
+    if (!press || press.ok !== true) return report(fail(name, 'the card\'s Book this call could not be pressed'));
+    await sleep(EARLY_BOOK_WAIT_MS);
+    const waiting = await readCardButtons(cdp, page);
+    await hold.release();
+    const after = await pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS],
+      (value) => Boolean(value && value.snapshot && value.snapshot.last && value.snapshot.last.action === 'book' && value.snapshot.last.chooser),
+      { timeoutMs: CARD_BUTTONS_WAIT_MS, pollMs: 200 });
+    const closed = await closeChooser(cdp, page);
+    report(withWait(evaluateCardButtonsEarlyBook(before, waiting, after.value, closed), after.timedOut));
+    return await runStuckBook(cdp, page, chat, decision.bookable.domIndex, instrumentation, report, shots);
+  } finally {
+    await hold.release();
+  }
+}
+
+// Presses Book in the same chat, now loaded, with the recheck's read held
+// for good: Book must give up with a note. Then lets the read through,
+// checks the late answer opens nothing, and presses Book again, which must
+// open the chooser. Closes it; never presses anything inside it.
+async function runStuckBook(cdp, page, chat, domIndex, instrumentation, report, shots = null) {
+  const name = CHECKS.cardButtonsStuckBook;
+  const poll = (done, timeoutMs) => pollPage(cdp, page, pageCardButtons, [STAGING_ORIGIN, CARD_EVENTS_KEY, CHOOSER_MODALS], done, { timeoutMs, pollMs: 200 });
+  const hold = await holdAvailability(cdp, page, instrumentation);
+  try {
+    const before = await readCardButtons(cdp, page);
+    const first = await pressCard(cdp, chat, 'book', domIndex);
+    if (!first || first.ok !== true) return report(fail(name, 'the card\'s Book this call could not be pressed'));
+    await sleep(EARLY_BOOK_WAIT_MS);
+    const waiting = await readCardButtons(cdp, page);
+    if (!hold.held.length) return report(fail(name, 'not decided: Book made no availability read to hold'));
+    if (shots && waiting && waiting.snapshot && waiting.snapshot.checking) {
+      report(evaluateMomentScreenshot('book-checking', await saveChatPaneScreenshot(cdp, page, 'brand', shots.dir, null, 'book-checking')));
+    }
+    const gaveUp = await poll((value) => Boolean(value && value.snapshot && value.snapshot.note), STUCK_BOOK_WAIT_MS);
+    await hold.release();
+    await sleep(EARLY_BOOK_WAIT_MS);
+    const late = await readCardButtons(cdp, page);
+    const second = await pressCard(cdp, chat, 'book', domIndex);
+    if (!second || second.ok !== true) return report(fail(name, 'the card\'s Book this call could not be pressed again'));
+    const after = await poll((value) => chooserOpenIn(value), CARD_BUTTONS_WAIT_MS);
+    const closed = await closeChooser(cdp, page);
+    return report(evaluateCardButtonsStuckBook({ before, waiting, gaveUp: gaveUp.value, late, after: after.value, closed }));
+  } finally {
+    await hold.release();
+  }
 }
 
 // One headless Chrome per role, each on that role's saved profile (`profiles`),
@@ -3350,11 +4835,12 @@ async function runBrandNoRow(cdp, page, instrumentation, report) {
 // step before it closes. With `seed` (--seed-thursday-5pm only) each role's
 // /messages Chrome runs its seed step: the Starter asks, then the Brand
 // answers.
-async function runSignedIn(chrome, profiles, conversationId, report, sensitive, { card = null, readTime = null, seed = null, localCode = null, row = null } = {}) {
+async function runSignedIn(chrome, profiles, conversationId, report, sensitive, { card = null, readTime = null, seed = null, localCode = null, row = null, buttons = null, screenshot = null } = {}) {
   const roles = {};
   for (const role of ROLES) {
     const pending = new Set([CHECKS.signedIn(role), CHECKS.inboxMounted(role), CHECKS.authorized(role), CHECKS.selected(role)]);
     if (localCode) pending.add(CHECKS.localCodeServed(role));
+    if (screenshot) pending.add(CHECKS.screenshot(role));
     if (row && role === 'starter') {
       for (const name of ROW_STARTER_CHECKS) pending.add(name);
       if (row.suggested) for (const name of SUGGESTED_CHECKS) pending.add(name);
@@ -3363,6 +4849,7 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       pending.add(CHECKS.brandNoRow);
       pending.add(CHECKS.brandNoReadTime);
     }
+    if (buttons && role === 'brand') for (const name of [...CARD_BUTTONS_CHECKS, CHECKS.cardButtonsEarlyBook, CHECKS.cardButtonsStuckBook, ...CARD_BUTTON_EVENT_CHECKS]) pending.add(name);
     if (card && role === 'starter') pending.add(CHECKS.testCardSent);
     if (card) pending.add(CHECKS.testCardShows(role));
     if (readTime && role === 'starter') {
@@ -3373,6 +4860,7 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
       }
     }
     if (seed && role === 'brand') pending.add(CHECKS.seedStarterSeen);
+    if (seed && seed.reseed && role === 'starter') pending.add(CHECKS.reseedAllowed);
     if (seed) {
       pending.add(CHECKS.seedSent(role));
       pending.add(CHECKS.seedShows(role));
@@ -3427,8 +4915,12 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
     try {
       browser = await launchChrome(chrome.path, { profileDir: profiles[role] });
       const page = await openPage(browser.cdp);
-      if (localCode || row) {
-        instrumentation = await instrumentPage(browser.cdp, page, { localCode, network: Boolean(row), frames: Boolean(row) && role === 'starter' });
+      if (localCode || row || buttons) {
+        instrumentation = await instrumentPage(browser.cdp, page, {
+          localCode,
+          network: Boolean(row),
+          frames: (Boolean(row) && role === 'starter') || (Boolean(buttons) && role === 'brand'),
+        });
       }
       const outcome = await checkMessages(browser.cdp, page, role, target, conversationId, reportFor(role), sensitive);
       if (localCode) reportFor(role)(evaluateLocalCodeServed(role, instrumentation.served));
@@ -3446,6 +4938,18 @@ async function runSignedIn(chrome, profiles, conversationId, report, sensitive, 
         if (!outcome.selectedId) failRest(role, 'not run: the shared conversation was not selected');
         else if (role === 'starter') await runCallRequestRow(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role), { suggested: row.suggested });
         else await runBrandNoRow(browser.cdp, page, instrumentation, reportFor(role));
+      }
+      if (buttons && role === 'brand' && !outcome.skipped) {
+        if (!outcome.selectedId) failRest(role, 'not run: the shared conversation was not selected');
+        else {
+          await runCardButtons(browser.cdp, page, outcome.selectedId, instrumentation, reportFor(role), screenshot);
+          await runEarlyBook(browser.cdp, page, target, outcome.selectedId, instrumentation, reportFor(role), screenshot);
+          if (roles[role].pending.has(CHECKS.cardButtonsStuckBook)) reportFor(role)(fail(CHECKS.cardButtonsStuckBook, 'not run: the early Book check stopped before it'));
+        }
+      }
+      // Last, after every check for this role, so the capture cannot disturb one.
+      if (screenshot && !outcome.skipped) {
+        reportFor(role)(evaluateScreenshot(role, await saveChatPaneScreenshot(browser.cdp, page, role, screenshot.dir, screenshot.height)));
       }
     } catch (error) {
       failRest(role, browser
@@ -3484,7 +4988,7 @@ async function startChrome(chrome, report, { role = null, profileDir = null, hea
 // readTime (--read-time only, { expectThursday }) it runs the read-time step
 // for the Starter. With seedThursday (--seed-thursday-5pm only) it runs the
 // seed step for each role.
-async function runFull(env, report, sensitive, { sendTestCard = false, readTime = null, seedThursday = false, localCode = false, row = null } = {}) {
+async function runFull(env, report, sensitive, { sendTestCard = false, readTime = null, seedThursday = false, reseed = false, localCode = false, row = null, buttons = false, theme = null, screenshotDir = null, screenshotHeight = null } = {}) {
   const conversation = parseConversation(env);
   if (conversation.conversationId) sensitive.add(conversation.conversationId);
   const setup = conversationChecks(conversation);
@@ -3504,14 +5008,26 @@ async function runFull(env, report, sensitive, { sendTestCard = false, readTime 
     card = { adapterSource, startUtc: testCardStartUtc(Date.now()), conversationId: null, requestId: null, sendAttempted: false };
   }
   const seed = seedThursday
-    ? { conversationId: null, attempted: { starter: false, brand: false }, ids: { starter: '', brand: '' }, starterShown: false }
+    ? { conversationId: null, attempted: { starter: false, brand: false }, ids: { starter: '', brand: '' }, starterShown: false, reseed: reseed === true, guardAfter: 0 }
     : null;
   let local = null;
   if (localCode) {
     const sources = {};
     for (const file of LOCAL_CODE_FILES) sources[file] = await readFile(join(LOCAL_CODE_DIR, file), 'utf8').catch(() => null);
     setup.push(evaluateLocalCodeSources(sources));
+    if (theme) {
+      // Only the copy this checker serves changes; the checkout does not.
+      const swapped = withThemeName(sources['messages.js'], theme);
+      setup.push(evaluateLocalCodeTheme(theme, swapped));
+      if (swapped) sources['messages.js'] = swapped;
+    }
     local = { sources };
+  }
+  let screenshot = null;
+  if (screenshotDir) {
+    const checked = checkScreenshotDir(screenshotDir);
+    setup.push(checked.result);
+    screenshot = { dir: checked.dir, height: screenshotHeight };
   }
   const rowState = row ? { suggested: row.suggested ? { attempted: false } : null } : null;
   for (const result of setup) report(result);
@@ -3523,7 +5039,7 @@ async function runFull(env, report, sensitive, { sendTestCard = false, readTime 
   // update it.
   const profiles = {};
   for (const role of ROLES) profiles[role] = sessionFolder(session.dir, role);
-  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, { card, readTime, seed, localCode: local, row: rowState });
+  await runSignedIn(chrome, profiles, conversation.conversationId, report, sensitive, { card, readTime, seed, localCode: local, row: rowState, buttons: buttons ? {} : null, screenshot });
 }
 
 async function runSmoke(env, report) {
@@ -3600,13 +5116,15 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     } else if (args.mode === 'read-time') {
       await runFull(env, report, sensitive, { readTime: { expectThursday: args.expect === 'thursday-5pm' } });
     } else if (args.mode === 'seed-thursday-5pm') {
-      await runFull(env, report, sensitive, { seedThursday: true });
+      await runFull(env, report, sensitive, { seedThursday: true, reseed: args.reseed === true });
     } else if (args.mode === 'call-request-row') {
-      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: false } });
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: false }, theme: args.theme || null, screenshotDir: args.screenshotDir || null, screenshotHeight: args.screenshotHeight || null });
     } else if (args.mode === 'send-suggested-request') {
-      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: true } });
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, row: { suggested: true }, theme: args.theme || null });
+    } else if (args.mode === 'card-buttons') {
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, buttons: true, theme: args.theme || null, screenshotDir: args.screenshotDir || null, screenshotHeight: args.screenshotHeight || null });
     } else {
-      await runFull(env, report, sensitive, { localCode: args.localCode === true });
+      await runFull(env, report, sensitive, { localCode: args.localCode === true, theme: args.theme || null, screenshotDir: args.screenshotDir || null, screenshotHeight: args.screenshotHeight || null });
     }
   } catch (error) {
     report(fail(CHECKS.run, errorReason(error)));

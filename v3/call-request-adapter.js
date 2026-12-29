@@ -1,21 +1,20 @@
 /**
  * Call request adapter for /messages.
  *
- * Every call request write the front end makes goes through this file, so
- * JP's booking backend replaces the staging client mode with one config
- * change. The hand-off contract (card custom data, endpoints, error reasons,
+ * Every call request write the front end makes goes through this file. The hand-off contract (card custom data, endpoints, error reasons,
  * browser events) is docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md. Keep the
  * two in step: v3/call-request-adapter.test.js checks that every endpoint,
  * event, reason and card field named here is also in the contract.
  *
  * CALL_REQUEST_MODE below is the one switch:
- * - 'client' (staging, the default until JP's endpoints exist): send posts
- *   the card as the signed-in Starter through the TalkJS Classic SDK, with
- *   call_request custom data and status open. Nothing else is written:
- *   change, cancel and decline answer backend_not_connected. Client mode is
- *   refused on every host except the staging site and localhost.
- * - 'server': send, change, cancel and decline POST to JP's endpoints with
- *   the member's Xano bearer, and JP's backend writes and edits the card.
+ * - 'server' (staging since 2026-12-29): send, change, cancel and decline
+ *   POST to JP's endpoints with the member's Xano bearer, and JP's backend
+ *   writes and edits the card. The endpoints accept test members only.
+ * - 'client' (staging before that, and the way back): send posts the card as
+ *   the signed-in Starter through the TalkJS Classic SDK, with call_request
+ *   custom data and status open. Nothing else is written: change, cancel and
+ *   decline answer backend_not_connected. Client mode is refused on every
+ *   host except the staging site and localhost.
  *
  * Book and decline raise cancelable window events
  * (starters:call-request-book, starters:call-request-decline) before
@@ -30,12 +29,17 @@
  * They name a reason code only: never a member id, conversation id, request
  * id, token, time or message text. The client-mode host check is separate
  * and tighter: window.STARTERS_DEBUG cannot unlock it.
+ *
+ * It also holds the call request PostHog events both sides send (US-007,
+ * trackAction and analyticsProps): the row and the card buttons already load
+ * this file, so the property allowlist lives in one place. They are not part
+ * of JP's contract.
  */
 ;(function (global) {
   'use strict'
 
   // The single switch between staging client mode and JP's endpoints.
-  const CALL_REQUEST_MODE = 'client'
+  const CALL_REQUEST_MODE = 'server'
 
   const MODES = Object.freeze(['client', 'server'])
   const ROLES = Object.freeze(['starter', 'brand'])
@@ -49,6 +53,8 @@
     change: '/talkjs/call-request/change/v3',
     cancel: '/talkjs/call-request/cancel/v3',
     decline: '/talkjs/call-request/decline/v3',
+    check: '/talkjs/call-request/check/v3',
+    set_timezone: '/member/set_timezone/v3',
   })
   const EVENTS = Object.freeze({
     book: 'starters:call-request-book',
@@ -56,16 +62,26 @@
   })
 
   const CARD_TYPE = 'call_request'
-  const STATUSES = Object.freeze(['open', 'replaced', 'cancelled', 'declined', 'expired', 'booked'])
-  const CALL_TYPES = Object.freeze(['free', 'paid'])
-  // The order of the custom data keys a card carries (callType only once booked).
-  const CARD_FIELDS = Object.freeze([
-    'type', 'requestId', 'status', 'startUtc', 'closesUtc', 'starterTz', 'brandTz', 'callTypes', 'callType',
+  const STATUSES = Object.freeze([
+    'open', 'replaced', 'cancelled', 'declined', 'expired', 'booked', 'slot_taken', 'call_cancelled',
   ])
+  const CALL_TYPES = Object.freeze(['free', 'paid'])
+  // Where a booking stands: the Starter still has to confirm a pending one.
+  const BOOKING_STATES = Object.freeze(['pending', 'confirmed', 'completed'])
+  // Who ended a booked call. 'starter' is also a Starter who turned the
+  // booking down; 'expired' is one nobody confirmed in time.
+  const CANCELLED_BY = Object.freeze(['starter', 'brand', 'expired'])
+  // The order of the custom data keys a card carries. The last five come only
+  // after a booking.
+  const BOOKING_FIELDS = Object.freeze(['callType', 'bookingState', 'previousStartUtc', 'joinUrl', 'cancelledBy'])
+  const CARD_FIELDS = Object.freeze([
+    'type', 'requestId', 'status', 'startUtc', 'closesUtc', 'starterTz', 'brandTz', 'callTypes',
+  ].concat(BOOKING_FIELDS))
 
-  // Staging only. In server mode JP's backend owns the booking notice rule and
-  // writes closesUtc itself.
-  const CLIENT_CLOSE_HOURS = 2
+  // The booking notice rule: a call is booked at least 24 hours before it
+  // starts (JP, 2026-12-22). Client mode, so staging only, applies it here. In
+  // server mode JP's backend owns the rule and writes closesUtc itself.
+  const CLIENT_CLOSE_HOURS = 24
   const HOUR_MS = 3600 * 1000
   const REQUEST_TIMEOUT_MS = 15000
   const READ_TIMEOUT_MS = 8000
@@ -77,6 +93,7 @@
   const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9_:.|~-]{1,1024}$/
   const MESSAGE_ID_PATTERN = /^[A-Za-z0-9_:.|~-]{1,1024}$/
   const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
+  const CONFIG_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
   const TIME_ZONE_PATTERN = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/
   // An instant needs its offset: '2026-12-18T09:00' alone would be read in
   // the browser's own timezone.
@@ -197,13 +214,28 @@
     return CALL_TYPES.filter((type) => seen.has(type))
   }
 
+  // The link of a booked call, or '': any https address (JP, 2026-12-24: the
+  // backend does not promise Google Meet), without a user name or password in
+  // it. This says nothing about who wrote it. Anyone in the chat can forge a
+  // card, so the page opens only the link JP's check answers, never a card's
+  // (onJoin in v3/call-request-card-actions.js).
+  function joinUrlOf(value) {
+    try {
+      const url = new URL(text(value))
+      return url.protocol === 'https:' && !url.username && !url.password ? url.href : ''
+    } catch (error) {
+      return ''
+    }
+  }
+
   /* ------------------------------- the card ------------------------------- */
 
   /**
    * Read a TalkJS message's custom data as a call request card.
    * @param {object} custom message.custom (string values only)
-   * @returns {object|null} the card with callTypes as an array, or null when
-   *   the message is not a well-formed call_request card
+   * @returns {object|null} the card with callTypes as an array and each
+   *   BOOKING_FIELDS value '' when absent or not valid, or null when the
+   *   message is not a well-formed call_request card
    */
   function parseCard(custom) {
     if (!custom || typeof custom !== 'object' || custom.type !== CARD_TYPE) return null
@@ -216,12 +248,19 @@
     const callTypes = callTypesOf(custom.callTypes)
     if (!requestId || !status || !startUtc || !closesUtc || !starterTz || !brandTz || !callTypes) return null
     const callType = CALL_TYPES.includes(custom.callType) ? custom.callType : ''
-    return { type: CARD_TYPE, requestId, status, startUtc, closesUtc, starterTz, brandTz, callTypes, callType }
+    const bookingState = BOOKING_STATES.includes(custom.bookingState) ? custom.bookingState : ''
+    const previousStartUtc = utcInstantOf(custom.previousStartUtc)
+    const joinUrl = joinUrlOf(custom.joinUrl)
+    const cancelledBy = CANCELLED_BY.includes(custom.cancelledBy) ? custom.cancelledBy : ''
+    return {
+      type: CARD_TYPE, requestId, status, startUtc, closesUtc, starterTz, brandTz, callTypes,
+      callType, bookingState, previousStartUtc, joinUrl, cancelledBy,
+    }
   }
 
   /**
    * The card as TalkJS custom data: string values only, callTypes joined
-   * with commas, callType only when set.
+   * with commas, BOOKING_FIELDS only when set.
    */
   function toCustomData(card) {
     const custom = {
@@ -234,7 +273,7 @@
       brandTz: String(card.brandTz),
       callTypes: (callTypesOf(card.callTypes) || []).join(','),
     }
-    if (CALL_TYPES.includes(card.callType)) custom.callType = card.callType
+    for (const field of BOOKING_FIELDS) if (card[field]) custom[field] = String(card[field])
     return custom
   }
 
@@ -279,13 +318,97 @@
    * Map a TalkJS onCustomMessageAction event (the card's Book this call or
    * Decline button) to the input book() and decline() take.
    */
+  // TalkJS's UI action events carry the conversation on the message
+  // (`message.conversation.id`; seen live on staging, 2026-12-18); the event's
+  // own `conversation` and `message.conversationId` are read too. When they
+  // name different conversations the id is left empty, so book() and
+  // decline() refuse it as invalid rather than act on the wrong conversation.
   function fromMessageAction(event) {
     const message = (event && event.message) || {}
     const conversation = (event && event.conversation) || {}
+    const messageConversation = (message && message.conversation) || {}
+    const named = [conversation.id, message.conversationId, messageConversation.id]
+      .filter((id) => id !== undefined && id !== null && id !== '')
+      .map(String)
     return {
-      conversationId: String(conversation.id || message.conversationId || ''),
+      conversationId: named.every((id) => id === named[0]) && named.length ? named[0] : '',
       messageId: String(message.id || ''),
       custom: message.custom || null,
+    }
+  }
+
+  /* ------------------------------ analytics ------------------------------ */
+
+  // US-007. The PostHog events for call requests. The Starter's row
+  // (v3/messages-call-request.js) and the card buttons
+  // (v3/call-request-card-actions.js) call trackAction() once per action,
+  // after the action's own work, and it sends through utils/posthog-track.js
+  // (window.StartersTrack.track, which adds `platform`). The properties are
+  // built here from ANALYTICS_KEYS only, each value checked against what it
+  // may be: anything else a caller passes (names, emails, member,
+  // conversation or request ids, message text, start times) never reaches
+  // PostHog, and the start time leaves only as whole hours from now.
+  const ANALYTICS_EVENTS = Object.freeze({
+    suggestionShown: 'call_request_suggestion_shown',
+    suggestionDismissed: 'call_request_suggestion_dismissed',
+    sent: 'call_request_sent',
+    cancelled: 'call_request_cancelled',
+    bookClicked: 'call_request_book_clicked',
+    declineClicked: 'call_request_decline_clicked',
+  })
+  const ANALYTICS_KEYS = Object.freeze(['role', 'call_types', 'status', 'source', 'hours_until_call'])
+  // Where the row's suggested time came from: read-time (ai) or the text match.
+  const ANALYTICS_SOURCES = Object.freeze(['ai', 'text'])
+  // A call more than a year and a day out is not a real call time.
+  const MAX_HOURS_UNTIL_CALL = 366 * 24
+
+  /**
+   * The properties of one call request event.
+   * @param {{role?: string, callTypes?: string[]|string, status?: string, source?: string, startUtc?: string|Date}} details
+   * @param {number} nowMs
+   * @returns {object} ANALYTICS_KEYS only, each present only with a known
+   *   value: role 'starter' | 'brand', call_types ['free'] | ['paid'] |
+   *   ['free', 'paid'], status one of STATUSES, source 'ai' | 'text', and
+   *   hours_until_call a whole number of hours from 0 to MAX_HOURS_UNTIL_CALL
+   */
+  function analyticsProps(details, nowMs) {
+    const input = details && typeof details === 'object' ? details : {}
+    const props = {}
+    if (ROLES.includes(input.role)) props.role = input.role
+    const callTypes = callTypesOf(input.callTypes)
+    if (callTypes) props.call_types = callTypes
+    if (STATUSES.includes(input.status)) props.status = input.status
+    if (ANALYTICS_SOURCES.includes(input.source)) props.source = input.source
+    const start = Date.parse(utcInstantOf(input.startUtc))
+    if (Number.isFinite(start) && Number.isFinite(nowMs)) {
+      const hours = Math.round((start - nowMs) / HOUR_MS)
+      props.hours_until_call = Math.min(MAX_HOURS_UNTIL_CALL, Math.max(0, hours))
+    }
+    return props
+  }
+
+  /**
+   * Send one call request event through window.StartersTrack. Never throws
+   * and never waits, so a tracker that is missing or fails changes nothing
+   * about the action. Exact staging hosts only, like client mode: a second
+   * lock, since v3/messages.js loads this file nowhere else.
+   * @param {string} name one of ANALYTICS_EVENTS
+   * @param {object} details see analyticsProps
+   * @param {object} [env] test seams: window, now
+   * @returns {boolean} true when the tracker was called
+   */
+  function trackAction(name, details, env) {
+    try {
+      if (!Object.values(ANALYTICS_EVENTS).includes(name)) return false
+      const win = env && env.window !== undefined ? env.window : (typeof window !== 'undefined' ? window : null)
+      if (!win || !clientModeAllowed(win.location && win.location.hostname)) return false
+      const tracker = win.StartersTrack
+      if (!tracker || typeof tracker.track !== 'function') return false
+      const nowMs = env && typeof env.now === 'function' ? env.now() : Date.now()
+      tracker.track(name, analyticsProps(details, nowMs))
+      return true
+    } catch (error) {
+      return false
     }
   }
 
@@ -494,6 +617,10 @@
         brandTz: target.brandTz,
         callTypes: target.callTypes,
         callType: '',
+        bookingState: '',
+        previousStartUtc: '',
+        joinUrl: '',
+        cancelledBy: '',
       }
       if (!requestIdOf(card.requestId)) return failure('unavailable')
       let messageId = ''
@@ -508,11 +635,17 @@
 
     /* ---------- server mode: JP's endpoints ---------- */
 
+    // The page's shared helper is either the inline one,
+    // getXanoAuthToken(forceRefresh = false), or scheduling-auth's
+    // getXanoAuthToken(options). No argument reuses the saved token for both,
+    // and { forceRefresh: true } refreshes for both. { forceRefresh: false }
+    // is an object, so the inline helper would read it as "refresh" and trade
+    // the Memberstack cookie for a new token on every call; it is never passed.
     async function bearer(forceRefresh) {
       const get = typeof options.getBearer === 'function'
         ? options.getBearer
         : deps.window && typeof deps.window.getXanoAuthToken === 'function'
-          ? (opts) => deps.window.getXanoAuthToken(opts)
+          ? (opts) => deps.window.getXanoAuthToken(opts && opts.forceRefresh === true ? { forceRefresh: true } : undefined)
           : null
       if (!get) return ''
       try {
@@ -574,16 +707,22 @@
         brandTz: request.brand_tz,
         callTypes: request.call_types,
         callType: request.call_type,
+        bookingState: request.booking_state,
+        previousStartUtc: request.previous_start_utc,
+        joinUrl: request.join_url,
+        cancelledBy: request.cancelled_by,
       })
       if (!card) return null
       return requestView(card, conversationIdOf(request.conversation_id), messageIdOf(request.message_id))
     }
 
-    async function post(action, body) {
-      if (typeof deps.fetch !== 'function') return failure('unavailable')
+    // One call to JP's backend as the signed-in member; a 401 gets one retry
+    // with a fresh bearer. Answers { data } or { error }.
+    async function exchange(action, body) {
+      if (typeof deps.fetch !== 'function') return { error: failure('unavailable') }
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const token = await bearer(attempt > 0)
-        if (!token) return failure('auth')
+        if (!token) return { error: failure('auth') }
         let response
         try {
           response = await timedFetch(apiBase + ENDPOINTS[action], {
@@ -597,22 +736,45 @@
           })
         } catch (error) {
           warn(action + '-network')
-          return failure('unavailable')
+          return { error: failure('unavailable') }
         }
         if (response.status === 401 && attempt === 0) continue
         if (!response.ok) {
           const reason = serverReason(response.status, response.data)
           warn(action + '-' + reason)
-          return failure(reason)
+          return { error: failure(reason) }
         }
-        const request = requestFromServer(response.data)
-        if (!request) {
-          warn(action + '-bad-response')
-          return failure('unavailable')
-        }
-        return { ok: true, mode, request }
+        return { data: response.data }
       }
-      return failure('auth')
+      return { error: failure('auth') }
+    }
+
+    async function post(action, body) {
+      const answer = await exchange(action, body)
+      if (answer.error) return answer.error
+      const request = requestFromServer(answer.data)
+      if (!request) {
+        warn(action + '-bad-response')
+        return failure('unavailable')
+      }
+      const result = { ok: true, mode, request }
+      if (action === 'check') result.services = servicesOf(answer.data)
+      return result
+    }
+
+    // What JP's check says can be booked at the card's exact start: one
+    // { callType, configId, duration (minutes) } per call type. The price
+    // stays with the booking flow, which reads it itself.
+    function servicesOf(data) {
+      const services = []
+      for (const item of data && Array.isArray(data.services) ? data.services : []) {
+        if (!item || !CALL_TYPES.includes(item.call_type)) continue
+        const configId = String(item.config_id || '')
+        const duration = Number(item.duration)
+        if (!CONFIG_ID_PATTERN.test(configId) || !Number.isInteger(duration) || duration < 1) continue
+        services.push({ callType: item.call_type, configId, duration })
+      }
+      return services
     }
 
     function proposalBody(target) {
@@ -707,6 +869,44 @@
     }
 
     /**
+     * Ask JP's backend to bring a request up to date: booked, moved,
+     * cancelled or closed. It edits the card itself. For the Brand on an
+     * open request it also checks that the exact time is still free (a
+     * taken one answers slot_taken) and `services` names what can be booked
+     * then. Either person may ask. Server mode only.
+     * @param {{conversationId: string, requestId: string}} input
+     */
+    async function check(input) {
+      const conversationId = conversationIdOf(input && input.conversationId)
+      if (!conversationId) return invalid('conversationId')
+      const requestId = requestIdOf(input && input.requestId)
+      if (!requestId) return invalid('requestId')
+      if (mode === 'client') return failure('backend_not_connected')
+      return post('check', { conversation_id: conversationId, request_id: requestId })
+    }
+
+    /**
+     * Save this browser's timezone for the signed-in member, so JP's backend
+     * can write the Brand's time on the next card. Server mode only.
+     * @param {string} [timezone] an IANA name; the browser's own by default
+     */
+    async function saveTimezone(timezone) {
+      const zone = timeZoneOf(timezone === undefined ? browserTimeZone() : timezone)
+      if (!zone) return invalid('timezone')
+      if (mode === 'client') return failure('backend_not_connected')
+      const answer = await exchange('set_timezone', { timezone: zone })
+      return answer.error || { ok: true, mode, timezone: zone }
+    }
+
+    function browserTimeZone() {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone
+      } catch (error) {
+        return ''
+      }
+    }
+
+    /**
      * Read the call request cards in the conversation's latest 30 messages,
      * newest first, through the TalkJS session. Read only, either mode.
      * @param {{conversationId: string}} input
@@ -757,7 +957,7 @@
       })
     }
 
-    return Object.freeze({ mode, send, change, cancel, decline, book, listCards })
+    return Object.freeze({ mode, send, change, cancel, decline, book, check, saveTimezone, listCards })
   }
 
   const api = Object.freeze({
@@ -767,6 +967,11 @@
     cardText,
     fromMessageAction,
     clientModeAllowed,
+    analyticsProps,
+    trackAction,
+    ANALYTICS_EVENTS,
+    ANALYTICS_KEYS,
+    MAX_HOURS_UNTIL_CALL,
     CALL_REQUEST_MODE,
     MODES,
     ENDPOINTS,
