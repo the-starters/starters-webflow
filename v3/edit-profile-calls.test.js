@@ -20,6 +20,7 @@ const FREE_DISABLE = S + '/starter/free-call-settings/disable/v3'
 const PAID_GET = S + '/starter/paid-call-settings/get/v3'
 const PAID_UPSERT = S + '/starter/paid-call-settings/upsert/v3'
 const PAID_DISABLE = S + '/starter/paid-call-settings/disable/v3'
+const STRIPE_STATUS = XANO + '/api:KZf7nFnk/stripe_connect/status/v3'
 const GOOGLE_URL = 'https://api.us.nylas.com/v3/connect/auth?client_id=c&state=mem_edit1'
 
 function flush() { return new Promise((resolve) => setImmediate(resolve)) }
@@ -226,6 +227,11 @@ function makePage(options = {}) {
       return response(200, { ok: true })
     }
     if (url === PAID_DISABLE) { server.paid.services = server.paid.services.map((s) => ({ ...s, active: false })); return response(200, { ok: true }) }
+    // ep 1585: Stripe answers, the server stores charges + sync time.
+    if (url === STRIPE_STATUS) {
+      Object.assign(server.paid.readiness, { stripe_readiness_fresh: true }, server.stripeNow)
+      return response(200, { connected: server.paid.readiness.stripe_connect_linked, charges_enabled: server.paid.readiness.stripe_charges_enabled })
+    }
     if (url === OAUTH) return response(200, { response: { result: { data: { url: GOOGLE_URL } } } })
     if (url === DELETE) {
       server.starter = { ...server.starter, nylas_grant_id: '', nylas_grant_email: '', availability: { ...server.starter.availability, manager: 'platform' } }
@@ -892,6 +898,96 @@ test('the Stripe link goes away with the Stripe reason; other reasons have no li
   await calendar.tick()
   assert.equal(calendar.paidStatus.textContent, 'To turn on paid calls, first connect your calendar and set your availability.')
   assert.equal(stripeLinks(calendar).length, 0)
+})
+
+const STALE = { ...READY, stripe_readiness_fresh: false }
+
+async function turnPaidOn(page, title = 'Strategy session', price = '200') {
+  page.title.value = title
+  page.price.value = price
+  page.paidToggle.checked = true
+  page.paidToggle.dispatch('change')
+  await page.tick()
+}
+
+test('first Paid save with a Stripe status older than 24 h reads Stripe again, then saves (Kaeser 2026-12-29)', async () => {
+  const page = await ready({ paid: { services: [], readiness: STALE } })
+  assert.equal(page.writesTo(STRIPE_STATUS).length, 0, 'opening the page does not read Stripe')
+  await turnPaidOn(page)
+  assert.equal(page.writesTo(STRIPE_STATUS).length, 1)
+  assert.deepEqual(page.writesTo(STRIPE_STATUS)[0].body, {})
+  assert.equal(page.writesTo(STRIPE_STATUS)[0].auth, 'Bearer xano-jwt')
+  assert.equal(page.writesTo(PAID_UPSERT).length, 1)
+  assert.ok(page.calls.findIndex((c) => c.url === STRIPE_STATUS) < page.calls.findIndex((c) => c.url === PAID_UPSERT))
+  assert.equal(page.paidRow.getAttribute('data-edit-calls-state'), 'saved')
+})
+
+test('an old Stripe status that is now ready clears an old "charges off"', async () => {
+  const page = await ready({ paid: { services: [], readiness: { ...STALE, stripe_charges_enabled: false } } })
+  page.server.stripeNow = { stripe_charges_enabled: true }
+  await turnPaidOn(page)
+  assert.equal(page.writesTo(PAID_UPSERT).length, 1)
+  assert.equal(page.paidRow.getAttribute('data-edit-calls-state'), 'saved')
+})
+
+test('Stripe not ready after the new read: the Stripe reason shows and nothing is saved', async () => {
+  const off = await ready({ paid: { services: [], readiness: STALE } })
+  off.server.stripeNow = { stripe_charges_enabled: false }
+  await turnPaidOn(off)
+  assert.equal(off.writesTo(PAID_UPSERT).length, 0)
+  assert.equal(off.paidRow.getAttribute('data-edit-calls-state'), 'blocked')
+  assert.match(off.paidStatus.textContent, /finish your Stripe setup/)
+  const gone = await ready({ paid: { services: [], readiness: STALE } })
+  gone.server.stripeNow = { stripe_connect_linked: false, stripe_charges_enabled: false }
+  await turnPaidOn(gone)
+  assert.equal(gone.writesTo(PAID_UPSERT).length, 0)
+  assert.match(gone.paidStatus.textContent, /connect Stripe on your dashboard/)
+})
+
+test('a failed Stripe read keeps the "updating" message and saves nothing; the next try can save', async () => {
+  const page = await ready({ paid: { services: [], readiness: STALE }, fail: { [STRIPE_STATUS]: 500 } })
+  await turnPaidOn(page)
+  assert.equal(page.writesTo(PAID_UPSERT).length, 0)
+  assert.equal(page.paidRow.getAttribute('data-edit-calls-state'), 'blocked')
+  assert.equal(page.paidStatus.textContent, 'Your Stripe status is updating. Try again in a minute.')
+  delete page.server.fail[STRIPE_STATUS]
+  page.title.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(PAID_UPSERT).length, 1)
+})
+
+test('Stripe is not read again when the status is fresh, not linked, or the calendar is missing', async () => {
+  for (const readiness of [READY, { ...STALE, stripe_connect_linked: false }, { ...STALE, calendar_connected: false }]) {
+    const page = await ready({ paid: { services: [], readiness } })
+    await turnPaidOn(page)
+    assert.equal(page.writesTo(STRIPE_STATUS).length, 0)
+  }
+})
+
+test('an edit of an active Paid call reads an old Stripe status again first, so the server keeps it public', async () => {
+  const page = await ready({ paid: { services: [paidService()], readiness: STALE } })
+  page.title.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(STRIPE_STATUS).length, 0, 'an unchanged call reads nothing')
+  await turnPaidOn(page, 'New title', '250')
+  assert.deepEqual(page.writes().map((c) => c.url), [STRIPE_STATUS, PAID_UPSERT])
+  assert.equal(page.writesTo(PAID_UPSERT)[0].body.config_id, 22)
+  assert.equal(page.paidRow.getAttribute('data-edit-calls-state'), 'saved')
+})
+
+test('an edit of an active Paid call shows the Stripe reason when the new read says charges are off', async () => {
+  const page = await ready({ paid: { services: [paidService()], readiness: STALE } })
+  page.server.stripeNow = { stripe_charges_enabled: false }
+  await turnPaidOn(page, 'New title', '250')
+  assert.equal(page.writesTo(PAID_UPSERT).length, 0)
+  assert.match(page.paidStatus.textContent, /finish your Stripe setup/)
+})
+
+test('an edit of an active Paid call still saves when the Stripe read fails (as before)', async () => {
+  const page = await ready({ paid: { services: [paidService()], readiness: STALE }, fail: { [STRIPE_STATUS]: 500 } })
+  await turnPaidOn(page, 'New title', '250')
+  assert.equal(page.writesTo(PAID_UPSERT).length, 1)
+  assert.equal(page.paidRow.getAttribute('data-edit-calls-state'), 'saved')
 })
 
 test('Paid off disables the active service; an unchanged service is not written again', async () => {
