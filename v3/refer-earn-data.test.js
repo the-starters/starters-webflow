@@ -272,3 +272,194 @@ test('on the page: demo states draw straight away with no calls, and failures sh
     assert.equal(failing.flushes.length, 1)
     assert.deepEqual([failing.flushes[0].D, failing.flushes[0].DATA], ['error', null])
 })
+
+/* ----------------------------- joining on the page ----------------------------- */
+
+/** A small stand-in for the DOM the not-joined note uses: classes, children, before, replaceWith, cloneNode. */
+class El {
+    constructor(tag, className = '') {
+        this.tagName = tag.toUpperCase()
+        this.className = className
+        this.children = []
+        this.parentNode = null
+        this.textContent = ''
+        this.attrs = {}
+        this.listeners = {}
+        this.style = {}
+        this.disabled = false
+        this.checked = false
+        this.type = ''
+        this.id = ''
+    }
+    get classList() {
+        return { contains: (name) => this.className.split(/\s+/).includes(name) }
+    }
+    appendChild(child) {
+        child.parentNode = this
+        this.children.push(child)
+        return child
+    }
+    before(node) {
+        const siblings = this.parentNode.children
+        node.parentNode = this.parentNode
+        siblings.splice(siblings.indexOf(this), 0, node)
+    }
+    replaceWith(node) {
+        const siblings = this.parentNode.children
+        node.parentNode = this.parentNode
+        siblings.splice(siblings.indexOf(this), 1, node)
+        this.parentNode = null
+    }
+    remove() {
+        if (!this.parentNode) return
+        const siblings = this.parentNode.children
+        siblings.splice(siblings.indexOf(this), 1)
+        this.parentNode = null
+    }
+    cloneNode() {
+        const copy = new El(this.tagName, this.className)
+        copy.textContent = this.textContent
+        copy.attrs = { ...this.attrs }
+        this.children.forEach((child) => copy.appendChild(child.cloneNode(true)))
+        return copy
+    }
+    setAttribute(name, value) {
+        this.attrs[name] = String(value)
+    }
+    removeAttribute(name) {
+        delete this.attrs[name]
+    }
+    addEventListener(type, fn) {
+        ;(this.listeners[type] = this.listeners[type] || []).push(fn)
+    }
+    async fire(type) {
+        for (const fn of this.listeners[type] || []) await fn({ type, preventDefault() {} })
+    }
+    all() {
+        return this.children.flatMap((child) => [child, ...child.all()])
+    }
+    matches(selector) {
+        return selector.startsWith('.') ? this.classList.contains(selector.slice(1)) : this.tagName === selector.toUpperCase()
+    }
+    querySelector(selector) {
+        return this.all().find((el) => el.matches(selector)) || null
+    }
+    text() {
+        return [this.textContent, ...this.children.map((child) => child.text())].join(' ').replace(/\s+/g, ' ').trim()
+    }
+}
+
+/** The code card with the note the page's state embed adds: title, text and a Try again that reloads. */
+function codeCardNote(reloads) {
+    const card = new El('div', 'refer-earn_code-card')
+    const box = card.appendChild(new El('div', 'refer-earn_error'))
+    box.appendChild(new El('b')).textContent = 'We couldn’t load your code.'
+    box.appendChild(new El('p')).textContent = 'Try again in a moment.'
+    const wrap = box.appendChild(new El('div', 'button_main-wrap'))
+    const clickable = wrap.appendChild(new El('div', 'clickable_wrap'))
+    clickable.appendChild(new El('button', 'clickable_btn')).addEventListener('click', () => reloads.push('page Try again'))
+    const element = wrap.appendChild(new El('div', 'button_main-element'))
+    element.appendChild(new El('div', 'button_main-text')).textContent = 'Try again'
+    return { card, box }
+}
+
+/** Runs the script as the page does, with a not-joined first answer; returns the note box and every call. */
+async function notJoinedPage(joinAnswers) {
+    const reloads = []
+    const { card, box } = codeCardNote(reloads)
+    const answers = [{ status: 200, body: { ok: true, status: 'none', rules: RULES } }, ...joinAnswers]
+    const calls = []
+    const window = {
+        location: { hostname: 'the-starters-3-0.webflow.io', pathname: '/refer-earn', search: '', reload: () => reloads.push('reload') },
+        fetch: async (url, init) => {
+            calls.push({ url, body: JSON.parse(init.body) })
+            const answer = answers.shift() || { status: 500, body: null }
+            if (answer.throws) throw new Error('offline')
+            return { status: answer.status, json: async () => answer.body }
+        },
+        ReferEarn: pageR(),
+        $memberstackDom: signedIn('tok-7'),
+    }
+    window.window = window
+    const document = {
+        readyState: 'complete',
+        querySelector: () => null,
+        querySelectorAll: (selector) => (selector === '.refer-earn_error' ? [box] : []),
+        createElement: (tag) => new El(tag),
+        addEventListener() {},
+    }
+    vm.runInNewContext(source, { window, document, console, setTimeout, Promise, Date, JSON, encodeURIComponent, Math, isNaN, isFinite })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const button = () => box.querySelector('.clickable_btn')
+    const checkbox = () => box.querySelector('input')
+    return { box, card, calls, reloads, button, checkbox, R: window.ReferEarn }
+}
+
+test('not joined: the note offers the terms box and Get my code, not a link to a page that does not exist', async () => {
+    const { api } = load()
+    assert.equal(api.NOTES['not-joined'].join, true)
+    assert.equal(api.NOTES['not-joined'].link, undefined)
+    assert.doesNotMatch(source, /['"]\/friends['"]/, 'no link to /friends (404 on staging and www)')
+
+    const page = await notJoinedPage([])
+    assert.match(page.box.text(), /You haven’t joined Refer & Earn yet/)
+    assert.match(page.box.text(), /I agree to the Friends of The Starters terms/)
+    assert.equal(page.box.querySelector('.button_main-text').textContent, 'Get my code')
+    assert.equal(page.button().disabled, true, 'Get my code is off until the terms are ticked')
+    await page.button().fire('click')
+    assert.deepEqual(page.reloads, [], 'the page’s own Try again handler is gone, and nothing happens unticked')
+    assert.equal(page.calls.length, 1, 'only the first /join')
+})
+
+test('not joined: ticking the terms and pressing Get my code joins with the terms accepted, then reloads', async () => {
+    const page = await notJoinedPage([JOIN_READY])
+    page.checkbox().checked = true
+    await page.checkbox().fire('change')
+    assert.equal(page.button().disabled, false)
+    await page.button().fire('click')
+    same(page.calls.map((c) => c.body), [
+        { member_token: 'tok-7', auto: true, from: 'refer-earn' },
+        { member_token: 'tok-7', accept_terms: true, from: 'refer-earn' },
+    ])
+    assert.deepEqual(page.reloads, ['reload'], 'the page loads again and draws the new code')
+})
+
+test('not joined: a failed join says so and can be tried again; other answers show their own note', async () => {
+    const failed = await notJoinedPage([{ status: 500, body: null }, JOIN_READY])
+    failed.checkbox().checked = true
+    await failed.checkbox().fire('change')
+    await failed.button().fire('click')
+    assert.match(failed.box.text(), /Something went wrong\. Try again in a minute\./)
+    assert.deepEqual(failed.reloads, [])
+    assert.equal(failed.button().disabled, false, 'Get my code works again')
+    assert.equal(failed.box.querySelector('.button_main-text').textContent, 'Get my code')
+    await failed.button().fire('click')
+    assert.deepEqual(failed.reloads, ['reload'])
+
+    const busy = await notJoinedPage([{ status: 429, body: { ok: false, error: 'rate_limited' } }])
+    busy.checkbox().checked = true
+    await busy.checkbox().fire('change')
+    await busy.button().fire('click')
+    assert.match(busy.box.text(), /Too many tries\. Wait a minute, then try again\./)
+
+    const review = await notJoinedPage([{ status: 200, body: { ok: true, status: 'needs_review' } }])
+    review.checkbox().checked = true
+    await review.checkbox().fire('change')
+    await review.button().fire('click')
+    assert.match(review.box.text(), /We’re setting up your Refer & Earn account/)
+    assert.equal(review.box.querySelector('input'), null, 'the terms box goes')
+    assert.equal(review.button(), null, 'and so does the button')
+})
+
+test('join() posts the terms acceptance with the member token and maps the answer', async () => {
+    const ok = load({ join: JOIN_READY })
+    assert.equal(await ok.api.join({ base: API, memberstack: signedIn('tok-3') }), 'ready')
+    same(ok.calls.map((c) => [c.url, c.body]), [[API + '/join' + PIN, { member_token: 'tok-3', accept_terms: true, from: 'refer-earn' }]])
+
+    const out = load({ join: JOIN_READY })
+    assert.equal(await out.api.join({ base: API, memberstack: signedOut }), 'signed-out')
+    assert.equal(out.calls.length, 0)
+
+    const offline = load({ join: { throws: true } })
+    assert.equal(await offline.api.join({ base: API, memberstack: signedIn() }), 'error')
+})

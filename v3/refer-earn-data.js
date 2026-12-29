@@ -45,6 +45,10 @@
  * automatically, as the site pop-up does); POST /stats returns the referrals,
  * totals and bonus progress. The section embeds escape everything they draw.
  *
+ * When the rules don't enrol Starters automatically, /join answers "none" and the
+ * code card's note offers the terms box and Get my code; that joins here with
+ * POST /join {accept_terms: true} and loads the page again.
+ *
  * After the sections draw, "$[amount]", "within [X] days" and "[payout timing
  * from Program rules]" in the page's text are filled from the program rules.
  *
@@ -63,7 +67,6 @@
     /** Supabase runs the function next to the database; see affiliate-join.js. */
     var FUNCTION_REGION = 'ap-southeast-1'
     var FROM = 'refer-earn'
-    var JOIN_PATH = '/friends'
     var TRIAL_DAYS = 7
     var DAY_MS = 86400000
     var MEMBERSTACK_POLL_MS = 100
@@ -393,7 +396,7 @@
 
     /** Notes for when there is no code to show; the page's own note says "We couldn't load your code". */
     var NOTES = {
-        'not-joined': { title: 'You haven’t joined Refer & Earn yet.', text: 'Join to get your code, then share it with Brands you know.', link: 'Join Refer & Earn', retry: false },
+        'not-joined': { title: 'You haven’t joined Refer & Earn yet.', text: 'Agree to the terms to get your code, then share it with Brands you know.', join: true, retry: false },
         'not-eligible': { title: 'Refer & Earn is for Starters.', text: 'Your account can’t get a referral code.', retry: false },
         pending: { title: 'We’re setting up your Refer & Earn account.', text: 'Your code shows here once it’s ready. Check back soon.', retry: false },
         suspended: { title: 'Your Refer & Earn account is paused.', text: 'Contact us if you think this is a mistake.', retry: false },
@@ -418,8 +421,105 @@
         }
     }
 
+    /** Joins with the terms accepted (the not-joined note's Get my code): ready, rate-limited, or a /join page state. */
+    var join = async function (ctx) {
+        try {
+            var token = await memberToken(ctx.memberstack)
+            if (!token) return 'signed-out'
+            var joined = await post(ctx.base, 'join', { member_token: token, accept_terms: true, from: FROM })
+            if (joined.reply && joined.reply.error === 'rate_limited') return 'rate-limited'
+            return joinState(joined)
+        } catch (error) {
+            log('join failed: ' + (error && error.message ? error.message : String(error)))
+            return 'error'
+        }
+    }
+
+    var fillNote = function (box, note) {
+        var title = box.querySelector('b')
+        var text = box.querySelector('p')
+        if (title) title.textContent = note.title
+        if (text) text.textContent = note.text
+    }
+
+    /**
+     * The not-joined note: the terms box above the note's button, which becomes Get my code. A
+     * copy of the button replaces it, which drops the page's own handler (Try again reloads).
+     */
+    var joinBox = function (box, ctx) {
+        var wrap = box.querySelector('.button_main-wrap')
+        if (!wrap || typeof wrap.cloneNode !== 'function') return
+        var fresh = wrap.cloneNode(true)
+        wrap.replaceWith(fresh)
+        var button = fresh.querySelector('button')
+        var label = fresh.querySelector('.button_main-text')
+        if (!button) return
+
+        var check = document.createElement('input')
+        check.type = 'checkbox'
+        check.id = 're-join-terms'
+        check.style.cssText = 'margin:.2rem 0 0;width:1rem;height:1rem;flex:none;accent-color:currentColor'
+        var terms = document.createElement('label')
+        terms.className = 'refer-earn_terms'
+        terms.setAttribute('for', 're-join-terms')
+        terms.style.cssText = 'display:flex;gap:.5rem;align-items:flex-start;cursor:pointer'
+        var words = document.createElement('span')
+        words.textContent = 'I agree to the Friends of The Starters terms.'
+        terms.appendChild(check)
+        terms.appendChild(words)
+        fresh.before(terms)
+        var status = document.createElement('p')
+        status.setAttribute('role', 'status')
+        status.setAttribute('aria-live', 'polite')
+        box.appendChild(status)
+
+        var busy = false
+        var setLabel = function (text) {
+            if (label) label.textContent = text
+        }
+        var setOn = function (on) {
+            button.disabled = !on
+            fresh.style.opacity = on ? '' : '0.5'
+            if (on) fresh.removeAttribute('aria-disabled')
+            else fresh.setAttribute('aria-disabled', 'true')
+        }
+        setLabel('Get my code')
+        setOn(false)
+        check.addEventListener('change', function () {
+            if (!busy) setOn(check.checked)
+        })
+        button.addEventListener('click', async function () {
+            if (busy || !check.checked) return
+            busy = true
+            setOn(false)
+            check.disabled = true
+            setLabel('Creating your code…')
+            status.textContent = ''
+            var state = await join(ctx)
+            log('join (terms): ' + state)
+            if (state === 'ready') {
+                window.location.reload()
+                return
+            }
+            var note = NOTES[state]
+            if (note && !note.join) {
+                // pending, not eligible, paused or no code yet: that note, without the terms box
+                fillNote(box, note)
+                terms.remove()
+                status.remove()
+                fresh.remove()
+                return
+            }
+            busy = false
+            check.disabled = false
+            setLabel('Get my code')
+            setOn(check.checked)
+            status.textContent = state === 'rate-limited' ? 'Too many tries. Wait a minute, then try again.' : 'Something went wrong. Try again in a minute.'
+        })
+    }
+
     /** Swaps the page's generic error notes for one that says why there is no code. */
-    var showNote = function (state) {
+    var showNote = function (state, ctx) {
         var note = NOTES[state]
         if (!note) return
         var notes = document.querySelectorAll('.refer-earn_error')
@@ -429,17 +529,10 @@
                 box.style.display = 'none'
                 return
             }
-            var title = box.querySelector('b')
-            var text = box.querySelector('p')
-            if (title) title.textContent = note.title
-            if (text) text.textContent = note.text
+            fillNote(box, note)
             var button = box.querySelector('.button_main-wrap')
-            if (note.link && button) {
-                var a = document.createElement('a')
-                a.href = JOIN_PATH + '?from=' + FROM
-                a.textContent = note.link
-                button.replaceWith(a)
-            } else if (!note.retry && button) button.remove()
+            if (note.join) joinBox(box, ctx)
+            else if (!note.retry && button) button.remove()
         })
     }
 
@@ -469,13 +562,14 @@
             return
         }
         if (R.D !== 'live') return R.flush()
-        var result = await load({ base: apiBase(), memberstack: await waitForMemberstack() })
+        var ctx = { base: apiBase(), memberstack: await waitForMemberstack() }
+        var result = await load(ctx)
         var todo = apply(R, result, new Date())
         log('state ' + result.state + (todo.earningsFailed ? ', earnings failed' : ''))
         R.flush()
         afterDraw(function () {
             if (todo.rules) fillPage(todo.rules)
-            if (todo.note) showNote(todo.note)
+            if (todo.note) showNote(todo.note, ctx)
             if (todo.earningsFailed) showEarningsFailed()
         })
     }
@@ -496,6 +590,7 @@
         pageData: pageData,
         joinState: joinState,
         load: load,
+        join: join,
         apply: apply,
         NOTES: NOTES,
     }
