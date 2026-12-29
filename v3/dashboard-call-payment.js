@@ -84,18 +84,28 @@
     )
   }
 
+  // The declined payment was released, but the card change did not finish. Only a
+  // call that is still open qualifies: a cancelled call also ends in this state.
+  function releasedPaymentOpen(booking) {
+    return (
+      clean(booking && booking.payment_status).toLowerCase() === 'intent_cancelled' &&
+      ['confirmed', 'rescheduled'].includes(clean(booking && booking.status).toLowerCase())
+    )
+  }
+
   function canReplacePaymentMethod(role, booking) {
     return (
       role === 'brand' &&
       Boolean(booking && booking.paid_meeting) &&
       clean(booking && booking.booking_id) !== '' &&
-      [
-        'card_or_payment_declined',
-        'insufficient_funds',
-        'lost_or_stolen_card',
-        'expired_card',
-        'payment_intent_confirm_expired',
-      ].includes(clean(booking && booking.payment_status).toLowerCase()) &&
+      (releasedPaymentOpen(booking) ||
+        [
+          'card_or_payment_declined',
+          'insufficient_funds',
+          'lost_or_stolen_card',
+          'expired_card',
+          'payment_intent_confirm_expired',
+        ].includes(clean(booking && booking.payment_status).toLowerCase())) &&
       ['test', 'live'].includes(
         clean(booking && booking.payment_environment).toLowerCase(),
       )

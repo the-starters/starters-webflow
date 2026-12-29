@@ -1148,3 +1148,11 @@ test('P9 stale approval cleanup preserves a successor card-picker owner', async 
     assert.equal(context.calls.pickerDisposals, 1)
   })
 }))
+
+test('Change card is offered for a released payment only while the call is open', () => {
+  const api = require('./dashboard-call-payment.js')
+  const row = (status) => ({ booking_id: 'b1', paid_meeting: true, payment_environment: 'test', payment_status: 'intent_cancelled', status })
+  for (const status of ['confirmed', 'rescheduled']) assert.equal(api.canReplacePaymentMethod('brand', row(status)), true, status)
+  for (const status of ['cancelled', 'completed', 'expired', '', undefined]) assert.equal(api.canReplacePaymentMethod('brand', row(status)), false, String(status))
+  assert.equal(api.canReplacePaymentMethod('starter', row('confirmed')), false)
+})

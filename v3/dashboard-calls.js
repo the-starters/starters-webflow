@@ -950,6 +950,9 @@
         ? 'Card declined. Change card.'
         : 'Card declined.'
     }
+    if (paymentStatus === 'intent_cancelled' && brand && paymentCardRecoveryAvailable(role, booking)) {
+      return 'Payment needs attention.'
+    }
     if (paymentStatus === 'auth_required') {
       return brand ? 'Payment needs attention.' : 'Payment is being checked.'
     }
