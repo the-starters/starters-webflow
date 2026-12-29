@@ -106,14 +106,14 @@ These rules are approved and apply to every curated list.
 ```sh
 curl -sS -X POST "https://PKVW6M9OPZ-dsn.algolia.net/1/indexes/top-consultants/query" \
   -H "X-Algolia-Application-Id: PKVW6M9OPZ" \
-  -H "X-Algolia-API-Key: 296cba989b67e9a61f8edf6592c3870e" \
+  -H "X-Algolia-API-Key: $ALGOLIA_SEARCH_KEY" \
   -d '{"query":"","hitsPerPage":3}'
 ```
 
-A healthy replica returns `nbHits` plus the first hits in curated order. The
-app id and key above are the legacy public search-only credentials for these
-curated replicas; the V3 host-resolved client uses separate TEST and production
-keys.
+A healthy replica returns `nbHits` plus the first hits in curated order. Set
+`ALGOLIA_SEARCH_KEY` in your shell to a search-only key that is restricted to
+the index you check. Do not write a key value in this repository: the repository
+and its CDN copy are public.
 
 ## Relayout companion
 

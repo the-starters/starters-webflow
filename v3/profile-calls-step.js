@@ -172,6 +172,18 @@
       choice.value = 'yes'
       paid.appendChild(choice)
     }
+    // Kaeser 2026-12-29: Consult needs the paid call (same rule as above), but
+    // Edit Profile has no Consult address. The profile type comes from the
+    // page's saved profile (window.activeProfile, set by the profile loader;
+    // last_update is null until the saved profile is there). The page hides
+    // the Consult switch ([data-group-hide="consult"]), so without this rule a
+    // Consult Starter with no paid call had no way to turn it on.
+    const pageView = root.ownerDocument.defaultView
+    const consultProfile = () => {
+      const profile = edit && pageView ? pageView.activeProfile : null
+      return Boolean(profile) && profile.last_update !== null && profile.last_update !== undefined && profile.type === 'consult'
+    }
+    const requiredTag = get('element', 'required-tag')
     // Kaeser 2026-11-18: a Webflow custom switch draws on/off only from
     // `w--redirected-checked` on its sibling `.w-checkbox-input`, and Webflow
     // flips that class on each change event without reading `checked`. A
@@ -409,15 +421,18 @@
         const enabled = service.querySelector(enabledSelector)
         const panel = service.querySelector('[data-call-settings-element="panel"]')
         if (!enabled || !panel) continue
-        if (consult && !buildProfile && enabled === paidToggle) {
+        if (((consult && !buildProfile) || consultProfile()) && enabled === paidToggle) {
           if (!enabled.checked) setSwitch(enabled, true)
           enabled.disabled = true
+          // An older page script turns these fields off while the switch is off.
+          for (const input of [price, paidDescription]) if (input && input.disabled) input.disabled = false
         }
         panel.hidden = !enabled.checked
         if (enabled.checked) showLegacyGroups(panel)
         anyEnabled ||= enabled.checked
         if (service.getAttribute('data-call-settings-service') === 'paid') paidEnabled = enabled.checked
       }
+      if (edit && requiredTag) requiredTag.hidden = !consultProfile()
       // Hours and calendar are required in onboarding and Build Profile, so they
       // show even when no call type is on.
       const hoursRequired = onboarding || buildProfile
@@ -684,6 +699,21 @@
       markAfterWfValidate(field)
     })
     refresh()
+    // The saved profile arrives after this editor mounts. Apply the Consult
+    // rule when it is there; any later refresh() applies it too.
+    if (edit && pageView && typeof pageView.setTimeout === 'function') {
+      const PROFILE_WAIT_MS = 30000
+      const startedAt = Date.now()
+      const waitForProfile = () => {
+        const profile = pageView.activeProfile
+        if (profile && profile.last_update !== null && profile.last_update !== undefined) {
+          if (consultProfile()) refresh()
+          return
+        }
+        if (Date.now() - startedAt < PROFILE_WAIT_MS) pageView.setTimeout(waitForProfile, 100)
+      }
+      waitForProfile()
+    }
     const free = services.find((service) => service.getAttribute('data-call-settings-service') === 'free')
     const freeToggle = free?.querySelector(enabledSelector)
     const freeDescription = free?.querySelector('[data-call-settings-input="description"]')
