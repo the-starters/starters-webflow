@@ -290,6 +290,8 @@ class El {
         this.checked = false
         this.type = ''
         this.id = ''
+        this.hidden = false
+        this.value = ''
     }
     get classList() {
         return { contains: (name) => this.className.split(/\s+/).includes(name) }
@@ -329,6 +331,12 @@ class El {
     removeAttribute(name) {
         delete this.attrs[name]
     }
+    getAttribute(name) {
+        return name in this.attrs ? this.attrs[name] : null
+    }
+    hasAttribute(name) {
+        return name in this.attrs
+    }
     addEventListener(type, fn) {
         ;(this.listeners[type] = this.listeners[type] || []).push(fn)
     }
@@ -339,6 +347,8 @@ class El {
         return this.children.flatMap((child) => [child, ...child.all()])
     }
     matches(selector) {
+        const attr = selector.match(/^\[([\w-]+)(?:="([^"]*)")?\]$/)
+        if (attr) return this.hasAttribute(attr[1]) && (attr[2] === undefined || this.attrs[attr[1]] === attr[2])
         return selector.startsWith('.') ? this.classList.contains(selector.slice(1)) : this.tagName === selector.toUpperCase()
     }
     querySelector(selector) {
@@ -346,6 +356,11 @@ class El {
     }
     text() {
         return [this.textContent, ...this.children.map((child) => child.text())].join(' ').replace(/\s+/g, ' ').trim()
+    }
+    /** The text a visitor sees: hidden elements and everything inside them are left out. */
+    shown() {
+        if (this.hidden) return ''
+        return [this.textContent, ...this.children.map((child) => child.shown())].join(' ').replace(/\s+/g, ' ').trim()
     }
 }
 
@@ -462,4 +477,387 @@ test('join() posts the terms acceptance with the member token and maps the answe
 
     const offline = load({ join: { throws: true } })
     assert.equal(await offline.api.join({ base: API, memberstack: signedIn() }), 'error')
+})
+
+/* -------------------------------- Get paid card -------------------------------- */
+
+const MAYA_PAYPAL = 'maya.reyes@example.com'
+const payoutReply = (over = {}) => ({ status: 200, body: { ok: true, enrolled: true, payoutEmail: null, payoutEmailUpdatedAt: null, paidCents: 0, ...over } })
+const ON_FILE = payoutReply({ payoutEmail: MAYA_PAYPAL, payoutEmailUpdatedAt: '2026-12-20T09:00:00.000Z', paidCents: 30000 })
+const NO_EMAIL = payoutReply()
+
+/**
+ * Runs the script as the page does, with the earnings section's summary panel ([data-re-stats])
+ * and columns. answers[route] is one answer or a list used in order; returns the page parts,
+ * every call, and the card once drawn.
+ */
+async function earningsPage(answers, opts = {}) {
+    const calls = []
+    const queues = {}
+    for (const [route, answer] of Object.entries(answers)) queues[route] = Array.isArray(answer) ? [...answer] : [answer]
+    const root = new El('main', 'main-wrapper')
+    const layout = root.appendChild(new El('div', 'refer-earn_earnings-layout'))
+    layout.appendChild(new El('h2')).textContent = 'Your earnings'
+    const columns = layout.appendChild(new El('div', 'refer-earn_columns'))
+    const panel = columns.appendChild(new El('aside', 'refer-earn_stats'))
+    panel.setAttribute('data-re-stats', '')
+    panel.appendChild(new El('div', 'refer-earn_stats-total')).textContent = 'Total earned'
+    columns.appendChild(new El('div', 'refer-earn_lists'))
+    let slot = null
+    if (opts.slot) {
+        slot = root.appendChild(new El('div'))
+        slot.setAttribute('data-re-payout-slot', '')
+    }
+    const head = new El('head')
+    const window = {
+        location: { hostname: 'the-starters-3-0.webflow.io', pathname: '/refer-earn', search: '', reload() {} },
+        fetch: async (url, init) => {
+            calls.push({ url, body: JSON.parse(init.body) })
+            const route = url.split('?')[0].slice(url.split('?')[0].lastIndexOf('/') + 1)
+            const queue = queues[route] || []
+            const answer = (queue.length > 1 ? queue.shift() : queue[0]) || { status: 404, body: { ok: false, error: 'not_found' } }
+            if (answer.throws) throw new Error('offline')
+            return { status: answer.status, json: async () => answer.body }
+        },
+        ReferEarn: pageR(),
+        $memberstackDom: signedIn('tok-5'),
+    }
+    window.window = window
+    const document = {
+        readyState: 'complete',
+        head,
+        querySelector: (selector) => root.querySelector(selector),
+        querySelectorAll: (selector) => root.all().filter((el) => el.matches(selector)),
+        getElementById: (id) => [...head.all(), ...root.all()].find((el) => el.id === id) || null,
+        createElement: (tag) => new El(tag),
+        addEventListener() {},
+    }
+    vm.runInNewContext(source, { window, document, console, setTimeout, Promise, Date, JSON, encodeURIComponent, Math, isNaN, isFinite })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    const card = root.querySelector('[data-re-payout]')
+    const part = (selector) => (card ? card.querySelector(selector) : null)
+    const buttonOf = (id) => {
+        const text = card && card.all().find((el) => el.id === id)
+        return text ? text.parentNode.parentNode.querySelector('.clickable_btn') : null
+    }
+    const wrapOf = (id) => {
+        const text = card && card.all().find((el) => el.id === id)
+        return text ? text.parentNode.parentNode : null
+    }
+    const type = async (value) => {
+        const input = part('[data-re-payout-input]')
+        input.value = value
+        await input.fire('input')
+    }
+    return { root, layout, columns, panel, slot, head, card, calls, part, buttonOf, wrapOf, type, payoutCalls: () => calls.filter((c) => c.url.includes('/payout-email')) }
+}
+
+test('Get paid: only email-shaped input counts, the paid line has cents, and attention needs money on its way and no email', () => {
+    const { api } = load()
+    for (const good of [MAYA_PAYPAL, '  ' + MAYA_PAYPAL + '  ', 'm@x.io']) assert.equal(api.isEmail(good), true, good)
+    for (const bad of ['', 'maya', 'maya@', 'maya@example', '@example.com', 'maya reyes@example.com', 'a@b.c'.padStart(255, 'x'), null, undefined]) {
+        assert.equal(api.isEmail(bad), false, String(bad))
+    }
+
+    assert.equal(api.paidText(30000), 'Paid so far: $300.00')
+    assert.equal(api.paidText(125050), 'Paid so far: $1,250.50')
+    assert.equal(api.paidText(0), null)
+    assert.equal(api.paidText(undefined), null)
+
+    assert.equal(api.owedCents(STATS_BODY), 55000, 'earned $850, paid $300')
+    assert.equal(api.owedCents(null), 0)
+    assert.equal(api.needsAttention(null, STATS_BODY), true)
+    assert.equal(api.needsAttention(MAYA_PAYPAL, STATS_BODY), false, 'an email on file: nothing to ask')
+    assert.equal(api.needsAttention(null, { totals: { earnedCents: 30000, paidCents: 30000 } }), false, 'everything already paid')
+    assert.equal(api.needsAttention(null, { totals: { earnedCents: 0, paidCents: 0 } }), false, 'nothing earned yet')
+    assert.equal(api.needsAttention(null, null), false, 'no /stats: no totals to go on')
+})
+
+test('Get paid: reading and saving post the member token (and the trimmed email) to /payout-email, and map each answer', async () => {
+    const read = load({ 'payout-email': ON_FILE })
+    same(await read.api.readPayout({ base: API, memberstack: signedIn('tok-4') }), { state: 'ready', email: MAYA_PAYPAL, paidCents: 30000, stripeReady: false })
+    same(read.calls.map((c) => [c.url, c.body]), [[API + '/payout-email' + PIN, { member_token: 'tok-4' }]])
+
+    const saved = load({ 'payout-email': payoutReply({ payoutEmail: MAYA_PAYPAL }) })
+    same(await saved.api.savePayout({ base: API, memberstack: signedIn('tok-4') }, '  Maya.Reyes@example.com '), { state: 'saved', email: MAYA_PAYPAL, paidCents: 0 })
+    same(saved.calls.map((c) => c.body), [{ member_token: 'tok-4', email: 'Maya.Reyes@example.com' }])
+
+    const readAs = async (answer) => (await load({ 'payout-email': answer }).api.readPayout({ base: API, memberstack: signedIn() })).state
+    assert.equal(await readAs({ status: 200, body: { ok: true, enrolled: false } }), 'not-enrolled')
+    assert.equal(await readAs({ status: 404, body: { ok: false, error: 'not_found' } }), 'off')
+    assert.equal(await readAs({ status: 401, body: { ok: false, error: 'invalid_member' } }), 'signed-out')
+    assert.equal(await readAs({ status: 429, body: { ok: false, error: 'rate_limited' } }), 'rate-limited')
+    assert.equal(await readAs({ status: 500, body: null }), 'error')
+    assert.equal(await readAs({ throws: true }), 'error')
+
+    const saveAs = async (answer) => (await load({ 'payout-email': answer }).api.savePayout({ base: API, memberstack: signedIn() }, MAYA_PAYPAL)).state
+    assert.equal(await saveAs({ status: 400, body: { ok: false, error: 'invalid_email' } }), 'invalid-email')
+    assert.equal(await saveAs({ status: 400, body: { ok: false, error: 'bad_request' } }), 'error')
+    assert.equal(await saveAs({ status: 400, body: { ok: false, error: 'not_saved' } }), 'error')
+    assert.equal(await saveAs({ status: 401, body: { ok: false, error: 'invalid_member' } }), 'signed-out')
+    assert.equal(await saveAs({ status: 429, body: { ok: false, error: 'rate_limited' } }), 'rate-limited')
+    assert.equal(await saveAs({ status: 404, body: { ok: false, error: 'not_found' } }), 'error')
+    assert.equal(await saveAs({ status: 200, body: { ok: true, enrolled: false } }), 'error', 'not in the program: nothing was saved')
+    assert.equal(await saveAs({ throws: true }), 'error')
+
+    const out = load({ 'payout-email': ON_FILE })
+    assert.equal((await out.api.readPayout({ base: API, memberstack: signedOut })).state, 'signed-out')
+    assert.equal((await out.api.savePayout({ base: API, memberstack: signedOut }, MAYA_PAYPAL)).state, 'signed-out')
+    assert.equal(out.calls.length, 0)
+})
+
+test('Get paid: with an email on file, the earnings summary ends with the card, the email, Change and the paid line', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': ON_FILE })
+    assert.ok(page.card, 'the card is drawn')
+    assert.equal(page.panel.children[page.panel.children.length - 1], page.card, 'last block of the earnings summary')
+    same(page.payoutCalls().map((c) => [c.url, c.body]), [[API + '/payout-email' + PIN, { member_token: 'tok-5' }]])
+
+    const shown = page.card.shown()
+    assert.match(shown, /^Get paid We pay rewards by PayPal\. Add the email of your PayPal account\. /)
+    assert.match(shown, new RegExp(MAYA_PAYPAL.replace(/\./g, '\\.') + ' Change'))
+    assert.match(shown, /Paid so far: \$300\.00/)
+    assert.doesNotMatch(shown, /Save|Cancel|Try again/)
+    assert.equal(page.part('[data-re-payout-row="form"]').hidden, true, 'no field until Change')
+    assert.equal(page.part('[role="heading"]').className, 'refer-earn_stats-label', 'the summary panel’s own label style')
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false, 'money on its way, but an email to send it to')
+    assert.equal(page.wrapOf('re-payout-change').getAttribute('data-button-style'), 'secondary')
+    assert.ok(page.head.querySelector('style'), 'the card’s layout style is added once')
+})
+
+test('Get paid: no email and money on its way: the card asks for attention, and Save stays off until the field holds an email', async () => {
+    const page = await earningsPage({
+        join: JOIN_READY,
+        stats: STATS_READY,
+        'payout-email': [NO_EMAIL, payoutReply({ payoutEmail: MAYA_PAYPAL })],
+    })
+    assert.equal(page.card.getAttribute('data-re-payout-attention'), 'true')
+    assert.equal(page.part('[data-re-payout-row="view"]').hidden, true)
+    assert.equal(page.part('[data-re-payout-row="form"]').hidden, false)
+    assert.equal(page.wrapOf('re-payout-cancel').hidden, true, 'nothing on file to go back to')
+    assert.equal(page.part('[data-re-payout-paid]').hidden, true, 'nothing paid yet: no paid line')
+    assert.equal(page.part('[data-re-payout-input]').type, 'email')
+    assert.equal(page.wrapOf('re-payout-save').getAttribute('data-button-style'), 'primary')
+
+    const save = page.buttonOf('re-payout-save')
+    assert.equal(save.disabled, true, 'empty field: Save is off')
+    for (const typed of ['maya', 'maya@example', 'maya reyes@example.com']) {
+        await page.type(typed)
+        assert.equal(save.disabled, true, typed)
+    }
+    await page.part('[data-re-payout-row="form"]').fire('submit')
+    assert.equal(page.payoutCalls().length, 1, 'an email that isn’t one is never sent')
+
+    await page.type(' ' + MAYA_PAYPAL + ' ')
+    assert.equal(save.disabled, false)
+    await page.part('[data-re-payout-row="form"]').fire('submit')
+    same(page.payoutCalls()[1].body, { member_token: 'tok-5', email: MAYA_PAYPAL })
+    assert.match(page.card.shown(), /Saved\./)
+    assert.match(page.card.shown(), new RegExp(MAYA_PAYPAL.replace(/\./g, '\\.') + ' Change'))
+    assert.equal(page.part('[data-re-payout-row="form"]').hidden, true)
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false, 'an email on file now')
+})
+
+test('Get paid: a failed save says what to do and keeps what was typed', async () => {
+    const page = await earningsPage({
+        join: JOIN_READY,
+        stats: STATS_READY,
+        'payout-email': [
+            NO_EMAIL,
+            { status: 400, body: { ok: false, error: 'invalid_email' } },
+            { status: 429, body: { ok: false, error: 'rate_limited' } },
+            { status: 401, body: { ok: false, error: 'invalid_member' } },
+            { status: 500, body: null },
+            { throws: true },
+            payoutReply({ payoutEmail: MAYA_PAYPAL }),
+        ],
+    })
+    const form = page.part('[data-re-payout-row="form"]')
+    const status = page.part('[data-re-payout-status]')
+    await page.type(MAYA_PAYPAL)
+    const expected = [
+        'That doesn’t look like an email address.',
+        'Too many tries. Wait a minute, then try again.',
+        'You’re signed out. Sign in again, then save your email.',
+        'Couldn’t save. Try again in a minute.',
+        'Couldn’t save. Try again in a minute.',
+    ]
+    for (const message of expected) {
+        await form.fire('submit')
+        assert.equal(status.textContent, message)
+        assert.equal(status.getAttribute('role'), 'status')
+        assert.equal(form.hidden, false, 'the field stays')
+        assert.equal(page.part('[data-re-payout-input]').value, MAYA_PAYPAL, 'with what they typed')
+        assert.equal(page.buttonOf('re-payout-save').disabled, false, 'and Save works again')
+        assert.equal(page.card.all().find((el) => el.id === 're-payout-save').textContent, 'Save', 'its label is back')
+    }
+    await form.fire('submit')
+    assert.equal(status.textContent, 'Saved.')
+    assert.equal(page.payoutCalls().length, 7)
+})
+
+test('Get paid: Change opens the field with the email on file, Cancel goes back, and a new email replaces it', async () => {
+    const page = await earningsPage({
+        join: JOIN_READY,
+        stats: STATS_READY,
+        'payout-email': [ON_FILE, payoutReply({ payoutEmail: 'maya.paypal@example.org', paidCents: 30000 })],
+    })
+    await page.buttonOf('re-payout-change').fire('click')
+    assert.equal(page.part('[data-re-payout-row="form"]').hidden, false)
+    assert.equal(page.part('[data-re-payout-row="view"]').hidden, true)
+    assert.equal(page.part('[data-re-payout-input]').value, MAYA_PAYPAL)
+    assert.equal(page.wrapOf('re-payout-cancel').hidden, false)
+    assert.equal(page.buttonOf('re-payout-save').disabled, false)
+
+    await page.buttonOf('re-payout-cancel').fire('click')
+    assert.equal(page.part('[data-re-payout-row="form"]').hidden, true)
+    assert.match(page.card.shown(), new RegExp(MAYA_PAYPAL.replace(/\./g, '\\.')))
+    assert.equal(page.payoutCalls().length, 1, 'Cancel sends nothing')
+
+    await page.buttonOf('re-payout-change').fire('click')
+    await page.type('maya.paypal@example.org')
+    await page.part('[data-re-payout-row="form"]').fire('submit')
+    assert.match(page.card.shown(), /maya\.paypal@example\.org Change/)
+    assert.match(page.card.shown(), /Saved\./)
+    assert.match(page.card.shown(), /Paid so far: \$300\.00/)
+})
+
+test('Get paid: no attention when nothing is owed, and no paid line before the first payout', async () => {
+    const settled = { status: 200, body: { ...STATS_BODY, totals: { earnedCents: 30000, paidCents: 30000, rewards: 1, bonuses: 0 } } }
+    const page = await earningsPage({ join: JOIN_READY, stats: settled, 'payout-email': NO_EMAIL })
+    assert.ok(page.card)
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false, 'everything earned is paid')
+    assert.equal(page.part('[data-re-payout-row="form"]').hidden, false, 'the field still shows')
+
+    const fresh = await earningsPage({ join: JOIN_READY, stats: { status: 200, body: { ...STATS_BODY, referrals: [], totals: { earnedCents: 0, paidCents: 0, rewards: 0, bonuses: 0 } } }, 'payout-email': NO_EMAIL })
+    assert.ok(fresh.card, 'a new affiliate with no Brands yet can add an email too')
+    assert.equal(fresh.card.hasAttribute('data-re-payout-attention'), false)
+    assert.doesNotMatch(fresh.card.shown(), /Paid so far/)
+})
+
+test('Get paid: no card when not enrolled, the route is not deployed, or signed out; no read without a code', async () => {
+    for (const answer of [
+        { status: 200, body: { ok: true, enrolled: false } },
+        { status: 404, body: { ok: false, error: 'not_found' } },
+        { status: 401, body: { ok: false, error: 'invalid_member' } },
+    ]) {
+        const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': answer })
+        assert.equal(page.card, null, JSON.stringify(answer.body))
+        assert.equal(page.payoutCalls().length, 1)
+    }
+    const notJoined = await earningsPage({ join: { status: 200, body: { ok: true, status: 'none', rules: RULES } }, 'payout-email': ON_FILE })
+    assert.equal(notJoined.card, null)
+    assert.equal(notJoined.payoutCalls().length, 0, 'no code: the card isn’t asked for')
+})
+
+test('Get paid: when earnings didn’t load the card sits above the columns on its own; an authored slot holds it instead', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: { status: 500, body: null }, 'payout-email': NO_EMAIL })
+    assert.ok(page.card)
+    assert.equal(page.card.parentNode, page.layout)
+    assert.equal(page.layout.children.indexOf(page.card), page.layout.children.indexOf(page.columns) - 1, 'right above the (hidden) columns')
+    assert.ok(page.card.hasAttribute('data-re-payout-card'), 'drawn as a card of its own')
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false, 'no totals to go on')
+
+    const slotted = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': ON_FILE }, { slot: true })
+    assert.equal(slotted.card.parentNode, slotted.slot)
+    assert.equal(slotted.panel.querySelector('[data-re-payout]'), null)
+})
+
+test('Get paid: a failed read shows a note and Try again, which reads again', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': [{ status: 500, body: null }, NO_EMAIL] })
+    assert.ok(page.card)
+    assert.match(page.card.shown(), /We couldn’t load your PayPal email\. Try again in a moment\. Try again$/)
+    assert.equal(page.part('[data-re-payout-row="form"]').hidden, true, 'no field while we don’t know what is on file')
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false)
+
+    await page.buttonOf('re-payout-retry').fire('click')
+    assert.equal(page.payoutCalls().length, 2)
+    assert.equal(page.part('[data-re-payout-row="form"]').hidden, false)
+    assert.equal(page.wrapOf('re-payout-retry').hidden, true)
+    assert.equal(page.card.getAttribute('data-re-payout-attention'), 'true')
+})
+
+/* --------------------------- Get paid card: Stripe --------------------------- */
+
+const STRIPE_CARD = 'Get paid We pay your rewards straight to the Stripe account you connected. There’s nothing to set up.'
+
+/** No PayPal field, no Change, Save, Cancel or Try again anywhere in the card, hidden or not. */
+function assertNoPayPalForm(page, label) {
+    for (const selector of ['[data-re-payout-input]', '[data-re-payout-row="form"]', '[data-re-payout-row="view"]', '[data-re-payout-email]', 'form', 'input']) {
+        assert.equal(page.part(selector), null, label + ': no ' + selector)
+    }
+    for (const id of ['re-payout-change', 're-payout-save', 're-payout-cancel', 're-payout-retry']) assert.equal(page.buttonOf(id), null, label + ': no ' + id)
+    assert.doesNotMatch(page.card.text(), /PayPal|Change|Save|Cancel|Try again/, label)
+}
+
+test('Get paid, Stripe: a Starter paid by Stripe is told so, with the paid line, no PayPal field or Change, and no attention', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': payoutReply({ stripeReady: true, paidCents: 30000 }) })
+    assert.ok(page.card, 'the card is drawn')
+    assert.equal(page.panel.children[page.panel.children.length - 1], page.card, 'still the last block of the earnings summary')
+    assert.equal(page.card.shown(), STRIPE_CARD + ' Paid so far: $300.00')
+    assert.equal(page.part('[role="heading"]').textContent, 'Get paid')
+    assertNoPayPalForm(page, 'Stripe')
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false, '$550 on its way and no PayPal email, but Stripe pays it')
+    assert.equal(page.payoutCalls().length, 1, 'read once, nothing saved')
+
+    const withFallback = await earningsPage({
+        join: JOIN_READY,
+        stats: STATS_READY,
+        'payout-email': payoutReply({ stripeReady: true, payoutEmail: MAYA_PAYPAL, payoutEmailUpdatedAt: '2026-12-20T09:00:00.000Z', paidCents: 125050 }),
+    })
+    assert.equal(withFallback.card.shown(), STRIPE_CARD + ' Paid so far: $1,250.50')
+    assert.doesNotMatch(withFallback.card.text(), /maya\.reyes/, 'a PayPal email on file is not shown')
+    assertNoPayPalForm(withFallback, 'Stripe with a PayPal email on file')
+    assert.equal(withFallback.card.hasAttribute('data-re-payout-attention'), false)
+})
+
+test('Get paid, Stripe: no paid line before the first payout, and still no attention with money on its way', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': payoutReply({ stripeReady: true }) })
+    assert.equal(page.card.shown(), STRIPE_CARD)
+    assert.equal(page.part('[data-re-payout-paid]').hidden, true)
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false)
+    assertNoPayPalForm(page, 'Stripe, nothing paid')
+
+    const noEarnings = await earningsPage({ join: JOIN_READY, stats: { status: 500, body: null }, 'payout-email': payoutReply({ stripeReady: true, paidCents: 30000 }) })
+    assert.ok(noEarnings.card.hasAttribute('data-re-payout-card'), 'earnings didn’t load: a card of its own above the columns')
+    assert.equal(noEarnings.card.shown(), STRIPE_CARD + ' Paid so far: $300.00')
+    assert.equal(noEarnings.card.hasAttribute('data-re-payout-attention'), false)
+})
+
+test('Get paid, Stripe: a failed read, then Try again finding a ready Stripe account, shows the Stripe card', async () => {
+    const page = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': [{ status: 500, body: null }, payoutReply({ stripeReady: true, paidCents: 30000 })] })
+    assert.match(page.card.shown(), /Try again$/)
+    await page.buttonOf('re-payout-retry').fire('click')
+    assert.equal(page.payoutCalls().length, 2)
+    assert.equal(page.card.shown(), STRIPE_CARD + ' Paid so far: $300.00')
+    assertNoPayPalForm(page, 'Stripe after Try again')
+    assert.equal(page.card.hasAttribute('data-re-payout-attention'), false)
+})
+
+test('Get paid: a /payout-email answer without stripeReady is the PayPal card, exactly as with stripeReady false', async () => {
+    const readWith = async (answer) => load({ 'payout-email': answer }).api.readPayout({ base: API, memberstack: signedIn() })
+    same(await readWith(NO_EMAIL), { state: 'ready', email: null, paidCents: 0, stripeReady: false }, 'missing')
+    same(await readWith(payoutReply({ stripeReady: false })), { state: 'ready', email: null, paidCents: 0, stripeReady: false }, 'false')
+    for (const odd of ['true', 1, null]) assert.equal((await readWith(payoutReply({ stripeReady: odd }))).stripeReady, false, 'only true means Stripe: ' + JSON.stringify(odd))
+    assert.ok(!('stripeReady' in NO_EMAIL.body), 'the fixture really leaves it out')
+
+    const look = (page) => ({
+        shown: page.card.shown(),
+        attention: page.card.getAttribute('data-re-payout-attention'),
+        form: page.part('[data-re-payout-row="form"]').hidden,
+        view: page.part('[data-re-payout-row="view"]').hidden,
+        cancel: page.wrapOf('re-payout-cancel').hidden,
+        paid: page.part('[data-re-payout-paid]').hidden,
+    })
+    for (const [missing, explicit] of [
+        [NO_EMAIL, payoutReply({ stripeReady: false })],
+        [ON_FILE, { status: 200, body: { ...ON_FILE.body, stripeReady: false } }],
+    ]) {
+        const a = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': missing })
+        const b = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': explicit })
+        assert.deepEqual(look(a), look(b))
+        assert.match(a.card.shown(), /^Get paid We pay rewards by PayPal\. Add the email of your PayPal account\./)
+        assert.ok(a.part('[data-re-payout-input]'), 'the PayPal field is there')
+    }
+    const noEmail = await earningsPage({ join: JOIN_READY, stats: STATS_READY, 'payout-email': NO_EMAIL })
+    assert.equal(noEmail.card.getAttribute('data-re-payout-attention'), 'true', 'missing stripeReady, no email and money on its way: still asks')
 })
