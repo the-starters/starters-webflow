@@ -18,11 +18,6 @@ class Node {
     this.textContent = ''
   }
   setAttribute(name, value) { this.attributes[name] = String(value) }
-  hasAttribute(name) { return name in this.attributes }
-  get previousElementSibling() {
-    const siblings = this.parentNode.children
-    return siblings[siblings.indexOf(this) - 1] || null
-  }
   get nextSibling() {
     const siblings = this.parentNode.children
     return siblings[siblings.indexOf(this) + 1] || null

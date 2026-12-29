@@ -79,8 +79,6 @@
   function showFacebookHints() {
     var buttons = document.querySelectorAll(SIGNUP_FORM_SELECTOR + ' ' + PROVIDER_SELECTOR)
     for (var i = 0; i < buttons.length; i++) {
-      var previous = buttons[i].previousElementSibling
-      if (previous && previous.hasAttribute(HINT_ATTRIBUTE)) continue
       buttons[i].parentNode.insertBefore(createLine(HINT_ATTRIBUTE, HINT_TEXT, '0 0 0.5rem'), buttons[i])
     }
   }
