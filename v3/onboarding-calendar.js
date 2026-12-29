@@ -16,12 +16,17 @@
  *             there and posts on the BroadcastChannel below. This tab re-reads
  *             the calendar (also on focus and when the pop-up closes, one
  *             watcher per step). Load calendar-google-connect.js before this
- *             file.
+ *             file. "Switch calendar" (switch-google) does the same.
+ *   Disconnect (Build Profile, disconnect-google) asks to confirm, removes the
+ *             Google grant (grants/delete/v3 #1660), then saves the hours with
+ *             #12047 so the platform calendar and Free call come back, and
+ *             creates the Paid call again.
  *
  * Hours format (Jai 2026-11-09: several windows in one day):
  *   window 1        -> items.general {days, start, end, defaultDays}
  *   window 2..n     -> items['window-<n>'] {days, start, end, defaultDays, kind: 'window'}
- *   additional days -> items['override-onboarding'] {days, start, end}
+ *   additional days -> items['override-onboarding'] {days, start, end}, then
+ *                      'override-onboarding-2'..n for more blocks (Jai 2026-12-02)
  * #1463 accepts separated windows on one weekday; the dashboard treats
  * kind 'window' items as added hours, not day overrides; a later dashboard day
  * override takes its days from them like from general.
@@ -35,7 +40,8 @@
  *                  its switch (editor.offerIntroCall()).
  *
  * Boot: staging origin, or thestarters.com / www.thestarters.com only when the
- * page also loads v3/staff-preview-guard.js. Load profile-calls-step.js first.
+ * page also loads v3/staff-preview-guard.js or carries the release marker
+ * <meta name="starters-calls-release" content="live">. Load profile-calls-step.js first.
  */
 ;(function (global) {
   'use strict'
@@ -45,6 +51,7 @@
   const SCHEDULING = XANO + '/api:tCpV3oqd'
   const ENSURE_PATH = '/onboarding/calendar/ensure-default/v3'
   const STARTER_PATH = '/starter/get_by_memberstack/v3'
+  const TIMEZONE_PATH = '/starter/set_timezone/v3'
   const RETURN_CHANNEL = 'starters-calendar-connect-return'
   const ONBOARDING_ROUTES = new Set(['/starter-onboarding-v2', '/starter-onboarding-v2-wip'])
   // Build Profile calls step (Jai 2026-11-12: availability belongs in Build Profile).
@@ -59,7 +66,11 @@
       ? '[data-calls-step="root"]:not([data-calls-step-context]), [data-calls-step="root"][data-calls-step-context="build-profile"]'
       : '[data-calls-step="root"][data-calls-step-context="onboarding"]'
   }
-  const CONNECT = '[data-calls-step-action="connect-google"]'
+  // Build Profile also has "Switch calendar" and "Disconnect" in the connected
+  // card (Kaeser 2026-12-03: both did nothing; no script read these attributes).
+  // Switch is the same Google connect. Edit Profile passes its own selectors.
+  const CONNECT = '[data-calls-step-action="connect-google"], [data-calls-step-action="switch-google"]'
+  const DISCONNECT = '[data-calls-step-action="disconnect-google"]'
   const AVAILABILITY = '[data-calls-step-element="availability"]'
   const HOURS_DRAFT_KEY = 'starters-build-profile-hours:'
   const HOURS_DRAFT_DELAY_MS = 300
@@ -67,17 +78,37 @@
   const REQUEST_TIMEOUT_MS = 20000
   const SAVE_ERROR = 'We couldn’t save your availability. Please try again.'
   const GOOGLE_ERROR = 'We couldn’t connect your Google Calendar. Please try again.'
+  // Hours saved, but Google sign-in could not start (grants/oauth/v3 #1456 failed).
+  const GOOGLE_START_ERROR = 'We couldn’t open Google sign-in. Please try again.'
   const HOURS_FIRST = 'Fix your hours above first.'
   const GOOGLE_TAKEN = 'This Google account is already connected to another Starter. Use a different Google account.'
   const GOOGLE_ACTIVE_CALLS =
     'You have Requested or Confirmed calls on your current calendar. Decline or cancel them, or wait until they end, then connect Google again.'
+  const GOOGLE_SWITCH_OPEN =
+    'Your calendar switch didn’t finish. Your calls are safe. Connect the Google account you chose for the switch again. If it still fails, contact support.'
+  // The server refused a switch before any change (fn 4946). The pop-up sends the
+  // server's own text as detail; this is only used if that text is missing.
+  const GOOGLE_SWITCH_REFUSED =
+    'Your calendar was not switched. Nothing was changed and your calls are safe. Connect Google again. If it still fails, contact support.'
+  // Only a refusal text from fn 4946 is shown as is: it always says nothing changed.
+  const SWITCH_REFUSED_TEXT = /nothing was changed/i
+  const DISCONNECT_CONFIRM = 'Disconnect your Google Calendar? Brands will book from the hours above instead.'
+  const PAID_NOT_RESTORED = 'Your calendar changed, but we couldn’t turn your paid call back on. Turn it on again in Edit Profile, under Calls. If it stays off, contact support.'
+  const DISCONNECT_ERROR = 'We couldn’t disconnect your Google Calendar. Please try again.'
+  const DISCONNECT_ACTIVE_CALLS =
+    'You have Requested or Confirmed calls on this calendar. Decline or cancel them, or wait until they end, then disconnect again.'
+  // grants/delete/v3 (#1660, fn 4066) refuses while the calendar has pending,
+  // rescheduled or upcoming confirmed calls (400). Same rule as calendar-google-connect.js.
+  const ACTIVE_CALLS_REFUSAL = /resolve (?:active bookings|pending and upcoming calls)/i
 
   function bootAllowed(win) {
     const location = win.location
     if (!ROUTES.has(location.pathname.replace(/\/$/, ''))) return false
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
-    return Boolean(win.document && win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): the release marker opens the page to every Starter.
+    return Boolean(win.document && (win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      win.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
   // A stored hours draft must have the editor's read() shape before it is loaded.
@@ -90,9 +121,23 @@
     if (typeof hours.timezone !== 'string' || !dayList(hours.days)) return false
     if (!Array.isArray(hours.windows) || hours.windows.length > 24) return false
     if (!hours.windows.every(function (window) { return window && time(window.start) && time(window.end) })) return false
-    if (hours.extra === null) return true
-    return Boolean(hours.extra && dayList(hours.extra.days) && time(hours.extra.start) && time(hours.extra.end))
+    const block = function (item) { return Boolean(item && dayList(item.days) && time(item.start) && time(item.end)) }
+    if (Array.isArray(hours.extras)) return hours.extras.length <= 7 && hours.extras.every(block)
+    if (hours.extra === null || hours.extra === undefined) return true
+    return block(hours.extra)
   }
+
+  // Additional days blocks from editor hours: `extras`, or a legacy single `extra`.
+  function extrasOf(hours) {
+    if (Array.isArray(hours.extras)) return hours.extras
+    return hours.extra ? [hours.extra] : []
+  }
+
+  // Block 1 keeps the original key, so hours saved before 2026-12-02 still map.
+  function extraKey(index) {
+    return index === 0 ? 'override-onboarding' : 'override-onboarding-' + (index + 1)
+  }
+  const EXTRA_KEY = /^override-onboarding(?:-(\d+))?$/
 
   // "9:00 AM" -> "09:00". Returns '' for anything else.
   function to24h(value) {
@@ -137,20 +182,20 @@
         items['window-' + (index + 1)] = item
       }
     })
-    if (hours.extra && hours.extra.days.length) {
-      items['override-onboarding'] = {
-        days: hours.extra.days.slice().sort(function (a, b) { return a - b }),
-        start: to24h(hours.extra.start),
-        end: to24h(hours.extra.end),
+    extrasOf(hours).filter(function (block) { return block && block.days.length }).forEach(function (block, index) {
+      items[extraKey(index)] = {
+        days: block.days.slice().sort(function (a, b) { return a - b }),
+        start: to24h(block.start),
+        end: to24h(block.end),
       }
-    }
+    })
     return items
   }
 
   // Saved items -> editor hours (the reverse of toItems, Edit Profile v2).
   //   general                    -> weekly days (defaultDays, else days) + window 1
   //   kind 'window' items        -> windows 2..n (key order)
-  //   override-onboarding        -> extra
+  //   override-onboarding(-n)    -> extras, in n order
   // Every other item (a dashboard day override under a uuid or override-<ts>
   // key) goes to `rest`; save() sends it back unchanged via toItems.
   // With no usable general item, hours is null and every item is in rest.
@@ -176,16 +221,18 @@
       used.add(key)
       windows.push({ start: source[key].start, end: source[key].end })
     })
-    let extra = null
-    const onboarding = source['override-onboarding']
-    const extraDays = numbers(onboarding && onboarding.days)
-    if (onboarding && onboarding.start && onboarding.end && extraDays.length) {
-      used.add('override-onboarding')
-      extra = { days: extraDays, start: onboarding.start, end: onboarding.end }
-    }
+    const extras = []
+    const extraNumber = function (key) { const match = EXTRA_KEY.exec(key); return match[1] ? Number(match[1]) : 1 }
+    keys.filter(function (key) { return EXTRA_KEY.test(key) }).sort(function (a, b) { return extraNumber(a) - extraNumber(b) }).forEach(function (key) {
+      const item = source[key]
+      const extraDays = numbers(item && item.days)
+      if (!item || !item.start || !item.end || !extraDays.length) return
+      used.add(key)
+      extras.push({ days: extraDays, start: item.start, end: item.end })
+    })
     const rest = {}
     keys.forEach(function (key) { if (!used.has(key)) rest[key] = source[key] })
-    return { hours: { days, windows, extra }, rest }
+    return { hours: { days, windows, extras }, rest }
   }
 
   // options (all optional; Edit Profile v2 uses them, onboarding and Build
@@ -196,7 +243,14 @@
   //   beforeSave()         runs at the start of every save (cancel a queued autosave).
   //   onSaved(items)       runs after a successful save with the items it sent.
   //   onCalendarStatus(g)  runs after each calendar status read (true/false).
-  //   connectSelector      the connect buttons (default connect-google).
+  //   connectSelector      the connect buttons (default connect-google and
+  //                        Build Profile's switch-google).
+  //   disconnectSelector   the disconnect buttons (default Build Profile's
+  //                        disconnect-google; Edit Profile passes its
+  //                        disconnect-calendar and calls wireDisconnect).
+  //   afterDisconnect(r)   runs after each Disconnect attempt; r.removed is
+  //                        true when the Google grant was removed (Edit
+  //                        Profile then reads its call settings again).
   function createController(win, options) {
     const settings = options || {}
     let tokenPromise = null
@@ -237,7 +291,7 @@
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (await tokenPromise) },
       }
       if (body !== undefined) init.body = JSON.stringify(body)
-      const response = await withTimeout(win.fetch(SCHEDULING + path, init))
+      const response = await withTimeout(win.fetch(/^https:/.test(path) ? path : SCHEDULING + path, init))
       if (response.status === 401) tokenPromise = null
       const data = await response.json().catch(function () { return null })
       if (!response.ok) throw Object.assign(new Error(path + ' failed (' + response.status + ')'), { status: response.status, data })
@@ -251,17 +305,49 @@
       return typeof editor.offerIntroCall === 'function' ? editor.offerIntroCall() !== false : true
     }
 
-    async function save(editor) {
+    // Build Profile keeps the Free call description in the same multistep form.
+    // #12047 turns the Free call on during this save (JP 2026-12-03, 1a), so it
+    // needs the description now; the dashboard will not replace an active
+    // service with the later Build receipt.
+    function freeDescription(root) {
+      if (!root || typeof root.closest !== 'function') return ''
+      const form = root.closest('[data-form="multistep"]') || root.closest('form')
+      const field = form && form.querySelector('[name="free-call-description"]')
+      return field && typeof field.value === 'string' ? field.value.trim() : ''
+    }
+
+    async function save(editor, root) {
       if (typeof settings.beforeSave === 'function') settings.beforeSave()
       const hours = editor.read()
       const base = (typeof settings.baseItems === 'function' && settings.baseItems()) || {}
       const items = toItems(hours, base.items, base.days)
-      const result = await post(ENSURE_PATH, {
+      const offer = offerIntroCall(editor)
+      const body = {
         member_id: await memberId(),
         availability: { items },
         in_timezone: hours.timezone || '',
-        offer_intro_call: offerIntroCall(editor),
-      })
+        offer_intro_call: offer,
+      }
+      const description = offer ? freeDescription(root) : ''
+      if (description) body.free_description = description
+      // Time zone change (Kaeser 2026-12-03, JP "2a Xano change"). #12047 sets
+      // the zone only when none is saved, so a change of a saved zone goes to
+      // starter/set_timezone/v3 first. That endpoint also moves each active
+      // Nylas config to the new zone, or refuses (for example upcoming calls)
+      // and changes nothing. Opt-in: only a page that passes savedTimezone.
+      const savedZone = typeof settings.savedTimezone === 'function' ? (settings.savedTimezone() || '') : ''
+      if (savedZone && hours.timezone && hours.timezone !== savedZone) {
+        try {
+          await post(TIMEZONE_PATH, { member_id: body.member_id, timezone: hours.timezone })
+        } catch (error) {
+          error.timezoneRefused = true
+          error.savedTimezone = savedZone
+          throw error
+        }
+        if (typeof settings.onTimezoneSaved === 'function') settings.onTimezoneSaved(hours.timezone)
+      }
+      const result = await post(ENSURE_PATH, body)
+      if (!savedZone && hours.timezone && typeof settings.onTimezoneSaved === 'function') settings.onTimezoneSaved(hours.timezone)
       if (typeof settings.onSaved === 'function') settings.onSaved(items)
       return result
     }
@@ -440,30 +526,71 @@
         if (problem) return showError(root, problem)
         state.busy = true
         try {
-          await save(editor)
-          editor.setStatus({ hoursSaved: true })
-          clearHoursDraft(root)
+          await saveHours(editor, root)
           passThrough = true
           try { nextEl.click() } finally { passThrough = false }
         } catch (error) {
           warn('save failed', error && error.message)
-          showError(root, SAVE_ERROR)
+          showError(root, await switchIsOpen(error) ? GOOGLE_SWITCH_OPEN : SAVE_ERROR)
         } finally {
           state.busy = false
         }
       }, true)
 
       wireConnect(root, editor)
+      wireDisconnect(root, editor)
       return true
     }
 
     function rootState(root) {
-      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '' })
+      if (!stepState.has(root)) stepState.set(root, { busy: false, stopWatching: null, connectWired: false, disconnectWired: false, touched: false, baseline: '', draftTimer: null, draftId: '', hoursPending: false, pendingSave: null })
       return stepState.get(root)
     }
 
+    async function saveHours(editor, root) {
+      await save(editor, root)
+      rootState(root).hoursPending = false
+      editor.setStatus({ hoursSaved: true })
+      clearHoursDraft(root)
+    }
+
+    // While a calendar switch is open the server refuses changed hours, and
+    // #12047 does not say why. So after a refused save, ask for the switch itself.
+    async function switchIsOpen(error) {
+      if (!error || !error.status || !googleConnect || typeof googleConnect.switchIsOpen !== 'function') return false
+      return googleConnect.switchIsOpen()
+    }
+
+    // Hours that waited for an open switch. Returns the message to show, or ''.
+    // The connected signal and the closed pop-up can both ask: they share one save.
+    function savePendingHours(editor, root) {
+      const state = rootState(root)
+      if (!state.pendingSave) {
+        state.pendingSave = runPendingSave(editor, root).finally(function () { state.pendingSave = null })
+      }
+      return state.pendingSave
+    }
+
+    async function runPendingSave(editor, root) {
+      if (!rootState(root).hoursPending) return ''
+      const problem = editor.validate()
+      let message = problem ? HOURS_FIRST + ' ' + problem : ''
+      if (!problem) {
+        try {
+          await saveHours(editor, root)
+          showError(root, '') // an earlier refused save (Next, Edit Profile autosave) left its message
+        } catch (error) {
+          warn('hours save after the calendar switch failed', error && error.message)
+          message = await switchIsOpen(error) ? GOOGLE_SWITCH_OPEN : SAVE_ERROR
+        }
+      }
+      if (message) showCalendarError(root, message)
+      return message
+    }
+
     // Connect Google (also "switch calendar" on Edit Profile): save the hours,
-    // then send a pop-up reserved in the click to Google. One handler per root.
+    // then send a pop-up reserved in the click to Google. While a switch is open
+    // the hours wait, because only Google can finish it. One handler per root.
     function wireConnect(root, editor) {
       const state = rootState(root)
       if (state.connectWired) return
@@ -486,10 +613,15 @@
           try { tab.opener = null } catch (_error) { /* ignore */ }
           state.busy = true
           editor.setStatus({ calendar: 'connecting' })
+          let hoursDone = false
           try {
-            await save(editor)
-            editor.setStatus({ hoursSaved: true })
-            clearHoursDraft(root)
+            try {
+              await saveHours(editor, root)
+            } catch (error) {
+              if (!(await switchIsOpen(error))) throw error
+              state.hoursPending = true
+            }
+            hoursDone = true
             const id = await memberId()
             const url = await googleConnect.start({ offerIntroCall: offerIntroCall(editor) })
             tab.location.replace(url)
@@ -498,12 +630,152 @@
             tab.close()
             editor.setStatus({ calendar: 'disconnected' })
             warn('connect google failed', error && error.message)
-            showCalendarError(root, SAVE_ERROR)
+            showCalendarError(root, hoursDone ? GOOGLE_START_ERROR : SAVE_ERROR)
           } finally {
             state.busy = false
           }
         })
       })
+    }
+
+    // Disconnect Google (Build Profile and Edit Profile, Kaeser 2026-12-03). The
+    // Starter may not reach the dashboard yet, so the page does it with the
+    // dashboard's endpoints:
+    //   1. starter/get_by_memberstack/v3 reads the current grant;
+    //   2. grants/delete/v3 (#1660) removes it (refused while the calendar has
+    //      Requested or Confirmed calls);
+    //   3. ensure-default/v3 (#12047, save()) makes the platform calendar from
+    //      the hours above and keeps the Free call when its switch is on.
+    //   4. the Paid call, which step 2 also deletes, is read before step 2 and
+    //      created again after step 3 (2026-12-15). A failed read stops before
+    //      step 2, so nothing changed.
+    // If step 3 fails it runs once more; the status is read again at the end.
+    function wireDisconnect(root, editor) {
+      const state = rootState(root)
+      if (state.disconnectWired) return
+      state.disconnectWired = true
+      const selector = settings.disconnectSelector === undefined ? DISCONNECT : settings.disconnectSelector
+      if (!selector) return
+      root.querySelectorAll(selector).forEach(function (button) {
+        button.addEventListener('click', async function (event) {
+          event.preventDefault()
+          if (state.busy) return
+          const problem = editor.validate()
+          if (problem) {
+            // The platform calendar is made from the hours, so they must be valid.
+            showError(root, problem)
+            return showCalendarError(root, HOURS_FIRST + ' ' + problem)
+          }
+          if (typeof win.confirm === 'function' && !win.confirm(DISCONNECT_CONFIRM)) return
+          showCalendarError(root, '')
+          if (state.stopWatching) { state.stopWatching(); state.stopWatching = null }
+          state.busy = true
+          setLoading(button, true)
+          const shared = win.StartersCalendarGoogleConnect
+          const paidCall = paidKeeper()
+          let id = ''
+          let removed = false
+          let paidIntent = null
+          let googleGone = false
+          let resumed = false
+          let saveFailed = false
+          try {
+            id = await memberId()
+            const starter = await post(STARTER_PATH, { member_id: id })
+            const grant = starter && starter.availability && starter.availability.manager === 'calendar' ? starter.nylas_grant_id : ''
+            if (grant) {
+              if (paidCall) paidIntent = await paidCall.capture(id)
+              try {
+                const result = await post('/grants/delete/v3', { in_grant_id: grant })
+                if (!result || result.connected !== false) throw new Error('grants/delete returned no disconnected state')
+              } catch (error) {
+                if (paidCall && isActiveCalls(error)) paidCall.refused(id)
+                // A timeout or a late server error can come after the delete: read the state.
+                if (isActiveCalls(error) || !shared || typeof shared.grantIsGone !== 'function' || !(await shared.grantIsGone(post, id, grant))) throw error
+                warn('the grant is gone although the delete failed', error && error.message)
+              }
+              removed = true
+            } else if (paidCall) {
+              // An earlier try may have removed Google but stopped before the Paid call.
+              paidIntent = paidCall.kept(id)
+            }
+            googleGone = true
+            try {
+              await save(editor, root)
+            } catch (error) {
+              warn('platform calendar save failed, trying again', error && error.message)
+              await save(editor, root)
+            }
+            editor.setStatus({ hoursSaved: true })
+            clearHoursDraft(root)
+            if (paidIntent) resumed = await paidCall.restore(id, paidIntent)
+          } catch (error) {
+            warn('disconnect google failed', error && error.message)
+            showCalendarError(root, isActiveCalls(error) ? DISCONNECT_ACTIVE_CALLS : removed ? SAVE_ERROR : DISCONNECT_ERROR)
+            saveFailed = removed
+          } finally {
+            await refreshStatus(editor)
+            setLoading(button, false)
+            state.busy = false
+            const paidOn = typeof settings.afterDisconnect === 'function' && await settings.afterDisconnect({ removed: removed || resumed })
+            // Last: the page reload above can clear the message line or turn the Paid call on.
+            if (googleGone && !paidOn && paidCall && paidCall.kept(id)) showCalendarError(root, saveFailed ? SAVE_ERROR + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
+          }
+        })
+      })
+    }
+
+    // The site button component shows its spinner with data-opp-loading.
+    function setLoading(button, on) {
+      button.setAttribute('aria-busy', String(on))
+      if (button.getAttribute('data-opp-loading') !== null) button.setAttribute('data-opp-loading', String(on))
+      const natives = button.tagName === 'BUTTON' ? [button] : Array.prototype.slice.call(button.querySelectorAll('button'))
+      natives.forEach(function (native) { native.disabled = on })
+    }
+
+    function isActiveCalls(error) {
+      const message = error && error.data && (error.data.message || error.data.error)
+      return Boolean(error && error.status === 400 && typeof message === 'string' && ACTIVE_CALLS_REFUSAL.test(message))
+    }
+
+    function paidKeeper() {
+      const shared = win.StartersCalendarGoogleConnect
+      if (shared && typeof shared.createPaidCallKeeper === 'function') return shared.createPaidCallKeeper(win, { get, post, warn, wait: settings.wait })
+      warn('calendar-google-connect.js is missing or older: a calendar change does not keep the Paid call')
+      return null
+    }
+
+    // Puts back a Paid call that a calendar change left off. null = none waiting.
+    async function recoverPaidCall() {
+      const paidCall = paidKeeper()
+      return paidCall ? paidCall.recover(await memberId()) : null
+    }
+
+    // The Starter saved the Paid call: terms that wait to be put back follow it.
+    async function updatePaidCall(intent) {
+      const paidCall = paidKeeper()
+      if (paidCall) paidCall.update(await memberId(), intent)
+    }
+
+    // The Starter turned off the Paid call: there is nothing to put back.
+    async function forgetPaidCall() {
+      const paidCall = paidKeeper()
+      if (paidCall) paidCall.forget(await memberId())
+    }
+
+    // The pop-up ended (connected, failed or closed): finish a Paid call it left
+    // off, let the page read the settings again, then say what is still wrong.
+    async function afterReturn(root, message) {
+      let kept = null
+      try { kept = await recoverPaidCall() } catch (error) { warn('paid call recovery failed', error && error.message) }
+      const paidOn = typeof settings.afterConnect === 'function' && await settings.afterConnect({ paidKept: kept !== false })
+      if (kept === false && !paidOn && paidKeeper().kept(await memberId())) showCalendarError(root, message ? message + ' ' + PAID_NOT_RESTORED : PAID_NOT_RESTORED)
+    }
+
+    // The server's own refusal text (it names what to do next), or a general one.
+    function switchRefusedText(detail) {
+      const text = typeof detail === 'string' ? detail.trim() : ''
+      return text && text.length <= 400 && SWITCH_REFUSED_TEXT.test(text) ? text : GOOGLE_SWITCH_REFUSED
     }
 
     function watchReturn(tab, id, editor, root) {
@@ -519,12 +791,16 @@
         if (google) stop()
         return google
       }
-      const onFocus = function () { finish() }
+      const hoursThenReturn = async function () { return afterReturn(root, await savePendingHours(editor, root)) }
+      // The pop-up still restores the Paid call after the grant is saved, so a
+      // focus before its signal must not stop the watcher. The signal or the
+      // closed pop-up does.
+      const onFocus = function () { if (channel || rootState(root).hoursPending) refreshStatus(editor); else finish() }
       win.addEventListener('focus', onFocus)
       timer = win.setInterval(function () {
         if (tab.closed) {
           stop()
-          refreshStatus(editor)
+          refreshStatus(editor).then(hoursThenReturn)
         }
       }, 1000)
       if (typeof win.BroadcastChannel === 'function') {
@@ -533,11 +809,14 @@
           channel.onmessage = function (event) {
             const data = event && event.data
             if (!data || data.memberId !== id) return
-            if (data.type === 'calendar-connected') finish()
+            if (data.type === 'calendar-connected') finish().then(hoursThenReturn)
             if (data.type === 'calendar-connect-failed') {
+              const message = data.reason === 'taken' ? GOOGLE_TAKEN : data.reason === 'active-calls' ? GOOGLE_ACTIVE_CALLS
+                : data.reason === 'switch-open' ? GOOGLE_SWITCH_OPEN
+                : data.reason === 'switch-refused' ? switchRefusedText(data.detail) : GOOGLE_ERROR
               stop()
-              refreshStatus(editor)
-              showCalendarError(root, data.reason === 'taken' ? GOOGLE_TAKEN : data.reason === 'active-calls' ? GOOGLE_ACTIVE_CALLS : GOOGLE_ERROR)
+              showCalendarError(root, message)
+              refreshStatus(editor).then(function () { return afterReturn(root, message) })
             }
           }
         } catch (_error) {
@@ -556,7 +835,7 @@
     function setupGoogle() {
       const shared = win.StartersCalendarGoogleConnect
       if (!shared || googleConnect) return false
-      googleConnect = shared.createGoogleConnect(win, { post, memberId, callback: shared.pendingCallback || null })
+      googleConnect = shared.createGoogleConnect(win, { get, post, memberId, callback: shared.pendingCallback || null })
       if (!googleConnect.returnPending()) return false
       googleConnect.completeReturn()
       return true
@@ -579,7 +858,7 @@
       return count
     }
 
-    return { mount, save, refreshStatus, wireStep, wireConnect, setupGoogle, request, post, get, memberId }
+    return { mount, save, refreshStatus, wireStep, wireConnect, wireDisconnect, setupGoogle, recoverPaidCall, updatePaidCall, forgetPaidCall, request, post, get, memberId }
   }
 
   const exported = { bootAllowed, to24h, toItems, fromItems, createController }

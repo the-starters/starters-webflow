@@ -30,6 +30,7 @@ explain how source changes reach Webflow.
 - [Auth route](AUTH-ROUTE-WIRING.md) — login routing and auth-page loader.
 - [Route guard](ROUTE-GUARD-WIRING.md) — sitewide access and role routing.
 - [Staff preview guard](STAFF-PREVIEW-GUARD-WIRING.md) — page-scoped, fail-closed staff-only gate for pages not launched yet.
+- [Google sign-up recovery](SIGNUP-GOOGLE-RECOVERY-WIRING.md) — next-step line and event when the Google window closes before a sign-up completes.
 - [Onboarding v2 Stripe step](ONBOARDING-V2-STRIPE-WIRING.md) — Stripe status, start and submit gate on the staff-only `/starter-onboarding-v2`.
 - [Edit Profile v2 Calls tab](EDIT-PROFILE-CALLS-WIRING.md) — load and autosave of hours, Free and Paid calls, Google and Stripe connect on the staff-only `/starter-edit-profile-test`.
 - [Onboarding v2 calendar step](ONBOARDING-CALENDAR-WIRING.md) — hours, platform-calendar default and Google connect on the staff-only `/starter-onboarding-v2`.
@@ -65,6 +66,10 @@ explain how source changes reach Webflow.
 
 - [Free Call settings](FREE-CALL-SETTINGS-WIRING.md) — native settings form and canonical service state.
 - [Paid Call settings](PAID-CALL-SETTINGS-WIRING.md) — native settings form, readiness, and release gate.
+
+### Messages
+
+- [Messages call request](MESSAGES-CALL-REQUEST-WIRING.md) — call request front end in `/messages`, starting with the staging check for the test Starter and Brand. Its [hand-off contract](MESSAGES-CALL-REQUEST-CONTRACT.md) is what JP's booking backend builds against. The [Xano AI time reader](MESSAGES-CALL-REQUEST-XANO.md) reads the agreed call time on the server; the page calls it through the [AI contract](../../v3/call-request-ai-contract.md).
 
 ### Search and shared rendering
 

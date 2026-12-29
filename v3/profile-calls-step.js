@@ -16,18 +16,44 @@
   const consultPaths = new Set(['/build-profile/consult-test', '/build-profile/consult'])
   const buildProfilePaths = new Set(['/build-profile/full-profile-test', '/build-profile/consult-test', '/build-profile/full-profile', '/build-profile/consult'])
   const DESCRIPTION_MAX = 140
-  const routes = new Set(['/starter-edit-profile-test', standalonePath, ...buildProfilePaths, ...onboardingPaths])
+  // Edit Profile v2 Calls: the staff draft and, after go-live, the live page (JP 2026-12-07).
+  const editPaths = new Set(['/starter-edit-profile-test', '/starter-edit-profile'])
+  const routes = new Set([...editPaths, standalonePath, ...buildProfilePaths, ...onboardingPaths])
 
   // Staff-only on production until launch (JP 2026-11-09): a production host
   // boots only when the page also loads the fail-closed staff preview guard
-  // (docs/wiring/STAFF-PREVIEW-GUARD-WIRING.md). Staging keeps its exact routes.
+  // (docs/wiring/STAFF-PREVIEW-GUARD-WIRING.md) or carries the release marker.
+  // Staging keeps its exact routes.
   function bootAllowed(global, paths) {
     const location = global.location
     if (!paths.has(location.pathname.replace(/\/$/, ''))) return false
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
     const query = global.document && global.document.querySelector
-    return Boolean(query && global.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): a page with the release marker boots for every
+    // Starter. Without the marker, production stays staff-only.
+    return Boolean(query && (global.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      global.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
+  }
+
+  // Paid call field rules. They match v3/build-profile/submit-writer.js
+  // (whole dollars 1 to 1000; a title of 3 to 140 characters, blank = default).
+  const PRICE_MIN = 1
+  const PRICE_MAX = 1000
+  const TITLE_MIN = 3
+  function priceMessage(value) {
+    const raw = String(value ?? '').trim()
+    if (!raw) return 'Add a price for the consulting call.'
+    if (/^\d+\.\d*$|^\.\d+$/.test(raw)) return 'Use whole dollars, with no cents (for example 100).'
+    if (!/^\d+$/.test(raw)) return 'Use numbers only for the price (for example 100).'
+    const number = Number(raw)
+    if (number < PRICE_MIN || number > PRICE_MAX) return 'Use a price from $1 to $1,000.'
+    return ''
+  }
+  function titleMessage(value) {
+    const length = String(value ?? '').trim().length
+    if (length === 0) return ''
+    return length < TITLE_MIN || length > DESCRIPTION_MAX ? 'Use a call title of 3 to 140 characters.' : ''
   }
 
   function minutes(value) {
@@ -47,11 +73,20 @@
     return (hour % 12 || 12) + ':' + match[2] + (hour < 12 ? ' AM' : ' PM')
   }
 
+  // Additional days blocks. Jai 2026-12-02 ("to make it consistent, ideally,
+  // yes"): more than one block, like hour windows. `extras` is the list; a
+  // single legacy `extra` (null or one block) is still read, for stored drafts.
+  function extrasOf(hours) {
+    if (Array.isArray(hours.extras)) return hours.extras
+    return hours.extra ? [hours.extra] : []
+  }
+
   function validateHours(hours) {
-    if (!hours.days.length || (hours.extra && !hours.extra.days.length)) return 'Pick at least one day.'
+    const extras = extrasOf(hours)
+    if (!hours.days.length || extras.some((block) => !block.days.length)) return 'Pick at least one day.'
     const windows = hours.windows.map(({ start, end }) => [minutes(start), minutes(end)])
-    const extra = hours.extra && [minutes(hours.extra.start), minutes(hours.extra.end)]
-    if ([...windows, ...(extra ? [extra] : [])].some(([start, end]) => !(end > start))) {
+    const extraTimes = extras.map((block) => [minutes(block.start), minutes(block.end)])
+    if ([...windows, ...extraTimes].some(([start, end]) => !(end > start))) {
       return 'A window has to end after it starts.'
     }
     windows.sort((a, b) => a[0] - b[0])
@@ -87,7 +122,7 @@
     const buildProfile = buildProfilePaths.has(path) && (context === 'build-profile' || context === null)
       && Boolean(root.closest('[data-form="step"]'))
     const step = buildProfile ? root.closest('[data-form="step"]') : root.closest('[data-form="step"][data-index="6"]')
-    const edit = path === '/starter-edit-profile-test'
+    const edit = editPaths.has(path)
     const standalone = path === standalonePath
     const onboarding = onboardingPaths.has(path) && context === 'onboarding'
     if (context === 'build-profile' && (!buildProfile || !step)) return null
@@ -95,6 +130,23 @@
     if (!days || !extraDays || !source || !extra || !timezone || !clock || !error) return null
 
     const doc = root.ownerDocument
+    // Kaeser 2026-12-01: when the main hours already use all 7 days, Additional
+    // days has nothing to pick. Say why, next to the Additional days control,
+    // in the same muted style as the time zone line.
+    const allDaysNote = doc.createElement('p')
+    allDaysNote.setAttribute('data-calls-step-output', 'extra-note')
+    allDaysNote.setAttribute('role', 'status')
+    if (clock.getAttribute('class')) allDaysNote.setAttribute('class', clock.getAttribute('class'))
+    const allDaysText = 'All 7 days are in your hours above. To set different hours for a day, remove that day above first.'
+    const allDaysOpenText = 'All 7 days are in your hours above, so Additional days has no day left. Remove a day above, or remove Additional days.'
+    const noDayLeftText = 'Every day already has hours. To add more Additional days, remove a day above or from an Additional days block first.'
+    allDaysNote.textContent = allDaysText
+    allDaysNote.hidden = true
+    allDaysNote.style.display = 'none'
+    const noteAnchor = get('action', 'add-extra') || extra
+    if (typeof noteAnchor.after === 'function') noteAnchor.after(allDaysNote)
+    else noteAnchor.parentElement?.appendChild(allDaysNote)
+    const allDaysTaken = () => new Set([...selected(days), ...blocks().flatMap((block) => selected(blockDays(block)))]).size >= 7
     if (standalone) {
       root.closest('form')?.addEventListener('submit', (event) => {
         event.preventDefault()
@@ -120,6 +172,18 @@
       choice.value = 'yes'
       paid.appendChild(choice)
     }
+    // Kaeser 2026-12-29: Consult needs the paid call (same rule as above), but
+    // Edit Profile has no Consult address. The profile type comes from the
+    // page's saved profile (window.activeProfile, set by the profile loader;
+    // last_update is null until the saved profile is there). The page hides
+    // the Consult switch ([data-group-hide="consult"]), so without this rule a
+    // Consult Starter with no paid call had no way to turn it on.
+    const pageView = root.ownerDocument.defaultView
+    const consultProfile = () => {
+      const profile = edit && pageView ? pageView.activeProfile : null
+      return Boolean(profile) && profile.last_update !== null && profile.last_update !== undefined && profile.type === 'consult'
+    }
+    const requiredTag = get('element', 'required-tag')
     // Kaeser 2026-11-18: a Webflow custom switch draws on/off only from
     // `w--redirected-checked` on its sibling `.w-checkbox-input`, and Webflow
     // flips that class on each change event without reading `checked`. A
@@ -148,15 +212,23 @@
     const rows = () => [...windows.querySelectorAll(rowSelector)]
     const selected = (group) => [...group.querySelectorAll('[data-day][aria-pressed="true"]')].map((day) => Number(day.dataset.day))
     const value = (scope, key) => scope.querySelector(selector('input', key)).value
+    // Block 1 is the authored [data-calls-step-element="extra"] (hidden when
+    // there is no block). Blocks 2..n are copies of it, marked with
+    // data-calls-step-extra-copy and placed after the last block.
+    const copySelector = '[data-calls-step-extra-copy]'
+    const copies = () => [...root.querySelectorAll(copySelector)]
+    const blocks = () => [...(extra.hidden ? [] : [extra]), ...copies()]
+    const blockDays = (block) => block === extra ? extraDays : block.querySelector(selector('element', 'extra-days'))
+    const readBlock = (block) => ({
+      days: selected(blockDays(block)),
+      start: value(block, 'extra-start'),
+      end: value(block, 'extra-end'),
+    })
     const read = () => ({
       timezone: timezone.value,
       days: selected(days),
       windows: rows().map((row) => ({ start: value(row, 'window-start'), end: value(row, 'window-end') })),
-      extra: extra.hidden ? null : {
-        days: selected(extraDays),
-        start: value(extra, 'extra-start'),
-        end: value(extra, 'extra-end'),
-      },
+      extras: blocks().map(readBlock),
     })
 
     function addOption(select, value) {
@@ -216,7 +288,10 @@
     for (const zone of zones) {
       if (zone && ![...timezone.options].some((option) => option.value === zone)) addOption(timezone, zone)
     }
-    timezone.value = authored && zones.has(authored) ? authored : detected
+    // JP 2026-12-01 (Kaeser): start from the visitor's own time zone. The
+    // authored select holds one placeholder option (Manila), which made every
+    // new Starter default to Manila. A saved time zone still wins in load().
+    timezone.value = detected && zones.has(detected) ? detected : authored
 
     if (!extraDays.querySelector('[data-day]')) {
       for (const day of days.querySelectorAll('[data-day]')) {
@@ -224,6 +299,39 @@
         clone.setAttribute('aria-pressed', 'false')
         extraDays.appendChild(clone)
       }
+    }
+    // Copies need their own day buttons, so they work only when the day group
+    // is inside the block (true on every published page, 2026-12-02).
+    const canCopy = extra.contains(extraDays)
+    const blockTemplate = extra.cloneNode(true)
+    for (const field of blockTemplate.querySelectorAll('[id]')) field.removeAttribute('id')
+    blockTemplate.removeAttribute('id')
+    blockTemplate.setAttribute('data-calls-step-extra-copy', '')
+
+    function fillBlock(block, state) {
+      pressDays(blockDays(block), state.days)
+      setTime(block.querySelector(selector('input', 'extra-start')), state.start || defaults['extra-start'])
+      setTime(block.querySelector(selector('input', 'extra-end')), state.end || defaults['extra-end'])
+    }
+
+    function addCopy(state) {
+      const copy = blockTemplate.cloneNode(true)
+      copy.hidden = false
+      copy.style.display = ''
+      const last = blocks().pop() || extra
+      if (typeof last.after === 'function') last.after(copy)
+      else last.parentElement.appendChild(copy)
+      fillBlock(copy, state)
+      return copy
+    }
+
+    // Show exactly these blocks: block 1 in the authored element, the rest in copies.
+    function renderBlocks(list) {
+      for (const copy of copies()) copy.remove()
+      extra.hidden = !list.length
+      if (list.length) fillBlock(extra, list[0])
+      else pressDays(extraDays, [])
+      if (canCopy) for (const state of list.slice(1)) addCopy(state)
     }
 
     function refreshClock() {
@@ -313,15 +421,18 @@
         const enabled = service.querySelector(enabledSelector)
         const panel = service.querySelector('[data-call-settings-element="panel"]')
         if (!enabled || !panel) continue
-        if (consult && !buildProfile && enabled === paidToggle) {
+        if (((consult && !buildProfile) || consultProfile()) && enabled === paidToggle) {
           if (!enabled.checked) setSwitch(enabled, true)
           enabled.disabled = true
+          // An older page script turns these fields off while the switch is off.
+          for (const input of [price, paidDescription]) if (input && input.disabled) input.disabled = false
         }
         panel.hidden = !enabled.checked
         if (enabled.checked) showLegacyGroups(panel)
         anyEnabled ||= enabled.checked
         if (service.getAttribute('data-call-settings-service') === 'paid') paidEnabled = enabled.checked
       }
+      if (edit && requiredTag) requiredTag.hidden = !consultProfile()
       // Hours and calendar are required in onboarding and Build Profile, so they
       // show even when no call type is on.
       const hoursRequired = onboarding || buildProfile
@@ -329,11 +440,27 @@
       if (calendar) calendar.hidden = !(anyEnabled || hoursRequired)
       // Build Profile always shows Stripe (required); onboarding never does.
       if (stripe) stripe.hidden = buildProfile ? false : onboarding || !paidEnabled
+      // A day belongs to one place only: the main hours or one Additional
+      // days block. A block's day is off when the main hours or another block
+      // has it.
       const taken = new Set(selected(days))
-      for (const day of extraDays.querySelectorAll('[data-day]')) {
-        day.disabled = taken.has(Number(day.dataset.day))
-        if (day.disabled) day.setAttribute('aria-pressed', 'false')
+      const list = blocks()
+      const used = new Set(taken)
+      for (const block of list) {
+        const others = new Set(taken)
+        for (const other of list) if (other !== block) for (const n of selected(blockDays(other))) others.add(n)
+        for (const day of blockDays(block).querySelectorAll('[data-day]')) {
+          day.disabled = others.has(Number(day.dataset.day))
+          if (day.disabled) day.setAttribute('aria-pressed', 'false')
+        }
+        for (const n of selected(blockDays(block))) used.add(n)
       }
+      list.forEach((block, index) => {
+        const group = blockDays(block)
+        group.setAttribute('aria-label', 'Additional days ' + (index + 1))
+        const remove = block.querySelector(selector('action', 'remove-extra'))
+        if (remove) remove.setAttribute('aria-label', 'Remove additional days ' + (index + 1))
+      })
       rows().forEach((row, index, list) => {
         row.querySelector(selector('input', 'window-start')).setAttribute('aria-label', 'Window ' + (index + 1) + ' starts')
         row.querySelector(selector('input', 'window-end')).setAttribute('aria-label', 'Window ' + (index + 1) + ' ends')
@@ -344,19 +471,85 @@
         remove.setAttribute('aria-label', 'Remove window ' + (index + 1))
       })
       const addExtra = get('action', 'add-extra')
-      if (addExtra) addExtra.hidden = !extra.hidden
+      // The add control stays visible while blocks are open (like Add window),
+      // except where a page cannot hold more than one block.
+      if (addExtra) addExtra.hidden = canCopy ? false : !extra.hidden
+      const mainFull = taken.size >= 7
+      const full = used.size >= 7
+      if (addExtra) {
+        addExtra.disabled = full
+        addExtra.setAttribute('aria-disabled', String(full))
+        // 2026-12-02: on Edit Profile the control is a display:contents wrapper,
+        // so styles on it do not show. Dim the visible button component
+        // ([data-button-style]) and its inner native button instead.
+        const look = addExtra.matches?.('[data-button-style]') ? addExtra : addExtra.querySelector('[data-button-style]') || addExtra
+        look.style.cursor = full ? 'not-allowed' : ''
+        look.style.opacity = full ? '0.5' : ''
+        const native = addExtra.querySelector('button')
+        if (native) {
+          native.disabled = full
+          native.setAttribute('aria-disabled', String(full))
+        }
+      }
+      // hidden plus an inline display: the copied class may set display itself.
+      allDaysNote.hidden = !full
+      allDaysNote.style.display = full ? '' : 'none'
+      allDaysNote.textContent = !mainFull ? noDayLeftText : list.length ? allDaysOpenText : allDaysText
       error.textContent = validateHours(read())
       refreshClock()
       renderStatus()
     }
 
+    // Jai 2026-12-09: a bad paid title or price showed only a general error at
+    // the final submit. Check both fields here, on the field and on Continue,
+    // with the same rules as v3/build-profile/submit-writer.js.
+    const paidOn = () => Boolean(paidToggle?.checked || paidRequired)
     function paidPriceError() {
-      if ((paidToggle?.checked || paidRequired) && (!/^\d+$/.test(price?.value.trim() || '') ||
-          Number(price.value) < 1 || Number(price.value) > 1000)) {
-        return 'Add a price for the consulting call.'
-      }
-      return ''
+      return paidOn() && price ? priceMessage(price.value) : ''
     }
+    function paidTitleError() {
+      return paidOn() && paidDescription ? titleMessage(paidDescription.value) : ''
+    }
+    // The authored inputs sit inside a wrapper (the $ icon, the character
+    // count), so a message goes at the end of the field group, below the
+    // helper text, and not inside the wrapper.
+    const fieldHost = (field) => field.closest('[paid-call-group]') || field.parentElement || root
+    const fieldMessages = new Map()
+    function fieldMessage(field) {
+      if (!fieldMessages.has(field)) {
+        const node = doc.createElement('p')
+        node.setAttribute('aria-live', 'polite')
+        node.setAttribute('data-calls-step-output', 'field-error')
+        node.setAttribute('data-calls-step-field', field === price ? 'price' : 'title')
+        node.setAttribute('id', `calls-step-${field === price ? 'price' : 'title'}-error`)
+        if (error.getAttribute('class')) node.setAttribute('class', error.getAttribute('class'))
+        fieldHost(field).appendChild(node)
+        fieldMessages.set(field, node)
+      }
+      return fieldMessages.get(field)
+    }
+    // Link the field to its message, keeping any ids already there. The page's
+    // wf-validate.js can replace aria-describedby, so this runs on each show.
+    function linkFieldMessage(field) {
+      const id = fieldMessages.get(field).getAttribute('id')
+      const described = (field.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean)
+      if (!described.includes(id)) field.setAttribute('aria-describedby', [...described, id].join(' '))
+    }
+    function fieldCheck(field) {
+      return field === price ? paidPriceError() : paidTitleError()
+    }
+    // Show the message for one field. A field that is now valid clears it.
+    function showFieldMessage(field) {
+      const message = fieldCheck(field)
+      if (!message && !fieldMessages.has(field)) return ''
+      const node = fieldMessage(field)
+      node.textContent = message
+      node.hidden = !message
+      field.setAttribute('aria-invalid', String(Boolean(message)))
+      if (message) linkFieldMessage(field)
+      return message
+    }
+    if (price && !edit && !onboarding) price.setAttribute('inputmode', 'numeric')
 
     // Kaeser 2026-11-26: a Stripe account that is already linked to another
     // Starter is refused (JP 2026-11-23, one Stripe account per Starter), but
@@ -383,8 +576,8 @@
 
     function validateContinue() {
       if (onboarding) return validateHours(read())
-      if (buildProfile) return validateHours(read()) || callTypeError() || paidPriceError() || stripeError()
-      return callTypeError() || paidPriceError() || validateHours(read())
+      if (buildProfile) return validateHours(read()) || callTypeError() || paidPriceError() || paidTitleError() || stripeError()
+      return callTypeError() || paidPriceError() || paidTitleError() || validateHours(read())
     }
 
     if (step && !edit) {
@@ -403,6 +596,7 @@
         continueError = doc.createElement('p')
         continueError.setAttribute('role', 'alert')
         continueError.setAttribute('data-calls-step-output', 'continue-error')
+        if (error.getAttribute('class')) continueError.setAttribute('class', error.getAttribute('class'))
       }
       // Kaeser 2026-11-18 ("Continue does nothing"): the message used to be
       // appended after the Stripe card, below the visible part of the step.
@@ -412,16 +606,25 @@
         : buildProfile && message === callTypeMessage && services[0]
           ? services[0].parentElement || root
           : message === paidPriceError() && price
-            ? price.parentElement || root
-            : error.parentElement || root
+            ? fieldHost(price)
+            : message === paidTitleError() && paidDescription
+              ? fieldHost(paidDescription)
+              : error.parentElement || root
       if (continueError.parentElement !== host) host.appendChild(continueError)
       continueError.textContent = message
+      // The Continue message already says it; do not show the same text twice.
+      const field = message === paidPriceError() ? price : message === paidTitleError() ? paidDescription : null
+      if (field) {
+        field.setAttribute('aria-invalid', 'true')
+        if (fieldMessages.has(field)) fieldMessages.get(field).hidden = true
+      }
       reveal(continueError)
     }
 
     root.addEventListener('click', (event) => {
       const day = event.target.closest('[data-day]')
-      if (day && (days.contains(day) || extraDays.contains(day)) && !day.disabled) {
+      const inBlock = day && blocks().some((block) => blockDays(block).contains(day))
+      if (day && (days.contains(day) || inBlock) && !day.disabled) {
         day.setAttribute('aria-pressed', String(day.getAttribute('aria-pressed') !== 'true'))
       } else {
         const action = event.target.closest('[data-calls-step-action]')
@@ -433,11 +636,21 @@
           case 'remove-window':
             if (rows().length > 1) action.closest(rowSelector)?.remove()
             break
-          case 'add-extra': extra.hidden = false; break
-          case 'remove-extra':
-            extra.hidden = true
-            for (const extraDay of extraDays.querySelectorAll('[data-day]')) extraDay.setAttribute('aria-pressed', 'false')
+          case 'add-extra':
+            // Kaeser 2026-12-01: with every day in the main hours there is no
+            // day left for Additional days; the note says why.
+            if (allDaysTaken()) { event.preventDefault(); return }
+            if (extra.hidden) renderBlocks([{ days: [] }])
+            else if (canCopy) addCopy({ days: [] })
             break
+          case 'remove-extra': {
+            const block = action.closest(selector('element', 'extra'))
+            const list = blocks()
+            const index = list.indexOf(block)
+            if (index === -1) return
+            renderBlocks(list.map(readBlock).filter((_, i) => i !== index))
+            break
+          }
           default: return
         }
       }
@@ -455,10 +668,52 @@
         reveal(paid?.querySelector('[data-call-settings-element="panel"]'))
       }
     })
+    const checkedFields = new Set()
+    // The page's wf-validate.js handles the same input and focusout after the
+    // step (it listens on the form) and resets aria-invalid from native
+    // validity; mark the field again once it has run.
+    function markAfterWfValidate(field) {
+      setTimeout(() => {
+        if (!fieldMessages.has(field) || fieldMessages.get(field).hidden) return
+        field.setAttribute('aria-invalid', 'true')
+        linkFieldMessage(field)
+      }, 0)
+    }
+    const watched = (target) => !edit && !onboarding && target && (target === price || target === paidDescription)
     root.addEventListener('input', (event) => {
-      if (event.target === price && continueError) continueError.textContent = ''
+      if (!watched(event.target)) return
+      if (continueError) continueError.textContent = ''
+      // After the first check, the message follows each key press.
+      if (checkedFields.has(event.target) || event.target.getAttribute('aria-invalid') === 'true') {
+        checkedFields.add(event.target)
+        showFieldMessage(event.target)
+        markAfterWfValidate(event.target)
+      }
+    })
+    // First check when the Starter leaves the field (blur does not bubble).
+    root.addEventListener('focusout', (event) => {
+      if (!watched(event.target)) return
+      const field = event.target
+      checkedFields.add(field)
+      showFieldMessage(field)
+      markAfterWfValidate(field)
     })
     refresh()
+    // The saved profile arrives after this editor mounts. Apply the Consult
+    // rule when it is there; any later refresh() applies it too.
+    if (edit && pageView && typeof pageView.setTimeout === 'function') {
+      const PROFILE_WAIT_MS = 30000
+      const startedAt = Date.now()
+      const waitForProfile = () => {
+        const profile = pageView.activeProfile
+        if (profile && profile.last_update !== null && profile.last_update !== undefined) {
+          if (consultProfile()) refresh()
+          return
+        }
+        if (Date.now() - startedAt < PROFILE_WAIT_MS) pageView.setTimeout(waitForProfile, 100)
+      }
+      waitForProfile()
+    }
     const free = services.find((service) => service.getAttribute('data-call-settings-service') === 'free')
     const freeToggle = free?.querySelector(enabledSelector)
     const freeDescription = free?.querySelector('[data-call-settings-input="description"]')
@@ -500,14 +755,8 @@
           setTime(row.querySelector(selector('input', 'window-end')), window.end)
         }
       }
-      if (next.extra !== undefined) {
-        const on = Boolean(next.extra && Array.isArray(next.extra.days) && next.extra.days.length)
-        extra.hidden = !on
-        pressDays(extraDays, on ? next.extra.days : [])
-        if (on) {
-          setTime(get('input', 'extra-start'), next.extra.start)
-          setTime(get('input', 'extra-end'), next.extra.end)
-        }
+      if (next.extras !== undefined || next.extra !== undefined) {
+        renderBlocks(extrasOf(next).filter((block) => block && Array.isArray(block.days) && block.days.length))
       }
       if (next.free) {
         setSwitch(freeToggle, next.free.enabled)
@@ -545,7 +794,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { validateHours, to12h, mount }
+    module.exports = { validateHours, to12h, mount, priceMessage, titleMessage }
     return
   }
   if (!bootAllowed(global, routes) || global.StarterProfileCallsStep) return

@@ -55,20 +55,25 @@ const fs = require('node:fs')
 const vm = require('node:vm')
 const VIEW_SOURCE = fs.readFileSync(require.resolve('./onboarding-stripe-view.js'), 'utf8')
 
-function bootView(pathname, { origin = 'https://www.thestarters.com', guard = true } = {}) {
+function bootView(pathname, { origin = 'https://www.thestarters.com', guard = true, marker = false } = {}) {
   const window = {
     location: { origin, pathname },
-    document: { querySelector: (sel) => (guard && sel === 'script[src*="/v3/staff-preview-guard.js"]' ? {} : null) },
+    document: {
+      querySelector: (sel) => ((guard && sel === 'script[src*="/v3/staff-preview-guard.js"]') || (marker && sel === 'meta[name="starters-calls-release"][content="live"]') ? {} : null),
+    },
   }
   vm.runInNewContext(VIEW_SOURCE, { window })
   return window.StarterOnboardingStripeView
 }
 
-test('the view boots on the Edit Profile v2 draft and the onboarding pages only', () => {
+test('the view boots on the Edit Profile v2 draft, the live Edit Profile and the onboarding pages only', () => {
   assert.ok(bootView('/starter-edit-profile-test'))
   assert.ok(bootView('/starter-edit-profile-test', { origin: 'https://the-starters-3-0.webflow.io', guard: false }))
   assert.ok(bootView('/starter-onboarding-v2'))
   assert.equal(bootView('/starter-edit-profile-test', { guard: false }), undefined)
-  assert.equal(bootView('/starter-edit-profile'), undefined)
+  // Go-live (JP 2026-12-07): the live Edit Profile boots with the guard or the release marker only.
+  assert.ok(bootView('/starter-edit-profile'))
+  assert.equal(bootView('/starter-edit-profile', { guard: false }), undefined)
+  assert.ok(bootView('/starter-edit-profile', { guard: false, marker: true }))
   assert.equal(bootView('/starter-dashboard'), undefined)
 })

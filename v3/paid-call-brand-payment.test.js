@@ -5903,3 +5903,93 @@ test('server failures that are not input errors keep the generic booking copy (s
     assert.equal(failing.status.textContent, 'We could not book this call. Please try again.', error.message)
   }
 })
+
+test('a synchronous booking refusal releases the shared booking lock', async () => {
+  const lifecycle = global.StartersBookingSurfaceLifecycle
+  const container = new CalendarElement('div')
+  let refused
+  assert.doesNotThrow(function () {
+    refused = lifecycle.runBooking(container, 'stale-slot', function () {
+      return {
+        run: function () {
+          throw Object.assign(
+            new Error('This time is no longer available. Please choose another time.'),
+            { bookingNotSubmitted: true, retrySameBooking: false, staleSlot: true },
+          )
+        },
+      }
+    })
+  })
+  await assert.rejects(refused, function (error) {
+    return error.staleSlot === true && error.bookingNotSubmitted === true
+  })
+
+  let runs = 0
+  await lifecycle.runBooking(container, 'fresh-slot', function () {
+    return {
+      run: async function () {
+        runs += 1
+        return { booking: { booking_id: 'after-refusal', row_id: 3 } }
+      },
+    }
+  })
+  assert.equal(runs, 1)
+})
+
+test('shared calendar drops a time that fell inside the notice window before confirming', async () => {
+  const previous = {
+    document: global.document,
+    jQuery: global.jQuery,
+    now: Date.now,
+    xanoAuthFetch: global.xanoAuthFetch,
+  }
+  const loadedAt = Date.UTC(2026, 7, 24, 0, 0, 0)
+  const nearSeconds = Math.floor(loadedAt / 1000) + 24 * 60 * 60 + 60
+  const laterSeconds = nearSeconds + 60 * 60
+  const container = new CalendarElement('div')
+  const confirmations = []
+  global.document = calendarDocument()
+  global.jQuery = undefined
+  Date.now = () => loadedAt
+  global.xanoAuthFetch = async () => response({
+    time_slots: [
+      { start_time: nearSeconds, end_time: nearSeconds + 30 * 60 },
+      { start_time: laterSeconds, end_time: laterSeconds + 30 * 60 },
+    ],
+  })
+
+  try {
+    await api.mountPaidCalendar({
+      container,
+      config: { config_id: 'config_paid', grant_id: 'grant_test', duration: 30 },
+      async onConfirm(slot) { confirmations.push(slot) },
+    })
+    const slotButtons = () => container.querySelectorAll('[data-paid-calendar-slot]')
+    const confirm = container.querySelectorAll('[data-paid-calendar-element]')
+      .find((node) => node.getAttribute('data-paid-calendar-element') === 'confirm')
+    const status = container.querySelectorAll('[data-paid-calendar-element]')
+      .find((node) => node.getAttribute('data-paid-calendar-element') === 'status')
+    assert.equal(slotButtons().length, 2)
+
+    slotButtons()[0].listeners.click()
+    Date.now = () => loadedAt + 2 * 60 * 1000
+    await confirm.listeners.click({ preventDefault() {} })
+
+    assert.equal(confirmations.length, 0)
+    assert.equal(status.textContent, 'This time is no longer available. Please choose another time.')
+    assert.equal(slotButtons()[0].disabled, true)
+    assert.equal(slotButtons()[0].getAttribute('aria-pressed'), 'false')
+    assert.equal(slotButtons()[1].disabled, false)
+    assert.equal(confirm.disabled, true)
+
+    slotButtons()[1].listeners.click()
+    await confirm.listeners.click({ preventDefault() {} })
+    assert.equal(confirmations.length, 1)
+    assert.equal(confirmations[0].start, laterSeconds * 1000)
+  } finally {
+    global.document = previous.document
+    global.jQuery = previous.jQuery
+    Date.now = previous.now
+    global.xanoAuthFetch = previous.xanoAuthFetch
+  }
+})

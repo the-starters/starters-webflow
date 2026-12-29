@@ -731,6 +731,7 @@ function loadSection(options = {}) {
     clearGrantData: options.clearGrantData,
     jQuery: options.jQuery,
   }
+  if (options.returnSearch !== undefined) window.__startersReturnSearch = options.returnSearch
 
   class CustomEvent {
     constructor(name, init) {
@@ -1591,6 +1592,36 @@ test('production OAuth callback uses the durable same-origin intent fallback', a
   assert.equal(result.state.availability.manager, 'calendar')
   assert.equal(result.window.localStorage._map.has(intentKey), false)
   assert.equal(result.window.sessionStorage._map.has('starter-scheduling-oauth-callback'), false)
+})
+
+// Safari's tracking protection: location.search is empty for this file, and the
+// page head kept a copy in __startersReturnSearch.
+test('OAuth return in Safari protection: reads the copy of the page head; a readable address wins; no copy does nothing', async () => {
+  const intentKey = 'starter-scheduling-oauth-intent:member-a'
+  const cases = [
+    { returnSearch: '?success=true&grant_id=from-copy&state=member-a', expected: ['from-copy'] },
+    { search: '?success=true&grant_id=from-address&state=member-a', returnSearch: '?success=true&grant_id=from-copy&state=member-a', expected: ['from-address'] },
+    { search: '?ref=x', returnSearch: '?success=true&grant_id=from-copy&state=member-a', expected: [] },
+    { expected: [] },
+  ]
+  for (const { search, returnSearch, expected } of cases) {
+    const result = loadSection({
+      search,
+      returnSearch,
+      localStorage: {
+        [intentKey]: JSON.stringify({
+          createdAt: Date.now(),
+          redirectUri: 'https://thestarters.com/starter-dashboard',
+          paidCallIntent: null,
+        }),
+      },
+      postRoutes: { '/grants/add/v3': (body) => ({ status: 200, body: { grant_id: body.in_grant_id } }) },
+    })
+    await settle()
+    const added = result.calls.filter((call) => call.path === '/grants/add/v3').map((call) => call.body.in_grant_id)
+    assert.deepEqual(added, expected)
+    assert.equal('__startersReturnSearch' in result.window, false)
+  }
 })
 
 test('another tab does not consume the durable OAuth intent without a callback', async () => {

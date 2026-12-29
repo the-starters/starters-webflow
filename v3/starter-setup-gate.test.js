@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
-const { bootAllowed, missingFrom, createGate, EDIT_PROFILE_CALLS, MODAL_ID } = require('./starter-setup-gate.js')
+const { bootAllowed, missingFrom, createGate, EDIT_PROFILE_CALLS, EDIT_PROFILE_CALLS_LIVE, MODAL_ID } = require('./starter-setup-gate.js')
 
 const XANO = 'https://x08a-5ko8-jj1r.n7c.xano.io'
 const READINESS = XANO + '/api:tCpV3oqd/starter/paid-call-settings/get/v3'
@@ -17,7 +17,7 @@ function readiness(over = {}) {
 // walk, closest(), and click delegation through addEventListener.
 class El {
   constructor(attrs = {}, tag = 'DIV', children = []) {
-    this.attrs = { ...attrs }; this.tagName = tag; this.hidden = false; this.children = children; this.parent = null
+    this.attrs = { ...attrs }; this.tagName = tag; this.hidden = false; this.style = {}; this.children = children; this.parent = null
     this.listeners = {}; this.focused = false; this.scrolled = null; this.scrolls = 0
     for (const c of children) c.parent = this
   }
@@ -25,6 +25,8 @@ class El {
   setAttribute(n, v) { this.attrs[n] = String(v) }
   matches(sel) {
     return sel.split(',').some((one) => {
+      const cls = /^\s*\.([\w-]+)\s*$/.exec(one)
+      if (cls) return String(this.attrs.class || '').split(/\s+/).includes(cls[1])
       const m = /^\s*\[([\w-]+)(?:="([^"]*)")?\]\s*$/.exec(one)
       return Boolean(m) && m[1] in this.attrs && (m[2] === undefined || this.attrs[m[1]] === m[2])
     })
@@ -33,6 +35,7 @@ class El {
   querySelectorAll(sel) { return this.all().filter((c) => c.matches(sel)) }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null }
   closest(sel) { for (let el = this; el; el = el.parent) if (el.matches(sel)) return el; return null }
+  contains(other) { for (let el = other; el; el = el.parent) if (el === this) return true; return false }
   addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn) }
   click() {
     const event = { target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true } }
@@ -44,7 +47,7 @@ class El {
   getClientRects() { return this.hidden ? [] : [{}] }
 }
 
-function makePage({ staff = true, flag = true, dialog = true, ready = readiness(), readyStatus = 200, modal = true, path = '/starter-dashboard', hash = '' } = {}) {
+function makePage({ staff = true, flag = true, dialog = true, ready = readiness(), readyStatus = 200, modal = true, path = '/starter-dashboard', hash = '', released = false } = {}) {
   const opened = []
   const closed = []
   const calls = []
@@ -83,7 +86,10 @@ function makePage({ staff = true, flag = true, dialog = true, ready = readiness(
       return Promise.reject(new Error('unexpected ' + url))
     },
     document: {
-      querySelector: (sel) => (sel.startsWith('dialog') ? (dialog ? dlg : null) : body.querySelector(sel)),
+      querySelector: (sel) => {
+        if (sel === 'meta[name="starters-calls-release"][content="live"]') return released ? { content: 'live' } : null
+        return sel.startsWith('dialog') ? (dialog ? dlg : null) : body.querySelector(sel)
+      },
       querySelectorAll: (sel) => body.querySelectorAll(sel),
     },
     lumos: modal ? { modal: { list: { [MODAL_ID]: { close: () => closed.push(MODAL_ID) } }, open: (id) => opened.push(id) } } : undefined,
@@ -184,15 +190,35 @@ test('screens: staff missing both sees the availability screen first, and its bu
   assert.equal(page.goCalendar.attrs.href, EDIT_PROFILE_CALLS)
 })
 
-test('screens: Skip for now moves to the Stripe screen, then a second skip closes the dialog', async () => {
+test('screens: no Skip on the forced modal (Kaeser 2026-12-01): Skip controls are hidden and a click changes nothing', async () => {
   const page = withScreens(makePage({ ready: readiness({ availability_configured: false, stripe_connect_linked: false }) }))
-  await createGate(page.win).run()
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(page.skipA.hidden, true)
+  assert.equal(page.skipS.hidden, true)
   assert.equal(page.skipA.click().defaultPrevented, true)
-  assert.equal(page.screens.availability.hidden, true)
-  assert.equal(page.screens.stripe.hidden, false)
-  assert.deepEqual(page.closed, [])
+  assert.equal(page.screens.availability.hidden, false)
+  assert.equal(page.screens.stripe.hidden, true)
   page.skipS.click()
-  assert.deepEqual(page.closed, [MODAL_ID])
+  assert.deepEqual(page.closed, [])
+})
+
+test('screens: on the dashboard button component the whole Skip button is hidden, including its visible label (2026-12-02)', async () => {
+  const page = makePage({ ready: readiness({ stripe_connect_linked: false }) })
+  // Live dashboard markup: [data-button-style] wrapper > clickable layer [data-setup-action=skip] + visible label.
+  const clickLayer = new El({ 'data-setup-action': 'skip' }, 'BUTTON')
+  const label = new El({}, 'DIV')
+  const skipWrap = new El({ 'data-button-style': 'secondary' }, 'DIV', [new El({}, 'DIV', [clickLayer]), label])
+  const goLayer = new El({ 'data-setup-action': 'go-stripe' }, 'BUTTON')
+  const goWrap = new El({ 'data-button-style': 'primary' }, 'DIV', [goLayer])
+  const group = new El({}, 'DIV', [skipWrap, goWrap])
+  const stripe = new El({ 'data-setup-step': 'stripe' }, 'DIV', [group])
+  page.dlg.children = [stripe]
+  stripe.parent = page.dlg
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(skipWrap.hidden, true, 'the visible Skip button wrapper is hidden')
+  assert.equal(label.getClientRects().length > 0 && !skipWrap.hidden, false)
+  assert.equal(goWrap.hidden, false, 'the Connect Stripe button stays')
+  assert.equal(clickLayer.hidden, true)
 })
 
 test('screens: only Stripe missing opens on the Stripe screen; with no visible start control its button closes and scrolls to the Stripe card once the modal has closed', async () => {
@@ -320,7 +346,7 @@ test('#stripe (Edit Profile paid link): staff land on the Stripe card, the dialo
   const result = await createGate(page.win).run()
   assert.equal(result, 'stripe-link')
   assert.deepEqual(page.opened, [], 'no setup dialog on this visit')
-  assert.equal(page.calls.length, 0, 'no readiness read needed')
+  assert.equal(page.calls.filter((c) => c.url === READINESS).length, 1, 'one readiness read, for the Calendar action item only')
   assert.deepEqual(page.stripeCard.scrolled, { behavior: 'smooth', block: 'center' })
   assert.equal(page.startVisible.focused, true)
   assert.deepEqual(page.win.history.replaced, ['/starter-dashboard'])
@@ -352,4 +378,275 @@ test('another hash still opens the setup dialog as usual', async () => {
   assert.equal(await createGate(page.win).run(), 'opened')
   assert.deepEqual(page.opened, [MODAL_ID])
   assert.equal(page.stripeCard.scrolls, 0)
+})
+
+// Go-live (JP 2026-12-07): the release marker on the dashboard opens the gate to
+// every Starter who is missing an item, and the CTA goes to the live Edit Profile.
+test('release marker: a non-staff Starter missing an item sees the modal, and the CTA goes to the live Edit Profile Calls', async () => {
+  const page = withScreens(makePage({ released: true, staff: false, ready: readiness({ availability_configured: false }) }))
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.deepEqual(page.opened, [MODAL_ID])
+  assert.equal(page.goCalendar.attrs.href, EDIT_PROFILE_CALLS_LIVE)
+  assert.equal(EDIT_PROFILE_CALLS_LIVE, '/starter-edit-profile#calls')
+})
+
+test('release marker: works with no staff flag on the page at all', async () => {
+  const page = makePage({ released: true, flag: false, ready: readiness({ stripe_connect_linked: false }) })
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(page.go.attrs.href, EDIT_PROFILE_CALLS_LIVE)
+})
+
+test('release marker: a Starter with everything set up sees no modal', async () => {
+  const page = makePage({ released: true, flag: false })
+  assert.equal(await createGate(page.win).run(), 'complete')
+  assert.deepEqual(page.opened, [])
+})
+
+test('release marker: #stripe lands a non-staff Starter on the Stripe card', async () => {
+  const page = makePage({ released: true, flag: false, hash: '#stripe' })
+  assert.equal(await createGate(page.win).run(), 'stripe-link')
+  assert.equal(page.stripeCard.scrolls, 1)
+})
+
+test('no release marker: staff still get the -test Edit Profile link (staff preview unchanged)', async () => {
+  const page = makePage({ ready: readiness({ availability_configured: false }) })
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(page.go.attrs.href, EDIT_PROFILE_CALLS)
+})
+
+// PostHog events (2026-12-16).
+function withEvents(page) {
+  const events = []
+  page.win.posthog = { capture: (name, properties, options) => events.push({ name, properties, options }) }
+  return { ...page, events }
+}
+
+const stripeOnly = () => readiness({ stripe_connect_linked: false })
+
+test('events: opened, then clicked with scroll_only false when the click starts Stripe, then one closed', async () => {
+  const page = withEvents(withScreens(makePage({ ready: stripeOnly() })))
+  await createGate(page.win).run()
+  page.goStripe.click()
+  page.modalClosed(page.dlg)
+  page.modalClosed(page.dlg)
+  assert.deepEqual(page.events.map((e) => e.name), ['v3_setup_popup_opened', 'v3_setup_popup_clicked', 'v3_setup_popup_closed'])
+  assert.deepEqual(page.events[0].properties, { platform: 'v3', step: 'stripe' })
+  assert.deepEqual(page.events[1].properties, { platform: 'v3', step: 'stripe', action: 'go-stripe', scroll_only: false, stripe_card_state: 'start' })
+  assert.deepEqual(page.events[2].properties, { platform: 'v3', step: 'stripe', close_reason: 'button' })
+})
+
+test('events: a scroll-only click says so and gives the card state', async () => {
+  for (const state of ['loading', 'no_start', 'no_card']) {
+    const page = withEvents(withScreens(makePage({ ready: stripeOnly() })))
+    page.startVisible.hidden = true
+    if (state === 'loading') {
+      const loading = new El({ 'data-stripe-connect-element': 'loading' })
+      loading.parent = page.stripeCard
+      page.stripeCard.children.push(loading)
+    }
+    if (state === 'no_card') page.body.children = []
+    await createGate(page.win).run()
+    page.goStripe.click()
+    assert.deepEqual(page.events[1].properties, { platform: 'v3', step: 'stripe', action: 'go-stripe', scroll_only: true, stripe_card_state: state })
+    page.modalClosed(page.dlg)
+    assert.equal(page.events.filter((e) => e.name === 'v3_setup_popup_closed').length, 1)
+  }
+})
+
+test('events: closing without a click is dismissed, and another modal closing is ignored', async () => {
+  const page = withEvents(withScreens(makePage({ ready: readiness({ availability_configured: false, stripe_connect_linked: false }) })))
+  await createGate(page.win).run()
+  page.modalClosed(new El())
+  assert.equal(page.events.length, 1)
+  page.modalClosed(page.dlg)
+  assert.deepEqual(page.events[0].properties, { platform: 'v3', step: 'availability' })
+  assert.equal(page.events[1].properties.close_reason, 'dismissed')
+})
+
+test('events: the Calls link sends clicked at once and still navigates', async () => {
+  const page = withEvents(withScreens(makePage({ ready: readiness({ availability_configured: false }) })))
+  await createGate(page.win).run()
+  assert.equal(page.goCalendar.click().defaultPrevented, false)
+  assert.deepEqual(page.events[1].properties, { platform: 'v3', step: 'availability', action: 'go-calendar' })
+  assert.deepEqual(page.events[1].options, { send_instantly: true, transport: 'sendBeacon' })
+})
+
+test('events: nothing is sent when the dialog does not open', async () => {
+  for (const options of [{ ready: readiness() }, { staff: false, ready: stripeOnly() }, { modal: false, ready: stripeOnly() }]) {
+    const page = withEvents(withScreens(makePage(options)))
+    await createGate(page.win).run()
+    assert.deepEqual(page.events, [])
+  }
+})
+
+test('events: a PostHog that throws never stops Stripe from starting or the dialog from closing', async () => {
+  const page = withScreens(makePage({ ready: stripeOnly() }))
+  page.win.posthog = { capture() { throw new Error('blocked') } }
+  let started = 0
+  page.startVisible.addEventListener('click', () => started++)
+  assert.equal(await createGate(page.win).run(), 'opened')
+  page.goStripe.click()
+  assert.equal(started, 1)
+  assert.deepEqual(page.closed, [MODAL_ID])
+})
+
+test('events: Connect Stripe sends closed at once, not when the paused fade-out ends, and later clicks send nothing', async () => {
+  const page = withEvents(withScreens(makePage({ ready: stripeOnly() })))
+  await createGate(page.win).run()
+  page.goStripe.click()
+  assert.deepEqual(page.events.map((e) => e.name), ['v3_setup_popup_opened', 'v3_setup_popup_clicked', 'v3_setup_popup_closed'])
+  page.goStripe.click()
+  page.modalClosed(page.dlg)
+  assert.equal(page.events.length, 3)
+})
+
+test('events: a Calls link opened in a new tab, then Escape, is dismissed', async () => {
+  const page = withEvents(withScreens(makePage({ ready: readiness({ availability_configured: false }) })))
+  await createGate(page.win).run()
+  page.goCalendar.click()
+  page.modalClosed(page.dlg)
+  assert.equal(page.events[2].properties.close_reason, 'dismissed')
+})
+
+test('events: the card state is read before the Stripe start, which can change the card (blocked tab)', async () => {
+  const page = withEvents(withScreens(makePage({ ready: stripeOnly() })))
+  page.startVisible.addEventListener('click', () => { page.startVisible.hidden = true })
+  await createGate(page.win).run()
+  page.goStripe.click()
+  assert.equal(page.events[1].properties.stripe_card_state, 'start')
+  assert.equal(page.events[1].properties.scroll_only, false)
+  assert.deepEqual(page.events[2].options, { send_instantly: true, transport: 'sendBeacon' })
+})
+
+// Pop-ups take turns (Kaeser 2026-12-24): a pop-up that global-embeds/modal/modal-loader.js added
+// to the page, such as Refer & Earn.
+function withSitePopup(page, open) {
+  const popup = new El({ 'data-popup-loaded': 'friends-invite' }, 'DIALOG')
+  popup.open = open
+  popup.parent = page.body
+  page.body.children.push(popup)
+  return { ...page, popup, closePopup() { popup.open = false; page.modalClosed(popup) } }
+}
+
+const settled = () => new Promise((resolve) => setImmediate(resolve))
+
+test('take turns: with Refer & Earn open first the setup dialog waits, then opens once after it has closed', async () => {
+  const page = withSitePopup(withEvents(withScreens(makePage({ ready: stripeOnly() }))), true)
+  const running = createGate(page.win).run()
+  await settled()
+  page.modalClosed(new El())
+  await settled()
+  assert.deepEqual(page.opened, [], 'another dialog closing does not end the wait')
+  assert.deepEqual(page.events, [], 'nothing is tracked while it waits')
+  page.closePopup()
+  assert.equal(await running, 'opened')
+  assert.deepEqual(page.opened, [MODAL_ID])
+  assert.equal(page.screens.stripe.hidden, false)
+  page.modalClosed(page.dlg)
+  page.modalClosed(page.popup)
+  await settled()
+  assert.deepEqual(page.opened, [MODAL_ID], 'no second opening')
+  assert.deepEqual(page.events.map((e) => e.name), ['v3_setup_popup_opened', 'v3_setup_popup_closed'])
+})
+
+test('take turns: when the page changed while the setup dialog waited, it stays closed', async () => {
+  const page = withSitePopup(withEvents(withScreens(makePage({ ready: stripeOnly() }))), true)
+  const running = createGate(page.win).run()
+  await settled()
+  page.win.location.pathname = '/starter-edit-profile'
+  page.closePopup()
+  assert.equal(await running, 'skipped:page-changed')
+  assert.deepEqual(page.opened, [])
+  assert.deepEqual(page.events, [])
+})
+
+test('take turns: with no site pop-up open the setup dialog opens at once, and a later one does not reopen it', async () => {
+  assert.equal(await createGate(makePage({ ready: stripeOnly() }).win).run(), 'opened')
+  const page = withSitePopup(makePage({ ready: stripeOnly() }), false)
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.deepEqual(page.opened, [MODAL_ID])
+  page.modalClosed(page.dlg)
+  page.popup.open = true
+  page.closePopup()
+  await settled()
+  assert.deepEqual(page.opened, [MODAL_ID])
+})
+
+test('take turns: a Starter with everything set up does not wait for the site pop-up', async () => {
+  const page = withSitePopup(makePage(), true)
+  assert.equal(await createGate(page.win).run(), 'complete')
+  assert.equal(page.windowListeners['modal-close'], undefined)
+})
+
+// Kaeser 2026-12-29: "Connect Calendar" stayed in the dashboard action items
+// after the calendar and hours were set. The authored item has no marker; its
+// button links to Edit Profile > Calls (live page 2026-12-29).
+function withCalendarItem(page, { href = EDIT_PROFILE_CALLS_LIVE, marker = false, legacy = true } = {}) {
+  const link = new El(marker ? { 'calendar-connection-action': '' } : { href }, 'A')
+  const item = new El(legacy ? { class: 'dash-hero_action-item' } : { 'data-action-element': 'item' }, 'DIV', [link])
+  const stripeItem = new El({ class: 'dash-hero_action-item' }, 'DIV', [new El({ href: '#Stripe' }, 'A')])
+  for (const node of [item, stripeItem]) { node.parent = page.body; page.body.children.push(node) }
+  return { ...page, calendarItem: item, stripeItem }
+}
+
+test('Calendar action item: hidden once hours and a calendar are set, and the Stripe item is not touched', async () => {
+  const page = withCalendarItem(makePage({ released: true, flag: false, ready: readiness({ stripe_connect_linked: false }) }))
+  assert.equal(await createGate(page.win).run(), 'opened')
+  assert.equal(page.calendarItem.hidden, true)
+  assert.equal(page.calendarItem.style.display, 'none')
+  assert.equal(page.stripeItem.hidden, false)
+  assert.equal(page.stripeItem.style.display, undefined)
+})
+
+test('Calendar action item: hidden for a Starter with everything set up (no dialog opens)', async () => {
+  const page = withCalendarItem(makePage({ released: true, flag: false }))
+  assert.equal(await createGate(page.win).run(), 'complete')
+  assert.equal(page.calendarItem.hidden, true)
+})
+
+test('Calendar action item: stays while hours or the calendar are missing', async () => {
+  for (const over of [{ availability_configured: false }, { calendar_connected: false }]) {
+    const page = withCalendarItem(makePage({ released: true, flag: false, ready: readiness(over) }))
+    assert.equal(await createGate(page.win).run(), 'opened')
+    assert.equal(page.calendarItem.hidden, false, JSON.stringify(over))
+    assert.equal(page.calendarItem.style.display, '', JSON.stringify(over))
+  }
+})
+
+test('Calendar action item: a failed readiness read leaves it as authored', async () => {
+  const page = withCalendarItem(makePage({ released: true, flag: false, readyStatus: 500 }))
+  assert.equal(await createGate(page.win).run(), 'skipped:no-readiness')
+  assert.equal(page.calendarItem.hidden, false)
+  assert.equal(page.calendarItem.style.display, undefined)
+})
+
+test('Calendar action item: the marker attribute, the item attribute and the staff test link all work', async () => {
+  for (const options of [{ marker: true }, { legacy: false }, { href: EDIT_PROFILE_CALLS }]) {
+    const page = withCalendarItem(makePage({ released: true, flag: false }), options)
+    await createGate(page.win).run()
+    assert.equal(page.calendarItem.hidden, true, JSON.stringify(options))
+  }
+})
+
+test('Calendar action item: also updated on a #stripe visit, where no dialog opens', async () => {
+  const page = withCalendarItem(makePage({ released: true, flag: false, hash: '#stripe' }))
+  assert.equal(await createGate(page.win).run(), 'stripe-link')
+  assert.equal(page.calendarItem.hidden, true)
+  assert.deepEqual(page.opened, [])
+})
+
+test('Calendar action item: the setup dialog link to Edit Profile is not an action item and stays', async () => {
+  const page = withScreens(withCalendarItem(makePage({ released: true, flag: false, ready: readiness({ stripe_connect_linked: false }) })))
+  page.goCalendar.attrs.href = EDIT_PROFILE_CALLS_LIVE
+  page.body.children.push(page.dlg); page.dlg.parent = page.body
+  await createGate(page.win).run()
+  assert.equal(page.dlg.hidden, false)
+  assert.equal(page.goCalendar.hidden, false)
+  assert.equal(page.calendarItem.hidden, true)
+})
+
+test('Calendar action item: a non-staff visitor on a page without the release marker changes nothing', async () => {
+  const page = withCalendarItem(makePage({ staff: false }))
+  assert.equal(await createGate(page.win).run(), 'skipped:not-staff')
+  assert.equal(page.calendarItem.hidden, false)
 })

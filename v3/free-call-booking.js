@@ -179,7 +179,17 @@
         }
         if (!entry.inFlight) {
           const runAttempt = function () {
-            if (!previousRun) return entry.attempt.run()
+            if (!previousRun) {
+              /* A refusal thrown before the command starts (the booking
+                 notice recheck) must still reach the cleanup below. Thrown
+                 straight out of runBooking, it left state.active set and
+                 every later request on the page failed until a refresh. */
+              try {
+                return entry.attempt.run()
+              } catch (error) {
+                return Promise.reject(error)
+              }
+            }
             try {
               return previousRun(container, fingerprint, function () {
                 return { run: function () { return state.attempts.get(fingerprint).attempt.run() } }

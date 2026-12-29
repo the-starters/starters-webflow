@@ -44,8 +44,9 @@
  * clears without using it to mutate a TalkJS participant. Xano authorizes or
  * provisions the exact thread, and the browser selects only the returned id.
  * Without either deep-link parameter no conversation authorization request
- * runs; the inbox still mounts normally. A deep link resolves after the inbox
- * is mounted, so a failure leaves a working inbox.
+ * runs; the inbox still mounts normally. The linked conversation is selected
+ * before the mount when Xano answers in time, and after it otherwise. A failure
+ * leaves a working inbox either way. See createDeepLinkOpener for the reason.
  *
  * Clickable Identity: the 3.0 chat theme wraps the chat-header photo and name,
  * and the avatar beside a received message, in TalkJS ActionButtons carrying
@@ -63,6 +64,22 @@
  * round-trip is refused on Safari and iOS, and refused silently. See
  * createIdentityController for the full reasoning and for what happens on the
  * rare click that beats its own prefetch.
+ *
+ * Call request row (US-004, staging only): for a Starter (talent) member on
+ * the exact hosts the-starters-3-0.webflow.io, localhost or 127.0.0.1, this
+ * module loads v3/call-request-adapter.js and v3/messages-call-request.js from
+ * the same jsDelivr ref as itself, with its own query string (so a refresh
+ * value on the page tag refreshes them too), and installs the row after the
+ * mount. On every other host it requests neither file, and a Brand never gets
+ * the row. Any failure there leaves the inbox as it is. Wiring:
+ * docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action-row-and-time-picker
+ *
+ * Card buttons (US-006, staging only, behind the same host gate): for a
+ * Brand or a Starter it also loads v3/call-request-card-actions.js (and the
+ * adapter) and installs it after the mount with the member's role and the
+ * Schedule a call controller, so the card's Book this call and Decline
+ * buttons reach the adapter. On every other host nothing of this loads.
+ * Wiring: docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#brand-card-buttons
  */
 ;(function () {
   'use strict'
@@ -90,6 +107,14 @@
       return ''
     }
   })()
+  // This file's own URL, read while it executes, for the call request files.
+  const MESSAGES_SCRIPT_SRC = (function () {
+    try {
+      return (document.currentScript && document.currentScript.src) || ''
+    } catch {
+      return ''
+    }
+  })()
   const TALKJS_AUTH_HELPER_URL = PAGE_RELEASE_VERSION
     ? TALKJS_AUTH_HELPER_BASE_URL + '?v=' + encodeURIComponent(PAGE_RELEASE_VERSION)
     : TALKJS_AUTH_HELPER_BASE_URL
@@ -105,6 +130,13 @@
   const DEEP_LINK_PARAM = 'with'
   const CONVERSATION_PARAM = 'conversation'
   const MAX_CONVERSATION_ID_LENGTH = 1024
+  // How long the mount waits for Xano to authorize the linked conversation.
+  const DEEP_LINK_HEAD_START_MS = 2500
+  // After a slower answer: how long to wait for the mounted inbox to report its
+  // first conversation before switching it to the linked one.
+  const DEEP_LINK_INBOX_READY_MS = 5000
+  // How long TalkJS has to report an open conversation before it is asked once more.
+  const DEEP_LINK_REPORT_MS = 10000
   const HANDOFF_KEY = 'starters:hire-message-handoff'
   // Memberstack ids are `mem_` + an alphanumeric cuid, with an extra `sb_`
   // segment for Test Mode (sandbox) members. Anything else is a hand-edited or
@@ -995,38 +1027,337 @@
   }
 
   /**
-   * Ask Xano to authorize an existing thread or provision a two-person thread,
-   * then select only the returned id. Conversation and participant mutation is
-   * server-owned because TalkJS browser conversation synchronization is off.
+   * What the URL asks for: an existing conversation, a member, or null.
+   * `?conversation=` wins over `?with=`. A self-link would produce a degenerate
+   * conversation with one participant, so it counts as no link.
+   * @returns {{conversationId: string}|{counterpartId: string}|null}
    */
-  async function openDeepLinkConversation(inbox, myId, identity) {
+  function deepLinkIntent(myId) {
     const conversationId = deepLinkConversationId()
-    if (conversationId) {
-      const receipt = await window.StartersTalkJsSessionOwner.authorizeConversation({
-        clientOwner: 'messages-v3',
-        conversationId,
-      })
-      if (identity) identity.prefetch(receipt.counterpartId)
-      await inbox.select(receipt.conversationId)
-      return
-    }
+    if (conversationId) return { conversationId }
+    const counterpartId = deepLinkMemberId()
+    return counterpartId && counterpartId !== myId ? { counterpartId } : null
+  }
 
-    const otherId = deepLinkMemberId()
-    // A self-link would produce a degenerate conversation with one participant.
-    if (!otherId || otherId === myId) return
-
+  /**
+   * Ask Xano to authorize an existing thread or provision a two-person thread,
+   * and return only the id it answers with. Conversation and participant
+   * mutation is server-owned because TalkJS browser conversation
+   * synchronization is off.
+   */
+  async function authorizeDeepLink(intent, identity) {
     // Prime the Clickable Identity cache from the id we already hold, rather
     // than waiting for the selection event this call is about to cause. Cheap
     // (the controller de-duplicates) and it removes one race from the path a
     // member arriving from a /hire page is most likely to click.
-    if (identity) identity.prefetch(otherId)
+    if (intent.counterpartId) {
+      if (identity) identity.prefetch(intent.counterpartId)
+      consumeHandoff(intent.counterpartId)
+    }
+    const receipt = await window.StartersTalkJsSessionOwner.authorizeConversation(
+      Object.assign({ clientOwner: 'messages-v3' }, intent),
+    )
+    if (intent.conversationId && identity) identity.prefetch(receipt.counterpartId)
+    return receipt.conversationId
+  }
 
-    consumeHandoff(otherId)
-    const receipt = await window.StartersTalkJsSessionOwner.authorizeConversation({
-      clientOwner: 'messages-v3',
-      counterpartId: otherId,
+  // The promise's own outcome, or undefined once `ms` have passed.
+  function withinTime(promise, ms) {
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => resolve(undefined), ms)
+      promise.then(
+        (value) => {
+          window.clearTimeout(timer)
+          resolve(value)
+        },
+        (error) => {
+          window.clearTimeout(timer)
+          reject(error)
+        },
+      )
     })
-    await inbox.select(receipt.conversationId)
+  }
+
+  /**
+   * Opens the linked conversation. Authorization starts at once; call
+   * beforeMount() and then, once the inbox is mounted, afterMount().
+   *
+   * Why before the mount: TalkJS resolves `inbox.mount()` on the first line its
+   * frame runs, before the frame is connected to the page. A `select()` in that
+   * gap makes TalkJS throw the half-loaded frame away and load a new one. That
+   * costs time, takes the call request panel down with the old frame, and is the
+   * likely reason the inbox sometimes never reported which conversation was open,
+   * which leaves Schedule a call hidden. A `select()` before the mount only sets
+   * which conversation the one frame load opens.
+   *
+   * When Xano needs longer than DEEP_LINK_HEAD_START_MS, the inbox mounts as
+   * usual and switches after it has reported its first conversation: by then the
+   * frame is connected and switches in place.
+   *
+   * If TalkJS reports no open conversation at all, it is asked once more. Any
+   * report cancels that, so a conversation the member opened is never replaced.
+   */
+  function createDeepLinkOpener(inbox, intent, identity, isCurrent) {
+    const reports = typeof inbox.onConversationSelected === 'function'
+    const authorized = authorizeDeepLink(intent, identity)
+    // Both steps below await it; this only stops an early refusal from being
+    // reported as unhandled in between.
+    authorized.catch(() => {})
+
+    let selectedId = ''
+    let shownId = ''
+    let markReady = () => {}
+    let markReported = () => {}
+    const ready = new Promise((resolve) => {
+      markReady = resolve
+    })
+    let reported = Promise.resolve(true)
+
+    // Registered before the mount: a late listener misses the first report.
+    if (reports) {
+      inbox.onConversationSelected((event) => {
+        markReady(true)
+        const conversation = event && event.conversation
+        if (!conversation) return
+        shownId = conversation.id
+        markReported(true)
+      })
+    }
+
+    async function select(id) {
+      if (reports) {
+        reported = new Promise((resolve) => {
+          markReported = resolve
+        })
+      }
+      await inbox.select(id)
+      selectedId = id
+    }
+
+    return {
+      async beforeMount() {
+        const id = await withinTime(authorized, DEEP_LINK_HEAD_START_MS)
+        if (id && isCurrent()) await select(id)
+      },
+      async afterMount() {
+        if (!selectedId) {
+          const id = await authorized
+          if (reports) await withinTime(ready, DEEP_LINK_INBOX_READY_MS)
+          if (!isCurrent()) return
+          await select(id)
+        }
+        if (!reports || shownId === selectedId) return
+        if (await withinTime(reported, DEEP_LINK_REPORT_MS)) return
+        if (!isCurrent()) return
+        warn('TalkJS reported no open conversation; asking for the linked one once more')
+        await inbox.select(selectedId)
+      },
+    }
+  }
+
+  /* --------------------------- call request row ---------------------------- */
+
+  // Staging only (US-004). Exact hosts, compared after lower-casing: the team
+  // cuts releases from main often, so this must stay off thestarters.com by
+  // itself. STARTERS_DEBUG plays no part.
+  const CALL_REQUEST_HOSTS = ['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1']
+  const CALL_REQUEST_LOAD_TIMEOUT_MS = 15000
+  const JSDELIVR_MESSAGES_PATH = /^\/gh\/the-starters\/starters-webflow@[A-Za-z0-9._-]+\/v3\/messages\.js$/
+
+  /**
+   * The folder this file was served from, when the call request files may
+   * load from it: jsDelivr's starters-webflow v3/ folder at the same ref (on
+   * staging that is @main), or this page's own server on localhost. '' means
+   * load nothing.
+   * @returns {string}
+   */
+  function callRequestScriptBase(scriptSrc, pageHostname) {
+    const host = String(pageHostname || '').toLowerCase()
+    if (CALL_REQUEST_HOSTS.indexOf(host) === -1) return ''
+    let url
+    try {
+      url = new URL(String(scriptSrc || ''))
+    } catch {
+      return ''
+    }
+    const fromJsDelivr =
+      url.protocol === 'https:' &&
+      url.hostname === 'cdn.jsdelivr.net' &&
+      JSDELIVR_MESSAGES_PATH.test(url.pathname)
+    const fromLocalhost =
+      host !== 'the-starters-3-0.webflow.io' &&
+      url.hostname === host &&
+      /\/messages\.js$/.test(url.pathname)
+    if (!fromJsDelivr && !fromLocalhost) return ''
+    return url.origin + url.pathname.replace(/messages\.js$/, '')
+  }
+
+  // A query the call request files may carry: a leading `?` and then only
+  // letters, digits and `.`, `_`, `~`, `-`, `=`, `&`, at most 128 characters.
+  const CALL_REQUEST_QUERY = /^\?[A-Za-z0-9._~=&-]{1,127}$/
+
+  /**
+   * The query string of this file's own URL (for example `?v=1.59.732&s=...`),
+   * to put on the call request files so a cache-busting value on the page tag
+   * refreshes them too: browsers keep jsDelivr files for 7 days, and jsDelivr
+   * ignores the query for its own cache. Only called once callRequestScriptBase
+   * has allowed the load. '' (load without a query) when it is missing or
+   * outside CALL_REQUEST_QUERY.
+   * @returns {string}
+   */
+  function callRequestQuery(scriptSrc) {
+    let search = ''
+    try {
+      search = new URL(String(scriptSrc || '')).search
+    } catch {
+      return ''
+    }
+    return CALL_REQUEST_QUERY.test(search) ? search : ''
+  }
+
+  function loadCallRequestScript(base, file, query, ready) {
+    if (ready()) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script')
+      let settled = false
+      let timer = null
+      const finish = (error) => {
+        if (settled) return
+        settled = true
+        window.clearTimeout(timer)
+        if (error) reject(error)
+        else resolve()
+      }
+      timer = window.setTimeout(() => {
+        finish(new Error(file + ' did not load in time'))
+      }, CALL_REQUEST_LOAD_TIMEOUT_MS)
+      script.async = true
+      script.src = base + file + query
+      script.dataset.startersCallRequest = 'true'
+      script.onload = () => {
+        finish(ready() ? null : new Error(file + ' is invalid'))
+      }
+      script.onerror = () => {
+        finish(new Error(file + ' failed to load'))
+      }
+      document.head.appendChild(script)
+    })
+  }
+
+  /**
+   * Start downloading the call request files on a staging host, before
+   * TalkJS is ready: the adapter and the card buttons (US-006) for a Brand
+   * or a Starter, and the row (US-004) for a Starter only. Returns
+   * { role, row, cardActions } (the downloads), or null when nothing loads.
+   * The host is checked first, so on every other host nothing else runs, and
+   * it never throws: the inbox mount must not depend on it.
+   * @returns {{role: 'brand'|'starter', row: Promise|null, cardActions: Promise}|null}
+   */
+  function prepareCallRequest(member) {
+    let base = ''
+    let query = ''
+    let family = null
+    try {
+      base = callRequestScriptBase(
+        MESSAGES_SCRIPT_SRC,
+        window.location && window.location.hostname,
+      )
+      if (!base) return null
+      family = roleFamily(member)
+      if (family !== 'talent' && family !== 'brand') return null
+      query = callRequestQuery(MESSAGES_SCRIPT_SRC)
+    } catch {
+      return null
+    }
+    const adapter = loadCallRequestScript(base, 'call-request-adapter.js', query, () =>
+      Boolean(
+        window.StartersCallRequestAdapter &&
+          typeof window.StartersCallRequestAdapter.create === 'function',
+      ),
+    )
+    const row = family === 'talent'
+      ? Promise.all([
+        adapter,
+        loadCallRequestScript(base, 'messages-call-request.js', query, () =>
+          Boolean(
+            window.StartersMessagesCallRequest &&
+              typeof window.StartersMessagesCallRequest.install === 'function',
+          ),
+        ),
+      ])
+      : null
+    const cardActions = Promise.all([
+      adapter,
+      loadCallRequestScript(base, 'call-request-card-actions.js', query, () =>
+        Boolean(
+          window.StartersCallRequestCardActions &&
+            typeof window.StartersCallRequestCardActions.install === 'function',
+        ),
+      ),
+    ])
+    adapter.catch(() => {})
+    if (row) row.catch(() => {})
+    cardActions.catch(() => {})
+    return { role: family === 'talent' ? 'starter' : 'brand', row, cardActions }
+  }
+
+  /**
+   * For the row, record the latest conversation selection from before the
+   * mount (it may load after TalkJS selected one). Returns the function that
+   * installs the row (Starter) and the card buttons (Brand and Starter) once
+   * the inbox is mounted. Never throws and never rejects: a failure only
+   * warns on staging.
+   */
+  function watchCallRequest(prepared, inbox) {
+    if (!prepared) return function () {}
+    let latest = null
+    if (prepared.row) {
+      try {
+        if (typeof inbox.onConversationSelected === 'function') {
+          inbox.onConversationSelected((event) => {
+            latest = event
+          })
+        }
+      } catch (error) {}
+    }
+    return function startCallRequest(context) {
+      if (prepared.row) {
+        prepared.row
+          .then(() => {
+            if (!context.isCurrent()) return
+            window.StartersMessagesCallRequest.install(
+              Object.assign({ inbox, selection: () => latest }, context),
+            )
+          })
+          .catch((error) => {
+            warn('The call request row did not start', error)
+          })
+      }
+      // The Book this call and Decline buttons on the card. The adapter is
+      // created with this member's role, so a Starter's click on a card a
+      // Brand forged is refused.
+      prepared.cardActions
+        .then(() => {
+          if (!context.isCurrent()) return
+          window.StartersCallRequestCardActions.install({
+            inbox,
+            role: prepared.role,
+            container: context.container,
+            calls: context.calls || null,
+            isCurrent: context.isCurrent,
+          })
+        })
+        .catch((error) => {
+          warn('The call request card buttons did not start', error)
+        })
+    }
+  }
+
+  function warnDeepLink(error) {
+    console.warn(
+      '[messages-3.0] Unable to open the requested conversation',
+      error,
+    )
   }
 
   async function mountMessages() {
@@ -1045,6 +1376,7 @@
         return
       }
 
+      const callRequestLoad = prepareCallRequest(member)
       const Talk = await waitForTalkJs()
       const me = new Talk.User(talkUserFields(member))
       const sessionOwner = await waitForTalkJsSessionOwner()
@@ -1069,25 +1401,42 @@
       const calls = window.StartersMessagesCalls && window.StartersMessagesCalls.install({
         inbox, member, container, identity,
       })
+      const startCallRequest = watchCallRequest(callRequestLoad, inbox)
+
+      // A deep-link failure degrades to "your normal inbox" instead of taking
+      // the page down with it: it is logged, and the mount goes on.
+      const intent = deepLinkIntent(member.id)
+      let deepLink = intent && createDeepLinkOpener(
+        inbox, intent, identity, () => messagesGeneration === openingGeneration,
+      )
+      if (deepLink) {
+        try {
+          await deepLink.beforeMount()
+        } catch (error) {
+          deepLink = null
+          warnDeepLink(error)
+        }
+        if (messagesGeneration !== openingGeneration) return
+      }
+
       await inbox.mount(container)
       if (messagesGeneration !== openingGeneration) return
       clearTalkJsRecoveryReload()
+      startCallRequest({
+        session,
+        member,
+        container,
+        calls: calls || null,
+        isCurrent: () => messagesGeneration === openingGeneration,
+      })
 
       // Contact sharing reminder (v3/contact-reminder.js, loaded from Webflow Head code). Optional: no-op when absent.
       if (typeof window.attachContactReminder === 'function') {
         window.attachContactReminder(inbox, roleFamily(member) === 'talent' ? 'starter' : 'brand')
       }
 
-
-      // Deliberately after mount and deliberately not awaited: the inbox is already
-      // usable, so a deep-link failure degrades to "your normal inbox" instead of
-      // taking the page down with it.
-      openDeepLinkConversation(inbox, member.id, identity).catch((error) => {
-        console.warn(
-          '[messages-3.0] Unable to open the requested conversation',
-          error,
-        )
-      })
+      // Deliberately not awaited: the inbox is already usable.
+      if (deepLink) deepLink.afterMount().catch(warnDeepLink)
     } catch (error) {
       if (messagesGeneration !== openingGeneration) return
       throw error

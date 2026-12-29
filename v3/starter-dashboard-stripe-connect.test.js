@@ -5427,6 +5427,49 @@ test('a failed callback clears the Build Profile origin marker', async () => {
   }
 })
 
+// 2026-12-16: Safari's tracking protection gives this jsDelivr script an empty
+// query after the return from Stripe, so every attempt failed with "code is
+// missing". The page head saves the query from inline code.
+test('callback params use the query saved by the page head when Safari hides it', () => {
+  const previous = {
+    document: global.document,
+    history: global.history,
+    location: global.location,
+  }
+  const key = '__startersStripeCallbackSearch'
+  const base = 'https://www.thestarters.com/stripe-connect-callback'
+  const query = '?scope=read_write&code=code-123&state=opaque-state-1234567890'
+  const replaced = []
+  global.document = { title: 'Stripe callback' }
+  global.history = { replaceState: (...args) => replaced.push(args[2]) }
+  const read = (search, saved) => {
+    global.location = { href: base + search }
+    if (saved !== undefined) global[key] = saved
+    const result = api.callbackParams()
+    assert.equal(key in global, false, 'the saved query is used once')
+    return result
+  }
+  const expected = { code: 'code-123', state: 'opaque-state-1234567890', error: '' }
+  try {
+    assert.deepEqual(read('', query), expected, 'hidden URL, saved query')
+    assert.deepEqual(read(query, query), expected, 'visible URL, saved query')
+    assert.deepEqual(read(query), expected, 'page head line not installed')
+    assert.deepEqual(read(query, ''), expected, 'empty saved query')
+    assert.deepEqual(read('', '?error=access_denied'), {
+      code: '',
+      state: '',
+      error: 'access_denied',
+    })
+    assert.deepEqual(read(''), { code: '', state: '', error: '' })
+    for (const url of replaced) assert.doesNotMatch(url, /code=|state=|error=/)
+  } finally {
+    delete global[key]
+    global.document = previous.document
+    global.history = previous.history
+    global.location = previous.location
+  }
+})
+
 test('callback refuses an invalid opaque state without exchanging', async () => {
   const previous = {
     console: global.console,
@@ -7651,4 +7694,221 @@ test('callback tells the Build Profile tab about an owner conflict, and only the
     await run({ exchange: { connected: true, mode: 'completed', charges_enabled: false }, origin: '/build-profile/consult-test' }),
     [{ memberId: 'mem-live', type: 'connected' }],
   )
+})
+
+async function runCallbackWithExchangeResult(origin, exchangeResult, effects) {
+  const previous = {
+    close: global.close,
+    setTimeout: global.setTimeout,
+    BroadcastChannel: global.BroadcastChannel,
+    document: global.document,
+    fetch: global.fetch,
+    history: global.history,
+    location: global.location,
+    memberstack: global.$memberstackDom,
+  }
+  const { root } = stripeRoot()
+  const assigned = []
+  global.BroadcastChannel = class {
+    postMessage() {}
+
+    close() {}
+  }
+  global.document = {
+    title: 'Stripe callback',
+    querySelectorAll: () => [root],
+  }
+  global.history = { replaceState() {} }
+  if (effects) {
+    global.close = () => effects.closes.push(assigned.length)
+    global.setTimeout = (run, delay) => {
+      effects.delays.push(delay)
+      run()
+    }
+  }
+  global.location = {
+    href:
+      origin +
+      '/stripe-connect-callback?code=code-123&state=opaque-state-1234567890',
+    origin,
+    assign: (url) => assigned.push(url),
+  }
+  global.$memberstackDom = {
+    getCurrentMember: async () => ({ data: { id: 'mem-live' } }),
+    getMemberCookie: async () => 'ms-cookie',
+    onAuthChange: () => ({ unsubscribe() {} }),
+  }
+  global.fetch = async (url) => {
+    if (String(url).includes('/auth/trade-token/v3')) {
+      return response({ authToken: 'xano-token' })
+    }
+    return response(exchangeResult)
+  }
+  try {
+    api.__resetXanoToken()
+    await api.mountCallback()
+    return assigned
+  } finally {
+    global.close = previous.close
+    global.setTimeout = previous.setTimeout
+    global.BroadcastChannel = previous.BroadcastChannel
+    global.document = previous.document
+    global.fetch = previous.fetch
+    global.history = previous.history
+    global.location = previous.location
+    global.$memberstackDom = previous.memberstack
+  }
+}
+
+const APP_DASHBOARD = 'https://app.thestarters.com/starter-dashboard'
+
+test('callback sends a Starter back to the React app when the exchange returns its return address', async () => {
+  assert.deepEqual(api.APP_RETURN_URLS, [
+    APP_DASHBOARD,
+    'https://app.thestarters.com/build-profile/consult',
+    'https://app.thestarters.com/build-profile/full-profile',
+    'https://app.thestarters.com/starter-edit-profile',
+  ])
+  for (const origin of ['https://www.thestarters.com', 'https://thestarters.com']) {
+    assert.deepEqual(
+      await runCallbackWithExchangeResult(origin, {
+        connected: true,
+        mode: 'completed',
+        return_url: APP_DASHBOARD,
+      }),
+      [APP_DASHBOARD + '?stripe_connect=connected'],
+    )
+  }
+})
+
+test('callback sends a refused Connect return back to the React app with the refused marker', async () => {
+  assert.deepEqual(
+    await runCallbackWithExchangeResult('https://www.thestarters.com', {
+      connected: false,
+      mode: 'reconciliation_required',
+      reason: 'account_owner_conflict',
+      return_url: APP_DASHBOARD,
+    }),
+    [APP_DASHBOARD + '?stripe_connect=reconciliation_required'],
+  )
+})
+
+test('callback stays on the Webflow dashboard for any other return address', async () => {
+  const webflow = 'https://www.thestarters.com/starter-dashboard?stripe_connect=connected'
+  const others = [
+    undefined,
+    '',
+    null,
+    42,
+    'https://www.thestarters.com/starter-dashboard',
+    'https://app.thestarters.com/starter-dashboard/',
+    'https://app.thestarters.com/starter-dashboard?next=https://evil.example',
+    'https://app.thestarters.com/brand-dashboard',
+    'https://app.thestarters.com.evil.example/starter-dashboard',
+    'http://app.thestarters.com/starter-dashboard',
+    'javascript:alert(1)',
+  ]
+  for (const return_url of others) {
+    assert.deepEqual(
+      await runCallbackWithExchangeResult('https://www.thestarters.com', {
+        connected: true,
+        mode: 'completed',
+        return_url,
+      }),
+      [webflow],
+      String(return_url),
+    )
+  }
+})
+
+test('the staging callback page never sends anyone to the React app', async () => {
+  assert.deepEqual(
+    await runCallbackWithExchangeResult('https://the-starters-3-0.webflow.io', {
+      connected: true,
+      mode: 'completed',
+      return_url: APP_DASHBOARD,
+    }),
+    ['https://the-starters-3-0.webflow.io/starter-dashboard?stripe_connect=connected'],
+  )
+  assert.equal(api.resolveAppReturnUrl(null, 'https://www.thestarters.com'), '')
+  assert.equal(
+    api.resolveAppReturnUrl({ return_url: APP_DASHBOARD }, 'https://evil.example'),
+    '',
+  )
+})
+
+test('callback closes its tab for an app page that opened Stripe in a new tab, then goes there if the tab stays open', async () => {
+  for (const return_url of [
+    'https://app.thestarters.com/build-profile/consult',
+    'https://app.thestarters.com/build-profile/full-profile',
+    'https://app.thestarters.com/starter-edit-profile',
+  ]) {
+    const effects = { closes: [], delays: [] }
+    assert.deepEqual(
+      await runCallbackWithExchangeResult(
+        'https://www.thestarters.com',
+        { connected: true, mode: 'completed', return_url },
+        effects,
+      ),
+      [return_url + '?stripe_connect=connected'],
+      return_url,
+    )
+    assert.deepEqual(effects.closes, [0], 'the tab closes before any navigation')
+    assert.deepEqual(effects.delays, [500])
+  }
+})
+
+test('callback keeps its tab and goes to the app page at once when a new-tab Connect is refused', async () => {
+  for (const return_url of [
+    'https://app.thestarters.com/build-profile/consult',
+    'https://app.thestarters.com/build-profile/full-profile',
+    'https://app.thestarters.com/starter-edit-profile',
+  ]) {
+    const effects = { closes: [], delays: [] }
+    assert.deepEqual(
+      await runCallbackWithExchangeResult(
+        'https://www.thestarters.com',
+        {
+          connected: false,
+          mode: 'reconciliation_required',
+          reason: 'account_owner_conflict',
+          return_url,
+        },
+        effects,
+      ),
+      [return_url + '?stripe_connect=reconciliation_required'],
+      return_url,
+    )
+    assert.deepEqual(effects.closes, [], return_url)
+    assert.deepEqual(effects.delays, [], return_url)
+  }
+})
+
+test('callback keeps its tab for the app dashboard and for a look-alike of an app page', async () => {
+  const effects = { closes: [], delays: [] }
+  assert.deepEqual(
+    await runCallbackWithExchangeResult(
+      'https://www.thestarters.com',
+      { connected: true, mode: 'completed', return_url: APP_DASHBOARD },
+      effects,
+    ),
+    [APP_DASHBOARD + '?stripe_connect=connected'],
+  )
+  for (const return_url of [
+    'https://app.thestarters.com/build-profile/select-profile',
+    'https://app.thestarters.com/starter-edit-profile#calls',
+    'https://app.thestarters.com/build-profile/consult/',
+  ]) {
+    assert.deepEqual(
+      await runCallbackWithExchangeResult(
+        'https://www.thestarters.com',
+        { connected: true, mode: 'completed', return_url },
+        effects,
+      ),
+      ['https://www.thestarters.com/starter-dashboard?stripe_connect=connected'],
+      return_url,
+    )
+  }
+  assert.deepEqual(effects.closes, [])
+  assert.deepEqual(effects.delays, [])
 })

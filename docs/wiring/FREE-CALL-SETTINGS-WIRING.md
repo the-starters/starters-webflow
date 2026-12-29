@@ -18,6 +18,10 @@ payload.
   `starter/free-call-settings/upsert/v3` refuses it too.
   Xano returns it as `public_description` and projects the same value to the public Webflow profile
   and Algolia record.
+- An empty `description` on a create (`config_id` empty, `expected_revision` 0) or on the
+  revision-1 placeholder activation (`sync_status` null or empty) keeps the stored description;
+  both browser callers accept that readback and show the kept text. An empty `description` on a
+  ready service clears it, and the readback must then match exactly.
 - Initial and terminal UI state always comes from
   `GET starter/free-call-settings/get/v3`. With no active service, an unconsumed
   Build Profile receipt can prefill the form controls without becoming
@@ -35,6 +39,11 @@ through `starter/free-call-settings/upsert/v3` with the receipt description. If
 there is no Build Profile receipt, the same placeholder stays pending: the card
 shows Off, `data-free-call-enabled="false"`, and the member must select Update
 to make free calls live.
+
+When the Free switch is on, Build Profile step 6 normally activates the Free
+service server-side first, through `onboarding/calendar/ensure-default/v3`
+(#12047; see the Next row in
+[ONBOARDING-CALENDAR-WIRING.md](ONBOARDING-CALENDAR-WIRING.md)).
 
 If an active canonical Free service already exists, the controller consumes any
 leftover Build Profile receipt without overlaying or writing it. Later changes

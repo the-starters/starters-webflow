@@ -1082,7 +1082,12 @@
       if (!saved || !validateService(saved)) {
         throw new Error('Free-call settings did not match canonical 30-minute/$0 readback')
       }
-      if (String(canonical.public_description || '') !== description) {
+      // ep 5674 (2026-12-04) keeps the stored description when a create or the
+      // revision-1 placeholder activation sends none. render() below shows it.
+      const keptDescription = description === '' &&
+        String(canonical.public_description || '') !== '' &&
+        (!service || serviceAwaitingActivation(service))
+      if (!keptDescription && String(canonical.public_description || '') !== description) {
         throw new Error('Free-call description did not match canonical readback')
       }
       await consumePendingBuildIntentBestEffort(memberId)

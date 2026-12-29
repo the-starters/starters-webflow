@@ -150,6 +150,14 @@ Google-click "login with your email" message. It hides Memberstack's
 classifiers, and adds a `[data-starters-login-error-copy]` alert with a real
 `/forgot-password` link. The banner stays visible until the next form submit or
 `[data-ms-auth-provider]` click. Other messages are not changed.
+When the Google-click message appears, focus moves once to the empty email field,
+or to the password field if the email is filled, unless a form field already has
+focus.
+
+Below each `[data-ms-auth-provider="google"]` button inside a
+`[data-ms-form="login"]` form, the router inserts a
+`[data-starters-google-login-hint]` line and links it with `aria-describedby`.
+It skips a button that already has `aria-describedby`.
 
 The V3 protected-route guard sends logged-out visitors to
 `/login?next=<encoded current path and query>`. For an exact Calls notification
@@ -2744,9 +2752,10 @@ still reads the Starter's posted availability.
 A confirmed-call proposal posts `booking/reschedule/propose/v3` with a required
 reason, the selected slot's unchanged timestamps, the selected IANA timezone,
 and a durable `dashboard-reschedule-propose:` key. A Starter's confirmed-call picker
-offers the same step-aligned starts as a pending offer (below), from more than
-8 hours out for a Free call or more than 48 hours 15 minutes out for a Paid
-call, excluding the current booking time. Counterpart response controls,
+offers the same step-aligned starts as a pending offer (below), from the next
+30-minute step after now for a Free call (same-day moves allowed; a start that
+has passed by confirm is refused) or more than 48 hours 15 minutes out for a
+Paid call, excluding the current booking time. Counterpart response controls,
 endpoints, and receipt behavior are owned by the
 [dashboard booking action contract](#dashboard-booking-action-contract).
 A pending-offer proposal or counter posts the same endpoint and fields with a
@@ -3435,7 +3444,11 @@ Webflow markup contract:
 
 - The first-time and saved-schedule controls use `[init-availability]` and
   `[update-availability]`, respectively.
-- The Dashboard Calendar action row uses `[calendar-connection-action]` and its
+- The Dashboard Calendar action row that links to Edit Profile › Calls is shown
+  and hidden by `v3/starter-setup-gate.js`; see
+  [Setup gate frontend](SETUP-GATE-WIRING.md).
+  The rest of this item covers the older row that this initializer matches.
+  That row uses `[calendar-connection-action]` and its
   clickable component can carry the legacy
   `data-modal-trigger="set-availability"`. When the page contains the canonical
   `[data-availability-element="section"]`, the initializer removes that modal
@@ -3962,6 +3975,9 @@ state is also discarded. Intent cleanup removes both storage copies. Provider
 access tokens are never stored in the browser, and the returned `email` and
 `provider` are neither retained nor trusted.
 
+With Safari tracking protection on, this return needs one inline line in the page head:
+[Google return in Safari](../docs/wiring/ONBOARDING-CALENDAR-WIRING.md#google-return-in-safari).
+
 Nylas-standard OAuth failures (`error`, `error_description`, `error_uri`, or
 `error_code`) are captured without retaining their provider text and stripped
 from the visible URL. They never reach `grants/add/v3`. The modal writer routes
@@ -4212,8 +4228,9 @@ without replacing that participant identity. Cards preserve the proxy's
 last-activity order and are capped at the three newest conversations. Each
 rendered card opens
 `/messages?conversation=<TalkJS conversation id>` in a new tab;
-`messages.js` selects that existing conversation after mounting the inbox
-without creating or mutating a conversation. The
+`messages.js` selects that existing conversation before mounting the inbox (or
+after it, when Xano needs more than 2.5 s to authorize it) without creating or
+mutating a conversation. The
 `/messages?with=<memberstack id>` flow asks Xano to authorize or provision that
 exact two-person thread and then selects only the returned conversation id; a
 foreign or altered receipt is rejected.
@@ -4351,6 +4368,17 @@ Load it on `/starter-dashboard` and `/stripe-connect-callback`:
 ```html
 <script defer src="https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/starter-dashboard-stripe-connect.js"></script>
 ```
+
+On `/stripe-connect-callback` only, put this inline line before the script:
+
+```html
+<script>window.__startersStripeCallbackSearch = location.search</script>
+```
+
+Safari's tracking protection (Private Browsing, or the opt-in setting for all
+browsing) hides the query string from scripts on another domain after the
+return from Stripe. Inline page code can still read it. The controller uses the
+saved query once, deletes it, and falls back to the URL when it is absent.
 
 Wire a root on each page with `data-stripe-connect-element="root"`. Within the
 root, use these values:
@@ -4524,12 +4552,24 @@ reason and a Build Profile origin marker (below) also posts
 callback tab then redirects to the matching
 `/starter-dashboard?stripe_connect=<mode>` URL, where the dashboard re-reads
 canonical status. The callback never reflects the reason into the URL.
-The one exception is a start from Build Profile: `v3/onboarding-v2-stripe.js`
+Two cases change that destination. First, when the `oauth_exchange/v3` result
+has a `return_url` that is exactly one of four React app addresses
+(`https://app.thestarters.com/starter-dashboard`, `/build-profile/consult`,
+`/build-profile/full-profile`, `/starter-edit-profile`) and the callback page is on
+`https://thestarters.com` or `https://www.thestarters.com`, the callback redirects to
+that address with the same `stripe_connect=<mode>` query. For the three addresses
+other than the dashboard, the app opened Stripe in a new tab, so when the mode is
+`completed` the callback calls `window.close()` first and assigns the address after
+500 ms in case the tab stays open. For any other mode the tab stays open and is
+assigned the address at once, so the app page can show the refusal. This takes
+priority over the Build Profile case. Any other `return_url` value is ignored, and
+callbacks on other origins (including staging) never redirect to the app.
+Second, a start from Build Profile: `v3/onboarding-v2-stripe.js`
 writes a 30-minute `localStorage` marker `starters:stripe-connect-origin:v1`
 (`{path, exp}`) there, and every other start (dashboard, setup dialog,
 onboarding, Edit Profile v2) and every failed exchange removes it. A callback that gets an
 exchange result reads and removes the marker; when it is unexpired and its path is one
-of the four `/build-profile/*` paths, the callback calls `window.close()` so the
+of the four `/build-profile/*` paths, and no app return applies, the callback calls `window.close()` so the
 Starter is back on the still-open Build Profile tab, and after 500 ms assigns
 that Build Profile path with the same `stripe_connect=<mode>` query in case the
 browser keeps the tab open.
@@ -5340,7 +5380,12 @@ node --test v3/starter-review-form.test.js
 ### Messages call entry
 
 Load `v3/messages-calls.js` immediately before `v3/messages.js`, both deferred
-from the repository's jsDelivr `@latest/v3/` path in the Messages page head.
+from the repository's jsDelivr `v3/` path in the Messages page head. Since
+2026-12-15 a small inline switch there picks the ref by host: `@main` on
+`*.webflow.io` and `@latest` on thestarters.com, so a merge to `main` reaches
+staging after a jsDelivr `@main` purge, without a release. The switch, the
+purge and the rollback copy are in the
+[Messages call request wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#how-staging-loads-messages).
 Preserve the existing redirects and mobile styles.
 The adapter binds the native `[booking-button-wrapper]` and its authored button,
 then removes the unconditional chooser trigger. Keep the page-head fail-closed
@@ -5374,6 +5419,134 @@ Install [`messages-payment-dialog.html`](messages-payment-dialog.html) in the
 empty Messages footer for Brands that need the Hire payment-method dialog.
 Native dialog guest fields are optional; the shared booking details step supplies
 generated guest entry when no authored guest tree is present.
+
+The Starter's call request row is the other call entry on this page, staging
+only: `v3/messages.js` itself loads `call-request-adapter.js` and
+`messages-call-request.js` for Starters on the staging site, from its own
+jsDelivr ref. Nothing changes in the page head; see
+[Messages call request row](#messages-call-request-row). On the same gate it
+loads `call-request-card-actions.js` for Brands and Starters, and the card's
+Book this call falls back to this chooser; see
+[Messages call request card buttons](#messages-call-request-card-buttons).
+
+### Messages call request row
+
+`messages-call-request.js` is the Starter's "Send call request" row above the
+message box (US-004). It reads the chat for the time the two people agreed
+on through the Xano read-time endpoint, shows it as a suggestion, and sends
+it through the [call request adapter](#call-request-adapter) from a picker.
+
+- **Staging only.** `v3/messages.js` loads it, with the adapter, only for a
+  Starter (`talent` plan family) on the exact hosts
+  `the-starters-3-0.webflow.io`, `localhost` or `127.0.0.1`, from the folder
+  `messages.js` was served from (`document.currentScript.src`; staging serves
+  `@main`). Brands and every other host, thestarters.com included, request
+  neither file, and `STARTERS_DEBUG` cannot change that. Any load or install
+  failure leaves the inbox as it was.
+- **Row.** A TalkJS HTML panel (a self-contained `data:` page, which TalkJS
+  accepts); if it has not said ready within 8 seconds, the same row is drawn
+  over the chat. Jerico's Figma states: "Agreed on a time?" with Send call
+  request, the spotted time (with dismiss), Request sent with Change and
+  Cancel, or a booked call. The picker and the once-per-member first-time
+  tip follow the same Figma file; the icons are in `assets/call-request-row/`.
+- **Reading the time.** read-time runs only when a new chat message mentions
+  a day or time, or for the 3 messages after a found time. A failed read, or
+  a "did not read" code such as `cap_reached`, falls back to the staging
+  test's text match.
+- **Data.** Call types come from the Starter's own Free and Paid Call
+  settings (`readiness.bookable`). No source holds a Brand's timezone, so the
+  row uses the timezone read-time names, else the Starter's.
+
+Everything else (states, the gate, the fallback, data sources, the staging
+check `--local-code --call-request-row`, and the owner-gated send check) is in
+the [wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action-row-and-time-picker).
+
+```sh
+node --test v3/messages-call-request.test.js v3/messages.test.js
+```
+
+### Messages call request card buttons
+
+`call-request-card-actions.js` handles the Book this call and Decline buttons
+the `the-starters-3-0` theme draws on an open call request card (US-006), and
+Join on a confirmed one.
+On staging they work through JP's booking backend (the adapter's server mode)
+since 2026-12-29.
+
+- **Staging only.** `v3/messages.js` loads it, after the
+  [call request adapter](#call-request-adapter), for Brands and Starters on
+  the same exact-host gate as the row (`the-starters-3-0.webflow.io`,
+  `localhost`, `127.0.0.1`). thestarters.com and every other host request
+  neither file and get no new listener or global; `STARTERS_DEBUG` cannot
+  change that.
+- **Role.** The adapter is made with the viewer's role. A Starter's click
+  (on a card forged by a Brand) gets `not_allowed` and nothing shows.
+- **Book this call** raises `starters:call-request-book` with the card's
+  `requestId`, start time and call types. A listener that calls
+  `preventDefault()` takes the booking over; otherwise the
+  [Schedule a call chooser](#messages-call-entry) opens as it does today,
+  without the card's time (it picks slots itself). In server mode it asks
+  JP's `check` first and opens for the card's exact time only.
+- **Decline** asks first, then calls `adapter.decline`, which raises
+  `starters:call-request-decline`. In client mode it writes nothing and
+  shows "This goes live when the booking backend is connected."
+- **Join** (both people) opens the call in a new tab, from 10 minutes before
+  the start. It asks JP's `check` and opens the `https` link that answers,
+  never the link on the card, because anyone in the chat can forge a card.
+  In client mode it shows the same "goes live" note as Decline.
+- **Not open.** A card whose status is not open, or whose `closesUtc` has
+  passed, shows "This call request is no longer open." and nothing else.
+
+States, live-safety tests, the chooser's differences from Figma and the
+staging check `--card-buttons` are in the
+[wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#brand-card-buttons).
+
+```sh
+node --test v3/call-request-card-actions.test.js v3/messages.test.js
+```
+
+### Call request adapter
+
+`call-request-adapter.js` is the one place the Messages call request front end
+writes through: the Starter sends, changes or cancels a call request, and the
+Brand books or declines one from the card. `CALL_REQUEST_MODE` at the top of
+the file is the only switch. `'server'` (staging since 2026-12-29) calls JP's
+endpoints, `check` and the timezone save included. `'client'` (before that,
+and the way back) posts an open card as the Starter through the page's TalkJS
+session, on the staging site and localhost only, and writes nothing else. Book
+and decline raise the cancelable window events
+`starters:call-request-book` and `starters:call-request-decline`, so JP's
+booking flow can take over. When no listener takes a booking, `book()`
+answers `handled: false`, so the card's Book this call can fall back to the
+Schedule a call chooser above. The card's custom data, the endpoints,
+the error reasons and the events are defined in the
+[hand-off contract](../docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md).
+`/messages` loads it on the staging site for Starters with the
+[call request row](#messages-call-request-row) and for Brands with the
+[card buttons](#messages-call-request-card-buttons); status and the live send
+check are in the
+[wiring guide](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#hand-off-contract-and-adapter).
+It also holds the call request PostHog events both of those send (US-007,
+not part of JP's contract): `trackAction` sends one of six `call_request_*`
+events through `utils/posthog-track.js`, with the properties rebuilt from an
+allowlist (`role`, `call_types`, `status`, `source`, `hours_until_call`), on
+the staging site and localhost only, and never throws. See
+[PostHog events](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#posthog-events).
+
+```sh
+node --test v3/call-request-adapter.test.js
+```
+
+### Call request AI time reading
+
+The Starter row reads the call time the two people agreed on from the Xano
+endpoint `talkjs/call-request/read-time/v3` (US-003), so no AI key is in the
+browser. The request, the `agreed` / `proposed` / `none` answer, the reason
+codes and the errors are in the
+[AI contract](call-request-ai-contract.md). The Xano side, its lock, cache,
+daily cap and kill switch are in the
+[Xano guide](../docs/wiring/MESSAGES-CALL-REQUEST-XANO.md). Staging only; the
+[call request row](#messages-call-request-row) calls it.
 
 ### CS-17 backend release prerequisite
 

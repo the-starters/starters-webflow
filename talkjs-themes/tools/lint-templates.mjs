@@ -24,6 +24,30 @@ import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_THEMES_DIR } from './lib.mjs';
 
+// The second rule: the `date` filter's format may only use directives seen to
+// work on TalkJS. TalkJS prints a directive it does not know as written, with
+// no error, so "Thu, %-e Dec" reached the test app (US-005, 2026-12-18: the
+// no-padding flag in %-e and %-l is not supported). %Y %m %d %H %M are in
+// TalkJS's own date example; %a %b %M %p rendered on the test app. Add a
+// directive here only after it has rendered on the test app.
+export const DATE_DIRECTIVES = Object.freeze(['a', 'b', 'd', 'H', 'M', 'm', 'p', 'Y', '%']);
+
+function dateFormatProblems(source) {
+  const problems = [];
+  const re = /\|\s*date:\s*(['"])(.*?)\1/g;
+  let m;
+  while ((m = re.exec(source))) {
+    const format = m[2];
+    const directive = /%(.)/g;
+    let d;
+    while ((d = directive.exec(format))) {
+      if (DATE_DIRECTIVES.includes(d[1])) continue;
+      problems.push({ at: m.index, text: `%${d[1]}${d[1] === '-' ? format.charAt(d.index + 2) : ''}` });
+    }
+  }
+  return problems;
+}
+
 function commentRanges(source) {
   const ranges = [];
   const push = (re) => {
@@ -64,6 +88,13 @@ export function lintThemes(dir, names) {
           );
         }
       }
+      for (const { at, text } of dateFormatProblems(source)) {
+        const line = source.slice(0, at).split('\n').length;
+        problems.push(
+          `${theme}/${file}:${line}  ${JSON.stringify(text)} — a date directive not known to work on TalkJS; ` +
+            `TalkJS prints it as written (allowed: ${DATE_DIRECTIVES.filter((x) => x !== '%').map((x) => `%${x}`).join(' ')})`
+        );
+      }
     }
   }
   return problems;
@@ -78,5 +109,5 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     problems.forEach((p) => console.error('  ' + p));
     process.exit(1);
   }
-  console.log(`template lint: no tags inside comments (${dir})`);
+  console.log(`template lint: no tags inside comments, only known date directives (${dir})`);
 }

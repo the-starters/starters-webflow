@@ -112,7 +112,7 @@ class FakeElement {
   }
 }
 
-function build(pathname = '/starter-edit-profile-test', context = 'edit') {
+function build(pathname = '/starter-edit-profile-test', context = 'edit', authoredZone = '') {
   const el = (tag, attrs, children) => new FakeElement(tag, attrs, children)
   const select = (kind, value) => el('select', { 'data-calls-step-input': kind, value })
   const row = (start, end) => el('div', { 'data-calls-step-element': 'window' }, [
@@ -129,7 +129,9 @@ function build(pathname = '/starter-edit-profile-test', context = 'edit') {
     el('div', { 'data-calls-step-element': 'extra-days' }),
     windows, addButton, error,
     el('div', { 'data-calls-step-element': 'extra', hidden: '' }, [select('extra-start', ''), select('extra-end', '')]),
-    select('timezone', ''),
+    authoredZone
+      ? el('select', { 'data-calls-step-input': 'timezone', value: authoredZone }, [el('option', { value: authoredZone })])
+      : select('timezone', ''),
     el('span', { 'data-calls-step-output': 'timezone-now' }),
     el('div', { 'data-call-settings-service': 'paid' }, [title]),
   ])
@@ -345,7 +347,7 @@ test('Build Profile Next checks hours first, then the paid price, then Stripe', 
   assert.equal(pressNext(page).blocked, false)
   page.api.setStatus({ stripe: 'disconnected' })
   page.priceInput.value = 'abc'
-  assert.equal(pressNext(page).message, 'Add a price for the consulting call.')
+  assert.equal(pressNext(page).message, 'Use numbers only for the price (for example 100).')
   page.root.querySelector('[data-day="1"]').setAttribute('aria-pressed', 'false')
   assert.equal(pressNext(page).message, 'Pick at least one day.')
 })
@@ -467,6 +469,9 @@ function editPage(pathname = '/starter-edit-profile-test', context = 'edit', vie
   const price = el('input', { 'data-call-settings-input': 'price' })
   const free = service('free', [description])
   const paid = service('paid', [title, price])
+  // Authored hidden on Edit Profile (live page 2026-12-29).
+  const requiredTag = paid.row.appendChild(el('div', { 'data-calls-step-element': 'required-tag' }))
+  requiredTag.hidden = true
   const day = (n) => el('button', { 'data-day': String(n), 'aria-pressed': n === 1 ? 'true' : 'false' })
   const windows = el('div', { 'data-calls-step-element': 'windows' }, [el('div', { 'data-calls-step-element': 'window' }, [
     select('window-start', '9:00 AM'), select('window-end', '6:00 PM'), el('button', { 'data-calls-step-action': 'remove-window' }),
@@ -483,7 +488,7 @@ function editPage(pathname = '/starter-edit-profile-test', context = 'edit', vie
   ])
   root.ownerDocument = { defaultView: { location: { pathname }, ...viewExtras }, createElement: (tag) => el(tag) }
   extra.hidden = true
-  return { root, free, paid, description, title, price, windows, extra, timezone, api: mount(root) }
+  return { root, free, paid, description, title, price, requiredTag, windows, extra, timezone, api: mount(root) }
 }
 
 test('to12h turns saved 24 h times into editor times and passes editor times through', () => {
@@ -503,7 +508,7 @@ test('load fills timezone, days, every window, extra days and both call rows, th
     timezone: 'Asia/Manila',
     days: [1, 3, 5],
     windows: [{ start: '09:00', end: '12:00' }, { start: '13:00', end: '17:30' }],
-    extra: { days: [6], start: '10:00', end: '14:00' },
+    extras: [{ days: [6], start: '10:00', end: '14:00' }],
     free: { enabled: true, description: 'Intro chat' },
     paid: { enabled: true, title: 'Strategy call', price: 150 },
   })
@@ -511,7 +516,7 @@ test('load fills timezone, days, every window, extra days and both call rows, th
     timezone: 'Asia/Manila',
     days: [1, 3, 5],
     windows: [{ start: '9:00 AM', end: '12:00 PM' }, { start: '1:00 PM', end: '5:30 PM' }],
-    extra: { days: [6], start: '10:00 AM', end: '2:00 PM' },
+    extras: [{ days: [6], start: '10:00 AM', end: '2:00 PM' }],
   })
   assert.equal(page.api.validate(), '')
   assert.equal(page.free.toggle.checked, true)
@@ -533,7 +538,7 @@ test('load keeps authored hours when the state has none and hides extra hours wh
   assert.deepEqual(page.api.read().windows, [{ start: '9:00 AM', end: '6:00 PM' }])
   assert.deepEqual(page.api.read().days, [1])
   assert.equal(page.extra.hidden, true)
-  assert.equal(page.api.read().extra, null)
+  assert.deepEqual(page.api.read().extras, [])
   assert.equal(page.free.panel.hidden, true)
   assert.equal(page.paid.panel.hidden, true)
   assert.equal(page.api.offerIntroCall(), false)
@@ -566,7 +571,7 @@ test('Build Profile Consult without a paid switch sends paid-consulting-calls=ye
     page.priceInput.value = ''
     assert.equal(pressNext(page).message, 'Add a price for the consulting call.', path)
     page.priceInput.value = '0'
-    assert.equal(pressNext(page).message, 'Add a price for the consulting call.', path)
+    assert.equal(pressNext(page).message, 'Use a price from $1 to $1,000.', path)
     page.priceInput.value = '150'
     assert.equal(pressNext(page).blocked, false, path)
   }
@@ -724,4 +729,470 @@ test('the Stripe refusal is not shown on Edit Profile, where Stripe stays on the
   const page = editPage()
   page.api.setStatus({ stripeReason: 'account_owner_conflict' })
   assert.equal(page.root.querySelectorAll('p').some((node) => node.getAttribute('role') === 'alert'), false)
+})
+
+// Kaeser 2026-12-01: all 7 days in the main hours leave nothing for Additional days.
+function allDaysPage() {
+  const page = build()
+  const days = page.root.querySelector('[data-calls-step-element="days"]')
+  for (const n of [0, 3, 4, 5, 6]) days.appendChild(new FakeElement('button', { 'data-day': String(n), 'aria-pressed': 'false' }))
+  const addExtra = new FakeElement('button', { 'data-calls-step-action': 'add-extra' })
+  page.root.appendChild(addExtra)
+  const note = () => page.root.querySelector('[data-calls-step-output="extra-note"]')
+  const extra = () => page.root.querySelector('[data-calls-step-element="extra"]')
+  return { ...page, addExtra, note, extra }
+}
+
+test('with all 7 days the visible Additional days button looks disabled, not only its display:contents wrapper (2026-12-02)', () => {
+  const page = build()
+  const days = page.root.querySelector('[data-calls-step-element="days"]')
+  for (const n of [0, 3, 4, 5, 6]) days.appendChild(new FakeElement('button', { 'data-day': String(n), 'aria-pressed': 'false' }))
+  const native = new FakeElement('button', {})
+  const look = new FakeElement('div', { 'data-button-style': 'secondary' }, [new FakeElement('div', {}, [native])])
+  const control = new FakeElement('div', { 'data-calls-step-action': 'add-extra' }, [look])
+  page.root.appendChild(control)
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  assert.equal(look.style.opacity, '0.5')
+  assert.equal(look.style.cursor, 'not-allowed')
+  assert.equal(native.disabled, true)
+  page.api.load({ days: [0, 1, 2, 3, 4, 5] })
+  assert.equal(look.style.opacity, '')
+  assert.equal(native.disabled, false)
+})
+
+test('with fewer than 7 days the all-days note is hidden and Additional days opens', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2] })
+  assert.equal(page.note().hidden, true)
+  assert.equal(page.addExtra.disabled, false)
+  page.addExtra.click()
+  assert.equal(page.extra().hidden, false)
+})
+
+test('with all 7 days the note says why, and Additional days does not open', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  assert.equal(page.note().hidden, false)
+  assert.equal(page.note().getAttribute('role'), 'status')
+  assert.match(page.note().textContent, /All 7 days are in your hours above/)
+  assert.equal(page.addExtra.disabled, true)
+  assert.equal(page.addExtra.getAttribute('aria-disabled'), 'true')
+  assert.equal(page.note().style.display, '')
+  // a non-button control ignores `disabled`; the click guard still keeps it closed
+  page.addExtra.disabled = false
+  page.addExtra.click()
+  assert.equal(page.extra().hidden, true)
+})
+
+test('the all-days note is hidden by inline display too, so a copied class cannot show it', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2] })
+  assert.equal(page.note().style.display, 'none')
+})
+
+test('with Additional days already open, picking all 7 days says to remove a day or Additional days', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [1, 2], extra: { days: [3], start: '9:00 AM', end: '1:00 PM' } })
+  assert.equal(page.extra().hidden, false)
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  assert.equal(page.note().hidden, false)
+  assert.match(page.note().textContent, /Remove a day above, or remove Additional days/)
+})
+
+test('removing a day from the main hours hides the note and lets Additional days open', () => {
+  const page = allDaysPage()
+  page.api.load({ days: [0, 1, 2, 3, 4, 5, 6] })
+  page.api.load({ days: [0, 1, 2, 3, 4, 5] })
+  assert.equal(page.note().hidden, true)
+  assert.equal(page.addExtra.disabled, false)
+  page.addExtra.click()
+  assert.equal(page.extra().hidden, false)
+})
+
+// JP 2026-12-01 (Kaeser): new Starters start in their own time zone, not the authored Manila placeholder.
+function inBrowserZone(zone, run) {
+  const Original = Intl.DateTimeFormat
+  Intl.DateTimeFormat = function (...args) {
+    const real = new Original(...args)
+    return {
+      resolvedOptions: () => ({ ...real.resolvedOptions(), timeZone: zone }),
+      format: (date) => real.format(date),
+      formatToParts: (date) => real.formatToParts(date),
+    }
+  }
+  try { return run() } finally { Intl.DateTimeFormat = Original }
+}
+
+test('with no saved time zone the editor starts in the browser time zone, not the authored Manila option', () => {
+  inBrowserZone('Asia/Dubai', () => {
+    const page = build('/starter-edit-profile-test', 'edit', 'Asia/Manila')
+    assert.equal(page.api.read().timezone, 'Asia/Dubai')
+  })
+})
+
+// Jai 2026-12-02 ("to make it consistent, ideally, yes"): more than one
+// Additional days block. The fixture matches the published pages: the day group
+// and the remove button sit inside the block.
+function blocksPage() {
+  const el = (tag, attrs, children) => new FakeElement(tag, attrs, children)
+  const select = (kind, value) => el('select', { 'data-calls-step-input': kind, value })
+  const day = (n) => el('button', { 'data-day': String(n), 'aria-pressed': n === 1 ? 'true' : 'false' })
+  const extra = el('div', { 'data-calls-step-element': 'extra', id: 'calls-extra' }, [
+    el('div', { 'data-calls-step-action': 'remove-extra' }, [el('div', { 'data-button-style': 'link' })]),
+    el('div', { 'data-calls-step-element': 'extra-days' }),
+    select('extra-start', ''), select('extra-end', ''),
+  ])
+  const addExtra = el('button', { 'data-calls-step-action': 'add-extra' })
+  const root = el('div', { 'data-calls-step': 'root', 'data-calls-step-context': 'edit' }, [
+    el('div', { 'data-calls-step-element': 'days' }, [1, 2, 3, 4, 5, 6, 0].map(day)),
+    el('div', { 'data-calls-step-element': 'windows' }, [el('div', { 'data-calls-step-element': 'window' }, [
+      select('window-start', '9:00 AM'), select('window-end', '6:00 PM'), el('button', { 'data-calls-step-action': 'remove-window' }),
+    ])]),
+    el('div', {}, [addExtra]),
+    extra,
+    el('p', { 'data-calls-step-element': 'error' }),
+    select('timezone', ''),
+    el('span', { 'data-calls-step-output': 'timezone-now' }),
+  ])
+  root.ownerDocument = { defaultView: { location: { pathname: '/starter-edit-profile-test' } }, createElement: (tag) => el(tag) }
+  extra.hidden = true
+  const api = mount(root)
+  const blocks = () => root.querySelectorAll('[data-calls-step-element="extra"]').filter((block) => !block.hidden)
+  const dayIn = (block, n) => block.querySelector('[data-calls-step-element="extra-days"]').querySelector('[data-day="' + n + '"]')
+  const note = () => root.querySelector('[data-calls-step-output="extra-note"]')
+  return { root, api, extra, addExtra, blocks, dayIn, note }
+}
+
+test('Add additional days adds a second block and stays visible, like Add window', () => {
+  const page = blocksPage()
+  page.addExtra.click()
+  assert.equal(page.blocks().length, 1)
+  assert.equal(page.addExtra.hidden, false)
+  page.dayIn(page.blocks()[0], 6).click()
+  page.addExtra.click()
+  assert.equal(page.blocks().length, 2)
+  page.dayIn(page.blocks()[1], 0).click()
+  assert.deepEqual(page.api.read().extras, [
+    { days: [6], start: '9:00 AM', end: '1:00 PM' },
+    { days: [0], start: '9:00 AM', end: '1:00 PM' },
+  ])
+  assert.equal(page.api.validate(), '')
+  assert.equal(page.blocks()[1].getAttribute('id'), null, 'a copy has no duplicate id')
+})
+
+test('a day is in one place only: main hours or one block', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1, 2], extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }] })
+  const [first, second] = page.blocks()
+  assert.equal(page.dayIn(first, 1).disabled, true, 'main day')
+  assert.equal(page.dayIn(first, 0).disabled, true, 'taken by block 2')
+  assert.equal(page.dayIn(second, 6).disabled, true, 'taken by block 1')
+  assert.equal(page.dayIn(second, 3).disabled, false)
+  page.dayIn(second, 6).click()
+  assert.deepEqual(page.api.read().extras[1].days, [0], 'a disabled day does not toggle')
+})
+
+test('load shows every saved block and reads them back; an empty list removes them', () => {
+  const page = blocksPage()
+  const extras = [
+    { days: [3], start: '10:00', end: '14:00' },
+    { days: [4, 5], start: '08:00', end: '09:30' },
+    { days: [0], start: '13:00', end: '15:00' },
+  ]
+  page.api.load({ days: [1, 2], extras })
+  assert.equal(page.blocks().length, 3)
+  assert.deepEqual(page.api.read().extras, [
+    { days: [3], start: '10:00 AM', end: '2:00 PM' },
+    { days: [4, 5], start: '8:00 AM', end: '9:30 AM' },
+    { days: [0], start: '1:00 PM', end: '3:00 PM' },
+  ])
+  page.api.load({ extras: [] })
+  assert.equal(page.blocks().length, 0)
+  assert.equal(page.extra.hidden, true)
+  assert.deepEqual(page.api.read().extras, [])
+})
+
+test('removing block 1 keeps block 2 as the only block; removing that one closes Additional days', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1], extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }] })
+  page.blocks()[0].querySelector('[data-button-style]').click()
+  assert.deepEqual(page.api.read().extras, [{ days: [0], start: '8:00 AM', end: '9:00 AM' }])
+  assert.equal(page.blocks().length, 1)
+  page.blocks()[0].querySelector('[data-calls-step-action="remove-extra"]').click()
+  assert.deepEqual(page.api.read().extras, [])
+  assert.equal(page.extra.hidden, true)
+})
+
+test('removing a copied block removes only that block', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1], extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }, { days: [3], start: '08:00', end: '09:00' }] })
+  page.blocks()[1].querySelector('[data-calls-step-action="remove-extra"]').click()
+  assert.deepEqual(page.api.read().extras.map((block) => block.days), [[6], [3]])
+})
+
+test('when the main hours and the blocks use every day, Add additional days is off and the note says why', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1, 2, 3, 4, 5], extras: [{ days: [6], start: '10:00', end: '14:00' }, { days: [0], start: '08:00', end: '09:00' }] })
+  assert.equal(page.addExtra.disabled, true)
+  assert.equal(page.note().hidden, false)
+  assert.match(page.note().textContent, /Every day already has hours/)
+  page.addExtra.disabled = false
+  page.addExtra.click()
+  assert.equal(page.blocks().length, 2, 'the click guard adds no block')
+  page.blocks()[1].querySelector('[data-calls-step-action="remove-extra"]').click()
+  assert.equal(page.addExtra.disabled, false)
+  assert.equal(page.note().hidden, true)
+})
+
+test('a second block with no day picked blocks the save message like the first', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1], extras: [{ days: [6], start: '10:00', end: '14:00' }] })
+  page.addExtra.click()
+  assert.equal(page.api.validate(), 'Pick at least one day.')
+  assert.equal(validateHours({ days: [1], windows: [{ start: '9:00 AM', end: '5:00 PM' }], extras: [{ days: [6], start: '2:00 PM', end: '1:00 PM' }] }),
+    'A window has to end after it starts.')
+})
+
+test('a legacy single extra still loads into block 1', () => {
+  const page = blocksPage()
+  page.api.load({ days: [1], extra: { days: [6], start: '10:00', end: '14:00' } })
+  assert.deepEqual(page.api.read().extras, [{ days: [6], start: '10:00 AM', end: '2:00 PM' }])
+})
+
+test('a saved time zone still wins over the browser time zone', () => {
+  inBrowserZone('Asia/Dubai', () => {
+    const page = build('/starter-edit-profile-test', 'edit', 'Asia/Manila')
+    page.api.load({ timezone: 'Asia/Manila' })
+    assert.equal(page.api.read().timezone, 'Asia/Manila')
+  })
+})
+
+// Jai 2026-12-09: a bad paid title or price must show at the field, not as a
+// general error at the final submit.
+const { priceMessage, titleMessage } = require('./profile-calls-step')
+
+function fire(page, type, target) {
+  for (let node = target; node; node = node.parentElement) {
+    (node.listeners[type] || []).forEach((listener) => listener({ target, preventDefault() {}, stopImmediatePropagation() {} }))
+  }
+}
+const titleInput = (page) => page.paid.row.querySelector('[data-call-settings-input="title"]')
+const fieldNote = (page, name) => page.root.querySelectorAll('p')
+  .find((node) => node.getAttribute('data-calls-step-field') === name)
+
+test('paid price and title rules match the submit writer', () => {
+  assert.equal(priceMessage(''), 'Add a price for the consulting call.')
+  assert.equal(priceMessage('100.00'), 'Use whole dollars, with no cents (for example 100).')
+  assert.equal(priceMessage('100.'), 'Use whole dollars, with no cents (for example 100).')
+  assert.equal(priceMessage('$100'), 'Use numbers only for the price (for example 100).')
+  assert.equal(priceMessage('0'), 'Use a price from $1 to $1,000.')
+  assert.equal(priceMessage('1001'), 'Use a price from $1 to $1,000.')
+  assert.equal(priceMessage(' 1000 '), '')
+  assert.equal(priceMessage('1'), '')
+  assert.equal(titleMessage(''), '')
+  assert.equal(titleMessage('  '), '')
+  assert.equal(titleMessage('ab'), 'Use a call title of 3 to 140 characters.')
+  assert.equal(titleMessage('abc'), '')
+  assert.equal(titleMessage('x'.repeat(140)), '')
+  assert.equal(titleMessage('x'.repeat(141)), 'Use a call title of 3 to 140 characters.')
+})
+
+test('Build Profile shows a price message under the field when the Starter leaves it', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  assert.equal(page.priceInput.getAttribute('inputmode'), 'numeric')
+  page.priceInput.value = '100.00'
+  fire(page, 'focusout', page.priceInput)
+  const note = fieldNote(page, 'price')
+  assert.equal(note.textContent, 'Use whole dollars, with no cents (for example 100).')
+  assert.equal(note.hidden, false)
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'true')
+  page.priceInput.value = '100'
+  fire(page, 'input', page.priceInput)
+  assert.equal(note.hidden, true)
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'false')
+})
+
+test('Build Profile keeps the price marked invalid after wf-validate handles the same focusout, and links its message', async () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.priceInput.setAttribute('aria-describedby', 'price-help')
+  // The page's wf-validate.js listens on the form, above the step, and paints
+  // aria-invalid from its own rules after the step's focusout handler.
+  let top = page.root
+  while (top.parentElement) top = top.parentElement
+  top.addEventListener('focusout', (event) => event.target.setAttribute('aria-invalid', 'false'))
+  page.priceInput.value = '100.00'
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'true')
+  const note = fieldNote(page, 'price')
+  assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['price-help', note.getAttribute('id')])
+  page.priceInput.value = '100'
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'false')
+})
+
+test('Build Profile links the price to its message again after wf-validate replaces aria-describedby', async () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.priceInput.setAttribute('aria-describedby', 'price-help')
+  // wf-validate.js (adoptError) points an empty required field at its own
+  // message, replacing aria-describedby, after the step's focusout handler.
+  let top = page.root
+  while (top.parentElement) top = top.parentElement
+  top.addEventListener('focusout', (event) => {
+    event.target.setAttribute('aria-invalid', String(!event.target.value))
+    if (!event.target.value) event.target.setAttribute('aria-describedby', 'wf-validate-error-2')
+  })
+  page.priceInput.value = ''
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const note = fieldNote(page, 'price')
+  assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['wf-validate-error-2', note.getAttribute('id')])
+  // wf-validate replaces it again; then the Starter types 100.00.
+  page.priceInput.setAttribute('aria-describedby', 'wf-validate-error-2')
+  page.priceInput.value = '100.00'
+  fire(page, 'input', page.priceInput)
+  assert.equal(note.hidden, false)
+  assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['wf-validate-error-2', note.getAttribute('id')])
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'true')
+  assert.deepEqual(page.priceInput.getAttribute('aria-describedby').split(' '), ['wf-validate-error-2', note.getAttribute('id')])
+})
+
+test('Build Profile keeps the price marked invalid while typing after wf-validate repaints on input', async () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  // wf-validate.js listens for input on the form, above the step, and sets
+  // aria-invalid from native validity (150.00 is valid for step=1) after the
+  // step's input handler.
+  let top = page.root
+  while (top.parentElement) top = top.parentElement
+  const repaint = (event) => event.target.setAttribute('aria-invalid', 'false')
+  top.addEventListener('focusout', repaint)
+  top.addEventListener('input', repaint)
+  page.priceInput.value = '150'
+  fire(page, 'focusout', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  page.priceInput.value = '150.00'
+  fire(page, 'input', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const note = fieldNote(page, 'price')
+  assert.equal(note.hidden, false)
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'true')
+  assert.ok(page.priceInput.getAttribute('aria-describedby').split(' ').includes(note.getAttribute('id')))
+  page.priceInput.value = '150'
+  fire(page, 'input', page.priceInput)
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(note.hidden, true)
+  assert.equal(page.priceInput.getAttribute('aria-invalid'), 'false')
+})
+
+test('Build Profile shows no field message before the Starter leaves the field', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.priceInput.value = '1'
+  fire(page, 'input', page.priceInput)
+  page.priceInput.value = '1.'
+  fire(page, 'input', page.priceInput)
+  assert.equal(fieldNote(page, 'price'), undefined)
+})
+
+test('Build Profile shows a title message under the field and Continue blocks a short title', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.api.setStatus({ stripe: 'ready' })
+  page.priceInput.value = '100'
+  titleInput(page).value = 'ab'
+  fire(page, 'focusout', titleInput(page))
+  assert.equal(fieldNote(page, 'title').textContent, 'Use a call title of 3 to 140 characters.')
+  const result = pressNext(page)
+  assert.deepEqual(result, { blocked: true, message: 'Use a call title of 3 to 140 characters.' })
+  // The Continue message replaces the field note, so the text shows once.
+  assert.equal(fieldNote(page, 'title').hidden, true)
+  titleInput(page).value = 'Strategy call'
+  fire(page, 'input', titleInput(page))
+  assert.equal(pressNext(page).blocked, false)
+})
+
+test('Build Profile checks the title only when the paid call is on', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { freeOn: true, paidOn: false })
+  page.api.setStatus({ stripe: 'ready' })
+  titleInput(page).value = 'ab'
+  fire(page, 'focusout', titleInput(page))
+  assert.equal(pressNext(page).blocked, false)
+  assert.equal(fieldNote(page, 'title'), undefined)
+})
+
+test('Build Profile Continue checks the price before the title', () => {
+  const page = buildProfileStep('/build-profile/full-profile-test', { paidOn: true })
+  page.api.setStatus({ stripe: 'ready' })
+  page.priceInput.value = '100.00'
+  titleInput(page).value = 'ab'
+  assert.equal(pressNext(page).message, 'Use whole dollars, with no cents (for example 100).')
+  page.priceInput.value = '100'
+  assert.equal(pressNext(page).message, 'Use a call title of 3 to 140 characters.')
+})
+
+test('Edit Profile gets no inline paid field messages from the calls step', () => {
+  const { root, title } = build('/starter-edit-profile-test', 'edit')
+  title.value = 'ab'
+  ;(root.listeners.focusout || []).forEach((listener) => listener({ target: title }))
+  assert.equal(root.querySelectorAll('p').some((node) => node.getAttribute('data-calls-step-output') === 'field-error'), false)
+})
+
+// Kaeser 2026-12-29: a Consult Starter could not turn on the paid call in Edit
+// Profile. The page hides the Consult switch, and nothing turned the call on.
+const savedProfile = (type) => ({ type, last_update: 1798483937, data: {} })
+
+test('Edit Profile, Consult profile with no paid call: the paid call is on, its fields show and the Required tag shows', () => {
+  const page = editPage('/starter-edit-profile', 'edit', { activeProfile: savedProfile('consult') })
+  // What an older page script leaves while the switch is off.
+  page.price.disabled = true
+  page.title.disabled = true
+  page.api.load({ free: { enabled: false, description: '' }, paid: { enabled: false } })
+  assert.equal(page.paid.toggle.checked, true, 'the hidden switch is on, so the save writer creates the paid call')
+  assert.equal(page.paid.toggle.disabled, true, 'Consult cannot turn the required call off')
+  assert.equal(page.paid.panel.hidden, false, 'title and price are visible')
+  assert.equal(page.price.disabled, false)
+  assert.equal(page.title.disabled, false)
+  assert.equal(page.requiredTag.hidden, false)
+})
+
+test('Edit Profile, Consult profile with a paid call: the saved title and price stay', () => {
+  const page = editPage('/starter-edit-profile', 'edit', { activeProfile: savedProfile('consult') })
+  page.api.load({ paid: { enabled: true, title: 'Strategy call', price: 150 } })
+  assert.equal(page.paid.toggle.checked, true)
+  assert.equal(page.title.value, 'Strategy call')
+  assert.equal(page.price.value, '150')
+  assert.equal(page.paid.panel.hidden, false)
+})
+
+test('Edit Profile, Full profile: the paid switch keeps the saved state and the Required tag stays hidden', () => {
+  const page = editPage('/starter-edit-profile', 'edit', { activeProfile: savedProfile('full') })
+  page.api.load({ paid: { enabled: false } })
+  assert.equal(page.paid.toggle.checked, false)
+  assert.notEqual(page.paid.toggle.disabled, true)
+  assert.equal(page.paid.panel.hidden, true)
+  assert.equal(page.requiredTag.hidden, true)
+})
+
+test('Edit Profile: the Consult rule waits for the saved profile, not the empty placeholder', () => {
+  const timers = []
+  const view = { activeProfile: { type: 'consult', last_update: null, data: {} }, setTimeout: (fn) => { timers.push(fn); return timers.length } }
+  const page = editPage('/starter-edit-profile', 'edit', view)
+  page.api.load({ paid: { enabled: false } })
+  assert.equal(page.paid.toggle.checked, false, 'the placeholder type is not the saved type')
+  assert.equal(page.requiredTag.hidden, true)
+  assert.ok(timers.length > 0, 'the editor waits for the saved profile')
+  // The profile loader replaces the placeholder (canonical-profile-loader.js).
+  page.root.ownerDocument.defaultView.activeProfile = savedProfile('consult')
+  timers.shift()()
+  assert.equal(page.paid.toggle.checked, true)
+  assert.equal(page.paid.panel.hidden, false)
+  assert.equal(page.requiredTag.hidden, false)
+})
+
+test('Build Profile and onboarding do not read the Edit Profile type', () => {
+  const page = editPage('/starter-onboarding-v2', 'onboarding', { activeProfile: savedProfile('consult') })
+  page.api.load({ paid: { enabled: false } })
+  assert.notEqual(page.paid.toggle.checked, true)
+  assert.equal(page.requiredTag.hidden, true)
 })

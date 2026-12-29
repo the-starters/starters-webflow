@@ -18,7 +18,7 @@ function response(status, body) {
   return { ok: status >= 200 && status < 300, status, json: () => Promise.resolve(body) }
 }
 
-function makeEnv({ statuses = [{ connected: false, charges_enabled: false }], startResult, startStatus = 200, popup = true, guard = true, origin = 'https://www.thestarters.com', path = '/starter-onboarding-v2' } = {}) {
+function makeEnv({ statuses = [{ connected: false, charges_enabled: false }], startResult, startStatus = 200, popup = true, guard = true, marker = false, origin = 'https://www.thestarters.com', path = '/starter-onboarding-v2' } = {}) {
   const calls = []
   const rendered = []
   const listeners = {}
@@ -68,7 +68,7 @@ function makeEnv({ statuses = [{ connected: false, charges_enabled: false }], st
       return Promise.reject(new Error('unexpected ' + url))
     },
     document: {
-      querySelector: (sel) => (guard && sel === 'script[src*="/v3/staff-preview-guard.js"]' ? {} : null),
+      querySelector: (sel) => ((guard && sel === 'script[src*="/v3/staff-preview-guard.js"]') || (marker && sel === 'meta[name="starters-calls-release"][content="live"]') ? {} : null),
       querySelectorAll: (sel) => (sel === '[data-onboarding-stripe="root"]' ? [root] : sel === '[data-onboarding-stripe-action="start"]' ? startButtons : []),
       addEventListener: (type, fn, capture) => docListeners.push({ type, fn, capture }),
     },
@@ -352,12 +352,16 @@ function withEvents(env) {
   return events
 }
 
-test('edit route: boots on staging and on production only with the staff guard; the live edit page does not boot', () => {
+test('edit route: boots on staging, and on production only with the staff guard or the release marker (draft and live page)', () => {
   const env = (o) => makeEnv({ path: EDIT, ...o }).win
   assert.equal(bootAllowed(env({ origin: 'https://the-starters-3-0.webflow.io', guard: false })), true)
   assert.equal(bootAllowed(env({})), true)
   assert.equal(bootAllowed(env({ guard: false })), false)
-  assert.equal(bootAllowed(env({ path: '/starter-edit-profile' })), false)
+  // Go-live (JP 2026-12-07): the live Edit Profile is an edit route too.
+  assert.equal(bootAllowed(env({ path: '/starter-edit-profile' })), true)
+  assert.equal(bootAllowed(env({ path: '/starter-edit-profile', guard: false })), false)
+  assert.equal(bootAllowed(env({ path: '/starter-edit-profile', guard: false, marker: true })), true)
+  assert.equal(bootAllowed(env({ guard: false, marker: true })), true)
 })
 
 test('edit route: no submit gate, start keeps the dashboard return_url and uses the edit idempotency prefix', async () => {

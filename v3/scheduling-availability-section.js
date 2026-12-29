@@ -161,8 +161,19 @@
   /* OAuth callback capture (mirrors scheduling-availability-writer.js)  */
   /* ------------------------------------------------------------------ */
 
+  // Safari's tracking protection gives a script from another domain an empty
+  // location.search after a cross-site return. The page head keeps a copy:
+  // <script>window.__startersReturnSearch = location.search</script>
+  // The live value wins, so browsers without the protection work as before.
+  function takeReturnSearch(win) {
+    const saved = win.__startersReturnSearch
+    try { delete win.__startersReturnSearch } catch (_error) { win.__startersReturnSearch = '' }
+    return win.location.search || (typeof saved === 'string' ? saved : '')
+  }
+
   function captureOAuthCallback() {
-    const params = new URLSearchParams(window.location.search)
+    const returnSearch = takeReturnSearch(window)
+    const params = new URLSearchParams(returnSearch)
     const code = params.get('code')
     const grantIdParam = params.get('grant_id')
     const hasError = Boolean(params.get('error') || params.get('error_code'))
@@ -178,7 +189,7 @@
           (stored.code || stored.grantId || stored.hasError)
         ) {
           stored.resumed = true
-          stored.remainingQuery = window.location.search.replace(/^\?/, '')
+          stored.remainingQuery = returnSearch.replace(/^\?/, '')
           return stored
         }
         window.sessionStorage.removeItem(OAUTH_CALLBACK_KEY)

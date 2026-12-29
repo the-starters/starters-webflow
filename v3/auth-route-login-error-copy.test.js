@@ -12,7 +12,7 @@ const INVALID_COPY =
   'If you signed up with Google, use "Continue with Google".'
 const USE_EMAIL_COPY =
   'This account uses an email and password, not Google. ' +
-  'Log in with your email below, or reset your password.'
+  'Enter them above to log in, or reset your password.'
 
 // ---------------------------------------------------------------------------
 // Minimal DOM: elements, text nodes, attribute selectors, capture/bubble event
@@ -214,8 +214,21 @@ function loadLoginPage({ pathname = '/login', withObserver = true } = {}) {
   const google = form.appendChild(
     new Element('a', { 'data-ms-auth-provider': 'google' }),
   )
-  const banner = wrapper.appendChild(
+  const focused = []
+  const field = (name) => {
+    const input = new Element('input', { 'data-ms-member': name })
+    input.value = ''
+    input.focus = () => {
+      focused.push(name)
+      dom.document.activeElement = input
+    }
+    return form.insertBefore(input, google)
+  }
+  const email = field('email')
+  const password = field('password')
+  const banner = form.insertBefore(
     new Element('div', { 'data-ms-message': 'error' }),
+    google,
   )
   const text = banner.appendChild(new Element('div', { 'data-ms-message-text': '' }))
   text.className = 'error-text'
@@ -280,7 +293,7 @@ function loadLoginPage({ pathname = '/login', withObserver = true } = {}) {
   }
 
   const copy = () => banner.querySelector('[data-starters-login-error-copy]')
-  return { banner, copy, dom, form, google, memberstack, storage, text }
+  return { banner, copy, dom, email, focused, form, google, memberstack, password, storage, text }
 }
 
 function visibleCopy(page) {
@@ -444,4 +457,43 @@ test('without MutationObserver the Memberstack message is unchanged', () => {
 
   assert.equal(page.copy(), null)
   assert.equal(page.text.style.display, '')
+})
+
+test('the Google message moves focus to the empty email field once', () => {
+  const page = loadLoginPage()
+  page.memberstack.showError(USE_EMAIL)
+  page.memberstack.hideTimerFires()
+
+  assert.deepEqual(page.focused, ['email'])
+})
+
+test('the Google message moves focus to the password when the email is filled', () => {
+  const page = loadLoginPage()
+  page.email.value = 'member@example.com'
+  page.memberstack.showError(USE_EMAIL)
+
+  assert.deepEqual(page.focused, ['password'])
+})
+
+test('focus is never taken from a field in use, or moved for a wrong password', () => {
+  const typing = loadLoginPage()
+  typing.dom.document.activeElement = typing.password
+  typing.memberstack.showError(USE_EMAIL)
+  assert.deepEqual(typing.focused, [])
+
+  const wrong = loadLoginPage()
+  wrong.memberstack.showError(INVALID)
+  assert.deepEqual(wrong.focused, [])
+})
+
+test('the Google button says who it is for, on login pages only', () => {
+  const page = loadLoginPage()
+  const hints = page.form.querySelectorAll('[data-starters-google-login-hint]')
+  assert.equal(hints.length, 1)
+  assert.equal(page.google.nextSibling, hints[0])
+  assert.equal(hints[0].textContent, 'Only for accounts created with Google.')
+  assert.equal(page.google.getAttribute('aria-describedby'), hints[0].getAttribute('id'))
+
+  const other = loadLoginPage({ pathname: '/pricing' })
+  assert.equal(other.form.querySelectorAll('[data-starters-google-login-hint]').length, 0)
 })

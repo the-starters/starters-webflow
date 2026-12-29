@@ -28,3 +28,6 @@ scripts/.learn-reindex-out/
 # commit a browser profile.
 .call-receipt-browser-*/
 .work-experience-browser-*/
+
+# HQ hook state written by local agent sessions (not repo content)
+/workspace/

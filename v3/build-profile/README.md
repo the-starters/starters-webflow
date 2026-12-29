@@ -289,6 +289,13 @@ whole-dollar rate report validation on their exact authored controls. The Paid
 rate keeps its `$1` through `$1,000` whole-dollar cap; the other direct Build Profile
 price controls have no upper cap. The Free description has no length limit.
 
+Exception for Paid: right after it saves the receipt, the
+submit writer creates the Paid service itself when no Paid service is active and every
+Paid prerequisite is ready, through the same canonical endpoints the dashboard uses. See the
+[Paid Call settings contract](../../docs/wiring/PAID-CALL-SETTINGS-WIRING.md#build-profile-handoff).
+Otherwise the Paid part stays a pending create as described below. Free is turned on at
+step 6 by `onboarding/calendar/ensure-default/v3`.
+
 Dashboard and Edit Profile hydrate the receipt only as a pre-onboarding create
 choice. If that branch has no canonical service, a pending enable prefills its
 controls without becoming canonical state and stays pending until the branch's
@@ -422,7 +429,7 @@ cannot establish production behavior.
 5. Recapture both pages and replace only a block whose script position, character count, and SHA-256 match `live-body-provenance.json`.
 6. Publish staging first, then use human-like clicks for photo, portfolio, work history, counters, bio, and grouped selects without submitting the full profile.
 7. Confirm each loaded response is a non-cached current release, then publish production and repeat the safe checks.
-8. With an approved Talent canary on each Build Profile route, use a human-like click to submit the native form. Confirm one writer request and clean authored success copy that stays put with no automatic navigation, then click the authored "Start onboarding" CTA and confirm it lands on `/starter-onboarding`; verify the canonical Xano record and its projection after each submit. Call settings leave that record untouched, so confirm the visible Free and Paid answers instead through the member-bound receipt described in [Call Settings receipt lifecycle](#call-settings-receipt-lifecycle) — the canary's private member JSON carries them, and no provider state is created until Dashboard or Edit Profile writes it.
+8. With an approved Talent canary on each Build Profile route, use a human-like click to submit the native form. Confirm one writer request and clean authored success copy that stays put with no automatic navigation, then click the authored "Start onboarding" CTA and confirm it lands on `/starter-onboarding`; verify the canonical Xano record and its projection after each submit. Call settings leave that record untouched, so confirm the visible Free and Paid answers instead through the member-bound receipt described in [Call Settings receipt lifecycle](#call-settings-receipt-lifecycle) — the canary's private member JSON carries them, and Free and Paid services exist only when their prerequisites were ready (Free at step 6, Paid at this submit); otherwise none is created until Dashboard or Edit Profile writes it.
 9. Scan both published domains for Airtable, Make, and PAT exposure patterns.
 
 ### Photo upload during profile sync

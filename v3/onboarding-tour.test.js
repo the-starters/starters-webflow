@@ -28,6 +28,7 @@ function loadModule(options = {}) {
   const warnings = []
   const events = []
   let run
+  const listeners = { 'modal-open': [], click: [] }
   const window = {
     setInterval: options.setInterval || setInterval,
     clearInterval: options.clearInterval || clearInterval,
@@ -44,7 +45,9 @@ function loadModule(options = {}) {
     dispatchEvent(event) {
       events.push(event)
     },
-    addEventListener() {},
+    addEventListener(type, listener) {
+      if (listeners[type]) listeners[type].push(listener)
+    },
     location: { search: options.search || '' },
     URLSearchParams,
   }
@@ -73,6 +76,7 @@ function loadModule(options = {}) {
       return { tagName: tagName.toUpperCase(), parentNode: null }
     },
     addEventListener(type, listener) {
+      if (type === 'click') listeners.click.push(listener)
       if (type === 'DOMContentLoaded') {
         run = () => {
           document.readyState = 'complete'
@@ -82,7 +86,10 @@ function loadModule(options = {}) {
     },
     // Tests toggle __popover to simulate a running/dismissed driver popover.
     __popover: null,
+    // Tests toggle __modal to simulate an open shared modal dialog.
+    __modal: options.modalOpen ? {} : null,
     querySelector(selector) {
+      if (selector === '.modal_dialog[open]') return document.__modal
       if (selector === '.driver-popover') return document.__popover
       if (selector.indexOf('[data-tour-step="') === 0) {
         return (options.nodes || [])[0] || null
@@ -140,7 +147,23 @@ function loadModule(options = {}) {
   }
   vm.createContext(context)
   vm.runInContext(source, context)
-  return { api: window.StartersV3OnboardingTour, warnings, events, run, window }
+  const modal = {
+    open() {
+      document.__modal = {}
+      listeners['modal-open'].forEach((listener) => listener({}))
+    },
+    close() {
+      document.__modal = null
+    },
+    clickSetupButton() {
+      const target = {
+        closest: (selector) =>
+          selector === '.modal_dialog [data-setup-action]' ? target : null,
+      }
+      listeners.click.forEach((listener) => listener({ target }))
+    },
+  }
+  return { api: window.StartersV3OnboardingTour, warnings, events, run, window, modal }
 }
 
 // Objects created inside the vm context have foreign prototypes, which
@@ -1533,4 +1556,171 @@ test('boot does not mark seen when disclosure filtering removes every step', asy
     null,
   )
   assert.deepEqual(calls, [])
+})
+
+// A signed-in member on a page with one show-once tour. seen() is the stored
+// member JSON; log records tour and popover transitions.
+function modalHarness(options = {}) {
+  let json = { points: 7 }
+  const log = []
+  let step = 0
+  const harness = loadModule({
+    ...options,
+    memberstack: {
+      getCurrentMember: async () => ({
+        data: { id: 'member-1', planConnections: [] },
+      }),
+      getMemberJSON: async () => ({ data: JSON.parse(JSON.stringify(json)) }),
+      updateMemberJSON: async (update) => {
+        json = plain(update.json)
+      },
+    },
+    driver: {
+      js: {
+        driver() {
+          return {
+            drive() {
+              assert.equal(harness.window.document.__modal, null)
+              log.push('start')
+              step = 0
+              harness.window.document.__popover = {}
+            },
+            destroy() {
+              log.push('destroy')
+              harness.window.document.__popover = null
+            },
+            isActive: () => Boolean(harness.window.document.__popover),
+            isFirstStep: () => step === 0,
+          }
+        },
+      },
+    },
+    nodes: [fakeElement({ 'data-tour-step': 'welcome:1' })],
+  })
+  return {
+    ...harness,
+    log,
+    json: () => json,
+    seen: () => Boolean(json.tours && json.tours.welcome),
+    nextStep: () => (step += 1),
+  }
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+test('auto-start waits until an open modal closes', async () => {
+  const h = modalHarness({ modalOpen: true })
+  const booted = h.run()
+  await wait(1400)
+  assert.deepEqual(h.log, [])
+  assert.equal(h.seen(), false)
+
+  h.modal.close()
+  await booted
+  assert.deepEqual(h.log, ['start'])
+  assert.equal(h.seen(), true)
+})
+
+test('the tour stays away for this visit after a setup button is used', async () => {
+  const h = modalHarness({ modalOpen: true })
+  const booted = h.run()
+  await wait(1200)
+  h.modal.clickSetupButton()
+  h.modal.close()
+  await booted
+  assert.deepEqual(h.log, [])
+  assert.equal(h.seen(), false)
+})
+
+test('a modal closes a tour on its first step and the tour restarts after it', async () => {
+  const h = modalHarness()
+  await h.run()
+  assert.deepEqual(h.log, ['start'])
+  assert.equal(h.seen(), true)
+
+  h.modal.open()
+  assert.deepEqual(h.log, ['start', 'destroy'])
+  await wait(50)
+  assert.equal(h.seen(), false)
+  assert.equal(h.json().points, 7)
+
+  h.modal.close()
+  await wait(400)
+  assert.deepEqual(h.log, ['start', 'destroy', 'start'])
+  assert.equal(h.seen(), true)
+})
+
+test('a modal closes a tour past its first step without restarting it', async () => {
+  const h = modalHarness()
+  await h.run()
+  h.nextStep()
+  h.modal.open()
+  h.modal.close()
+  await wait(400)
+  assert.deepEqual(h.log, ['start', 'destroy'])
+  assert.equal(h.seen(), true)
+})
+
+test('a modal after a finished tour does not restart it', async () => {
+  const h = modalHarness()
+  await h.run()
+  h.window.document.__popover = null
+  h.modal.open()
+  h.modal.close()
+  await wait(400)
+  assert.deepEqual(h.log, ['start'])
+  assert.equal(h.seen(), true)
+})
+
+test('startTour does not start while a modal is open', async () => {
+  const h = modalHarness({ modalOpen: true })
+  const tour = h.api.parseTours(h.window.document)[0]
+  assert.equal(await h.api.startTour(tour), null)
+  assert.deepEqual(h.log, [])
+  h.modal.close()
+  assert.ok(await h.api.startTour(tour))
+})
+
+test('a modal that opens while driver.js loads holds the tour back', async () => {
+  const h = modalHarness({
+    onAssetAppend(element) {
+      if (element.tagName === 'STYLE') return
+      setTimeout(() => {
+        if (element.tagName === 'SCRIPT') {
+          h.modal.open()
+          h.window.driver = driver
+        }
+        element.onload()
+      }, 10)
+    },
+  })
+  const driver = h.window.driver
+  h.window.driver = undefined
+  const booted = h.run()
+  await wait(1300)
+  assert.deepEqual(h.log, [])
+  h.modal.close()
+  await booted
+  assert.deepEqual(h.log, ['start'])
+})
+
+test('a guest tour interrupted on its first step is stored as not seen', async () => {
+  let stored = null
+  const h = modalHarness({
+    localStorage: {
+      getItem: () => stored,
+      setItem: (key, value) => {
+        stored = value
+      },
+    },
+  })
+  h.window.$memberstackDom.getCurrentMember = async () => ({ data: null })
+  await h.run()
+  assert.equal(stored, '["welcome"]')
+  h.modal.open()
+  await wait(20)
+  assert.equal(stored, '[]')
+  h.modal.close()
+  await wait(400)
+  assert.equal(stored, '["welcome"]')
 })

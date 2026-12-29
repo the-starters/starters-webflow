@@ -1074,3 +1074,55 @@ for (const reset of ['close', 'reuse', 'reinstall']) {
     })
   })
 }
+
+test('a synchronous booking refusal releases the shared booking lock', async () => {
+  const lifecycle = global.StartersBookingSurfaceLifecycle
+  const container = {}
+  let refused
+  assert.doesNotThrow(function () {
+    refused = lifecycle.runBooking(container, 'stale-slot', function () {
+      return {
+        run: function () {
+          throw Object.assign(
+            new Error('This time is no longer available. Please choose another time.'),
+            { bookingNotSubmitted: true, retrySameBooking: false, staleSlot: true },
+          )
+        },
+      }
+    })
+  })
+  await assert.rejects(refused, function (error) {
+    return error.staleSlot === true && error.bookingNotSubmitted === true
+  })
+
+  let runs = 0
+  const result = await lifecycle.runBooking(container, 'fresh-slot', function () {
+    return {
+      run: async function () {
+        runs += 1
+        return { booking: { booking_id: 'after-refusal', row_id: 904 } }
+      },
+    }
+  })
+  assert.equal(runs, 1)
+  assert.equal(result.booking.booking_id, 'after-refusal')
+})
+
+test('Free books a later time after a slot fell inside the 24-hour cutoff', async () => {
+  const fixture = chooserFixture()
+  let noticeMet = false
+  const booking = bookingApiFixture({ slotMeetsBookingNotice: () => noticeMet })
+  await withGlobals({ document: fixture.document }, async () => {
+    api.installFreeBookingController(installSettings(booking.bookingApi))
+    await fixture.cta.onclick(event())
+    await assert.rejects(
+      booking.state.mounts[0].onConfirm({ start: 1, end: 2, timezone: 'UTC' }),
+      /no longer available/i,
+    )
+    noticeMet = true
+    await booking.state.mounts[0].onConfirm({ start: 3, end: 4, timezone: 'UTC' })
+  })
+  assert.equal(booking.state.runs, 1)
+  assert.equal(booking.state.inputs[booking.state.inputs.length - 1].start, 3)
+  assert.equal(fixture.successStep.style.display, 'flex')
+})

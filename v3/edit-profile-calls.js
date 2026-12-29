@@ -1,9 +1,10 @@
 /**
  * Edit Profile v2 — Calls tab controller (JP 2026-11-12, decisions 1a + 2a).
  *
- * Page: the staff-only draft /starter-edit-profile-test. The live
- * /starter-edit-profile keeps its own controllers (free-call-settings.js,
- * paid-call-settings.js) and is not touched by this file.
+ * Page: the staff-only draft /starter-edit-profile-test, and the live
+ * /starter-edit-profile once it carries the release marker (go-live). Until
+ * then the live page keeps its own controllers (free-call-settings.js,
+ * paid-call-settings.js).
  *
  * Jerico's v3/profile-calls-step.js renders and validates the editor. This
  * module loads saved data into it and saves each change ("Changes to your
@@ -36,8 +37,20 @@
  *   Google     [data-calls-step-action="connect-google"|"switch-calendar"]:
  *              onboarding-calendar.js wireConnect() + calendar-google-connect.js
  *              (pop-up; this page is the OAuth return page).
- *   Disconnect [data-calls-step-action="disconnect-calendar"] goes to the
- *              dashboard calendar section (/starter-dashboard) for now.
+ *   Save       [data-calls-step-action="save-calls"] (Kaeser 2026-12-03, JP: keep
+ *              save-as-you-go and add a Save button). It cancels the queued
+ *              autosaves, saves the hours when they changed or the last save
+ *              failed, then runs the Free and Paid saves (each reads back and
+ *              checks). One Save at a time; the button is disabled while it
+ *              runs and until the load succeeds. The result shows in
+ *              [data-calls-step-output="save-status"]. Leaving the page while a
+ *              change is not saved yet asks the browser to confirm.
+ *   Disconnect [data-calls-step-action="disconnect-calendar"] (Kaeser
+ *              2026-12-03): onboarding-calendar.js wireDisconnect(), the same
+ *              flow as Build Profile: hours check, confirm, grants/delete/v3
+ *              (#1660), then #12047 makes the platform calendar from the hours
+ *              and keeps the Free call; the Paid call is created again. The calendar status and the call
+ *              settings are read again (load()).
  *   Stripe     onboarding-v2-stripe.js + onboarding-stripe-view.js own the card
  *              ([data-onboarding-stripe="root"]); this module only listens to
  *              their 'starters:stripe-connect-state' event.
@@ -46,9 +59,10 @@
  * time; a change made during a save runs once after it, and an unchanged
  * Free/Paid service is not written again.
  *
- * Boot: /starter-edit-profile-test on the staging origin, or on
- * thestarters.com / www.thestarters.com only when the page also loads
- * v3/staff-preview-guard.js. Load order: profile-calls-step.js,
+ * Boot: /starter-edit-profile-test or /starter-edit-profile on the staging
+ * origin, or on thestarters.com / www.thestarters.com only when the page also
+ * loads v3/staff-preview-guard.js or carries
+ * <meta name="starters-calls-release" content="live">. Load order: profile-calls-step.js,
  * calendar-google-connect.js, onboarding-calendar.js, onboarding-stripe-view.js,
  * onboarding-v2-stripe.js, then this file.
  * Wiring: docs/wiring/EDIT-PROFILE-CALLS-WIRING.md
@@ -56,16 +70,19 @@
 ;(function (global) {
   'use strict'
 
+  // JP 2026-12-07: the staff draft and, after go-live, the live address.
   const ROUTE = '/starter-edit-profile-test'
+  const ROUTES = new Set([ROUTE, '/starter-edit-profile'])
   const ROOT = '[data-calls-step="root"][data-calls-step-context="edit"]'
   const STARTER_PATH = '/starter/get_by_memberstack/v3'
   const FREE = '/starter/free-call-settings/'
   const PAID = '/starter/paid-call-settings/'
   const CONNECT = '[data-calls-step-action="connect-google"], [data-calls-step-action="switch-calendar"]'
   const DISCONNECT = '[data-calls-step-action="disconnect-calendar"]'
+  const SAVE = '[data-calls-step-action="save-calls"]'
+  const SAVE_STATUS = '[data-calls-step-output="save-status"]'
   const HOURS_ACTIONS = ['add-window', 'remove-window', 'add-extra', 'remove-extra']
   const STRIPE_EVENT = 'starters:stripe-connect-state'
-  const DASHBOARD_CALENDAR_URL = '/starter-dashboard'
   // The dashboard setup gate scrolls to its Stripe card on this hash (staff only).
   const DASHBOARD_STRIPE_URL = '/starter-dashboard#stripe'
   const HOURS_DELAY_MS = 800
@@ -79,6 +96,7 @@
   const COPY = {
     loadFailed: 'We couldn’t load your call settings. Reload the page to try again.',
     hoursFailed: 'We couldn’t save your availability. Please try again.',
+    timezoneFailed: 'We couldn’t change your time zone. Please try again.',
     hoursFirst: 'Set your weekly hours first.',
     freeBlocked: 'Connect your calendar and set your hours to turn on free calls.',
     freeTooLong: 'Free call description must be 140 characters or fewer.',
@@ -94,15 +112,21 @@
     saved: 'Saved.',
     freeOff: 'Free calls are off.',
     paidOff: 'Paid calls are off.',
+    saving: 'Saving…',
+    saveDone: 'All changes saved.',
+    saveSome: 'Some changes were not saved. Check the messages above.',
+    saveFailed: 'We couldn’t save your changes. Please try again.',
   }
   const STRIPE_STATUS = { none: 'disconnected', opened: 'opened', pending: 'pending', ready: 'ready' }
 
   function bootAllowed(win) {
     const location = win.location
-    if (location.pathname.replace(/\/$/, '') !== ROUTE) return false
+    if (!ROUTES.has(location.pathname.replace(/\/$/, ''))) return false
     if (location.origin === 'https://the-starters-3-0.webflow.io') return true
     if (location.origin !== 'https://www.thestarters.com' && location.origin !== 'https://thestarters.com') return false
-    return Boolean(win.document && win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]'))
+    // Go-live (JP 2026-12-07): the release marker opens the page to every Starter.
+    return Boolean(win.document && (win.document.querySelector('script[src*="/v3/staff-preview-guard.js"]') ||
+      win.document.querySelector('meta[name="starters-calls-release"][content="live"]')))
   }
 
   function activeService(value, label) {
@@ -112,6 +136,16 @@
     return active[0] || null
   }
 
+  // Calendar connect creates a placeholder Free service: active, revision 1,
+  // no sync_status. Brands cannot book it until a Free save activates it
+  // (same rule as serviceAwaitingActivation in v3/free-call-settings.js). It
+  // is not a Free call the Starter turned on, so the switch shows off.
+  function awaitingActivation(service) {
+    if (!service || !Object.prototype.hasOwnProperty.call(service, 'sync_status')) return false
+    const status = service.sync_status
+    return (status === null || status === '') && Number(service.revision) === 1
+  }
+
   function minutesOf(service) {
     return Number(service.duration === undefined || service.duration === null ? service.duration_minutes : service.duration)
   }
@@ -119,6 +153,16 @@
   function freeValid(service) {
     const cents = service.price_cents
     return minutesOf(service) === FREE_DURATION_MINUTES && (cents === undefined || cents === null || cents === '' || Number(cents) === 0)
+  }
+
+  // ep 5674 (2026-12-04) keeps the stored description when a create or the
+  // revision-1 placeholder activation sends none. Returns the text to accept
+  // from the readback in that case, else null (the readback must match).
+  function keptFreeDescription(sent, current, canonical) {
+    const stored = String((canonical && canonical.public_description) || '')
+    if (sent !== '' || stored === '') return null
+    if (!current) return stored
+    return awaitingActivation(current) ? stored : null
   }
 
   function freeReady(value) {
@@ -158,9 +202,14 @@
     let controller = null
     let loaded = false
     let saved = { items: {}, days: [] }
+    // The zone stored on the server (availability_v3). A different zone on
+    // save goes through starter/set_timezone/v3 (shared controller).
+    let savedZone = ''
     let free = null
     let paid = null
     let hoursTimer = null
+    let saveRun = null
+    let saveButtons = []
 
     function remember(items) {
       const parsed = deps.calendar.fromItems(items)
@@ -168,6 +217,9 @@
       return parsed
     }
     let hoursVersion = 0
+    let hoursSavedVersion = 0
+    let hoursSendingVersion = 0
+    let changedDuringSave = false
     const textTimers = {}
     const lanes = {}
 
@@ -248,10 +300,21 @@
       return value
     }
 
+    // An older onboarding-calendar.js has no kept Paid call: nothing to do then.
+    async function keepPaidCall(method, intent) {
+      if (typeof controller[method] === 'function') return controller[method](intent)
+    }
+
+    function paidState(current) {
+      return { enabled: Boolean(current), title: current ? String(current.title || '') : undefined, price: wholeDollars(current) }
+    }
+
     async function load() {
       root.setAttribute('data-edit-calls-state', 'loading')
       try {
         const id = await controller.memberId()
+        // A calendar change that stopped halfway can have left the Paid call off.
+        await keepPaidCall('recoverPaidCall').catch(function (error) { warn('paid call recovery failed', error && error.message) })
         const results = await Promise.all([controller.post(STARTER_PATH, { member_id: id }), readFree(), readPaid()])
         const starter = results[0] || {}
         free = results[1]
@@ -261,11 +324,12 @@
         const freeService = activeService(free, 'free-call')
         const paidService = activeService(paid, 'paid-call')
         const state = {
-          free: { enabled: Boolean(freeService), description: String(free.public_description || '') },
-          paid: { enabled: Boolean(paidService), title: paidService ? String(paidService.title || '') : undefined, price: wholeDollars(paidService) },
+          free: { enabled: Boolean(freeService) && !awaitingActivation(freeService), description: String(free.public_description || '') },
+          paid: paidState(paidService),
         }
         if (parsed.hours) Object.assign(state, parsed.hours)
         if (starter.timezone) state.timezone = starter.timezone
+        savedZone = typeof starter.timezone === 'string' ? starter.timezone : ''
         editor.load(state)
         const google = availability.manager === 'calendar' && Boolean(starter.nylas_grant_id)
         editor.setStatus({
@@ -287,6 +351,7 @@
     function scheduleHours() {
       if (!loaded) return
       hoursVersion++
+      markChanged()
       if (hoursTimer !== null) win.clearTimeout(hoursTimer)
       hoursTimer = win.setTimeout(function () {
         hoursTimer = null
@@ -305,16 +370,27 @@
       return serial('hours', async function () {
         if (editor.validate()) return false
         const version = hoursVersion
+        hoursSendingVersion = version
         root.setAttribute('data-edit-calls-hours', 'saving')
         try {
           await controller.save(editor)
           root.setAttribute('data-edit-calls-hours', 'saved')
+          hoursSavedVersion = version
           if (version === hoursVersion) editor.setStatus({ hoursSaved: true })
           return true
         } catch (error) {
           warn('hours save failed', error && error.message)
           root.setAttribute('data-edit-calls-hours', 'error')
-          showError(COPY.hoursFailed)
+          if (error && error.timezoneRefused) {
+            // Nothing changed on the server: put the select back to the saved
+            // zone and show why (a 400 carries the server's own message, for
+            // example "You have upcoming calls...").
+            if (error.savedTimezone) editor.load({ timezone: error.savedTimezone })
+            const message = error.status === 400 && error.data && typeof error.data.message === 'string' ? error.data.message : ''
+            showError(message || COPY.timezoneFailed)
+          } else {
+            showError(COPY.hoursFailed)
+          }
           return false
         }
       })
@@ -330,7 +406,8 @@
           free = await readFree()
           let current = activeService(free, 'free-call')
           if (!want) {
-            if (!current) return setRow('free', 'saved', COPY.freeOff)
+            // A placeholder is already off for Brands: nothing to disable.
+            if (!current || awaitingActivation(current)) return setRow('free', 'saved', COPY.freeOff)
             setRow('free', 'saving')
             await controller.post(FREE + 'disable/v3', {
               config_id: current.config_id,
@@ -359,7 +436,8 @@
             current = activeService(free, 'free-call')
             if (!current && !freeReady(free)) return setRow('free', 'blocked', COPY.freeBlocked)
           }
-          if (current && freeValid(current) && String(free.public_description || '') === description) {
+          // A placeholder always needs the save: the save is what turns it on.
+          if (current && !awaitingActivation(current) && freeValid(current) && String(free.public_description || '') === description) {
             return setRow('free', 'saved', COPY.saved)
           }
           setRow('free', 'saving')
@@ -371,8 +449,14 @@
           })
           const canonical = await readFree()
           const saved = activeService(canonical, 'free-call')
-          if (!saved || !freeValid(saved)) throw new Error('free-call settings did not match the 30-minute/$0 readback')
-          if (String(canonical.public_description || '') !== description) throw new Error('free-call description did not match the readback')
+          if (!saved || !freeValid(saved) || awaitingActivation(saved)) throw new Error('free-call settings did not match the 30-minute/$0 readback')
+          const kept = keptFreeDescription(description, current, canonical)
+          if (kept !== null) {
+            // Show the kept text so the next save sends it, not "" again.
+            if (input) input.value = kept
+          } else if (String(canonical.public_description || '') !== description) {
+            throw new Error('free-call description did not match the readback')
+          }
           free = canonical
           setRow('free', 'saved', COPY.saved)
         } catch (error) {
@@ -382,6 +466,18 @@
       })
     }
 
+    function paidBlank() {
+      return ['title', 'price'].every(function (key) {
+        const input = field('paid', key)
+        return !input || !String(input.value || '').trim()
+      })
+    }
+
+    function showPaid(current) {
+      editor.load({ paid: paidState(current) })
+      setRow('paid', 'saved', COPY.saved)
+    }
+
     function syncPaid() {
       if (!loaded) return Promise.resolve()
       return serial('paid', async function () {
@@ -389,8 +485,10 @@
         if (!toggle) return
         const want = Boolean(toggle.checked)
         try {
+          const before = activeService(paid, 'paid-call')
           paid = await readPaid()
           const current = activeService(paid, 'paid-call')
+          if (want && toggle.checked && current && !before && paidBlank()) return showPaid(current)
           if (!want) {
             if (!current) return setRow('paid', 'saved', COPY.paidOff)
             setRow('paid', 'saving')
@@ -402,6 +500,7 @@
             const canonical = await readPaid()
             if (activeService(canonical, 'paid-call')) throw new Error('paid-call service stayed active after disable')
             paid = canonical
+            await keepPaidCall('forgetPaidCall')
             return setRow('paid', 'saved', COPY.paidOff)
           }
           const titleInput = field('paid', 'title')
@@ -417,6 +516,7 @@
           if (intent.error) return setRow('paid', 'invalid', intent.error)
           if (current && current.title === intent.title && Number(current.price_cents) === intent.price_cents &&
               minutesOf(current) === intent.duration_minutes) {
+            await keepPaidCall('updatePaidCall', intent)
             return setRow('paid', 'saved', COPY.saved)
           }
           setRow('paid', 'saving')
@@ -435,6 +535,7 @@
             throw new Error('paid-call settings did not match the readback')
           }
           paid = canonical
+          await keepPaidCall('updatePaidCall', intent)
           setRow('paid', 'saved', COPY.saved)
         } catch (error) {
           warn('paid call save failed', error && error.message)
@@ -448,14 +549,44 @@
       if (!loaded) return
       const freeToggle = field('free', 'enabled')
       const paidToggle = field('paid', 'enabled')
-      const freeActive = (function () { try { return Boolean(activeService(free, 'free-call')) } catch (_e) { return true } })()
+      const freeActive = (function () { try { const service = activeService(free, 'free-call'); return Boolean(service) && !awaitingActivation(service) } catch (_e) { return true } })()
       const paidActive = (function () { try { return Boolean(activeService(paid, 'paid-call')) } catch (_e) { return true } })()
-      if (freeToggle && freeToggle.checked && !freeActive) syncFree()
-      if (paidToggle && paidToggle.checked && !paidActive) syncPaid()
+      const retryFree = Boolean(freeToggle && freeToggle.checked && !freeActive)
+      const retryPaid = Boolean(paidToggle && paidToggle.checked && !paidActive)
+      if ((retryFree || retryPaid) && !saveRun) markChanged()
+      if (retryFree) syncFree()
+      if (retryPaid) syncPaid()
+    }
+
+    // After a Google pop-up: read the new services and show a Paid call that came
+    // back, unless the switch is on with a title or price (they can be unsaved
+    // edits). paidKept false = the Paid call could not be put back, so do not
+    // save it again at once. Returns true when a Paid call is on.
+    async function afterConnect(result) {
+      if (!loaded) return
+      const before = activeService(paid, 'paid-call')
+      try {
+        const results = await Promise.all([readFree(), readPaid()])
+        free = results[0]
+        paid = results[1]
+      } catch (error) {
+        warn('settings read after connect failed', error && error.message)
+        return
+      }
+      const current = activeService(paid, 'paid-call')
+      const toggle = field('paid', 'enabled')
+      if (current && !before && toggle && (!toggle.checked || paidBlank())) showPaid(current)
+      if (result && result.paidKept === false && !current) {
+        setRow('paid', 'error', COPY.paidFailed)
+        return false
+      }
+      retryBlocked()
+      return Boolean(current)
     }
 
     function scheduleText(name, sync) {
       if (!loaded) return
+      markChanged()
       if (textTimers[name] !== undefined) win.clearTimeout(textTimers[name])
       textTimers[name] = win.setTimeout(function () {
         delete textTimers[name]
@@ -468,7 +599,126 @@
         win.clearTimeout(textTimers[name])
         delete textTimers[name]
       }
-      if (loaded) sync()
+      if (!loaded) return
+      markChanged()
+      sync()
+    }
+
+    // ---- Save button (Kaeser 2026-12-03) ----
+
+    function inCallsArea(selector) {
+      const found = Array.prototype.slice.call(root.querySelectorAll(selector))
+      // The button can sit below the Calls block in the same Webflow tab pane.
+      const pane = typeof root.closest === 'function' ? root.closest('[data-w-tab]') : null
+      if (pane) pane.querySelectorAll(selector).forEach(function (el) { if (found.indexOf(el) === -1) found.push(el) })
+      return found
+    }
+
+    function setSaveButtons(enabled, busy) {
+      saveButtons.forEach(function (button) {
+        button.setAttribute('aria-disabled', String(!enabled))
+        if (busy) button.setAttribute('aria-busy', 'true')
+        else button.removeAttribute('aria-busy')
+        // A Webflow button component can wrap the native button.
+        const natives = button.tagName === 'BUTTON' ? [button] : Array.prototype.slice.call(button.querySelectorAll('button'))
+        natives.forEach(function (native) { native.disabled = !enabled })
+      })
+    }
+
+    function setSave(state, message) {
+      root.setAttribute('data-edit-calls-save', state)
+      inCallsArea(SAVE_STATUS).forEach(function (output) { output.textContent = message || '' })
+    }
+
+    // A new change makes an earlier Save result out of date.
+    function markChanged() {
+      if (saveRun) {
+        changedDuringSave = true
+        return
+      }
+      if (!root.getAttribute('data-edit-calls-save')) return
+      setSave('changed', '')
+    }
+
+    function pendingChanges() {
+      if (!loaded) return false
+      if (saveRun || hoursTimer !== null || Object.keys(textTimers).length) return true
+      return Object.keys(lanes).some(function (name) { return Boolean(lanes[name].running) })
+    }
+
+    function rowSaved(name) {
+      const row = service(name)
+      if (!row || !field(name, 'enabled')) return true
+      return row.getAttribute('data-edit-calls-state') === 'saved'
+    }
+
+    // The explicit Save: the same writers as the autosave, run now and checked.
+    function saveAll() {
+      if (!loaded) return Promise.resolve('not-loaded')
+      if (saveRun) return saveRun
+      saveRun = (async function () {
+        setSave('saving', COPY.saving)
+        setSaveButtons(false, true)
+        changedDuringSave = false
+        try {
+          Object.keys(textTimers).forEach(function (name) {
+            win.clearTimeout(textTimers[name])
+            delete textTimers[name]
+          })
+          const hoursLane = lanes.hours
+          const hoursCovered = Boolean(hoursLane && hoursLane.running &&
+            (hoursLane.again || hoursSendingVersion === hoursVersion))
+          const hoursPending = !hoursCovered && (hoursTimer !== null || hoursVersion !== hoursSavedVersion ||
+            root.getAttribute('data-edit-calls-hours') === 'error')
+          cancelHoursTimer()
+          let hoursOk = true
+          const hoursError = editor.validate()
+          if (hoursError) {
+            showError(hoursError)
+            hoursOk = false
+          } else if (hoursPending) {
+            hoursOk = await saveHours()
+          } else if (hoursCovered) {
+            hoursOk = await hoursLane.running
+          }
+          await Promise.all([syncFree(), syncPaid()])
+          const ok = hoursOk && root.getAttribute('data-edit-calls-hours') !== 'error' && rowSaved('free') && rowSaved('paid')
+          if (ok && (changedDuringSave || hoursTimer !== null || Object.keys(textTimers).length)) {
+            setSave('changed', '')
+            return 'changed'
+          }
+          setSave(ok ? 'saved' : 'error', ok ? COPY.saveDone : COPY.saveSome)
+          return ok ? 'saved' : 'error'
+        } catch (error) {
+          warn('save failed', error && error.message)
+          setSave('error', COPY.saveFailed)
+          return 'error'
+        } finally {
+          saveRun = null
+          setSaveButtons(true)
+        }
+      })()
+      return saveRun
+    }
+
+    function onSaveClick(event) {
+      // The button may sit in a form or be a link: never submit or navigate.
+      if (event && typeof event.preventDefault === 'function') event.preventDefault()
+      if (!loaded || saveRun) return
+      saveAll()
+    }
+
+    function onBeforeUnload(event) {
+      if (!pendingChanges()) return undefined
+      event.preventDefault()
+      event.returnValue = ''
+      return ''
+    }
+
+    function wireSave() {
+      saveButtons = inCallsArea(SAVE)
+      saveButtons.forEach(function (button) { button.addEventListener('click', onSaveClick) })
+      setSaveButtons(false)
     }
 
     function rowName(target) {
@@ -479,14 +729,8 @@
     function onClick(event) {
       const target = event.target
       if (!target || typeof target.closest !== 'function') return
-      const disconnect = target.closest(DISCONNECT)
-      if (disconnect && root.contains(disconnect)) {
-        // A real link keeps its authored href; anything else goes to the dashboard.
-        if (disconnect.tagName === 'A' && disconnect.getAttribute('href')) return
-        event.preventDefault()
-        win.location.assign(DASHBOARD_CALENDAR_URL)
-        return
-      }
+      // Disconnect is handled by the shared module (wireDisconnect).
+      if (target.closest(DISCONNECT)) return
       if (target.closest('[data-day]')) return scheduleHours()
       const action = target.closest('[data-calls-step-action]')
       if (action && HOURS_ACTIONS.indexOf(action.getAttribute('data-calls-step-action')) !== -1) scheduleHours()
@@ -502,6 +746,9 @@
         return
       }
       if (name === 'paid') {
+        if (loaded && key === 'enabled' && !target.checked) {
+          keepPaidCall('forgetPaidCall').catch(function (error) { warn('paid call terms not cleared', error && error.message) })
+        }
         if (key === 'enabled' || key === 'title' || key === 'price') flushText('paid', syncPaid)
         return
       }
@@ -554,8 +801,26 @@
         baseItems: function () { return saved },
         onSaved: remember,
         beforeSave: cancelHoursTimer,
+        savedTimezone: function () { return savedZone },
+        onTimezoneSaved: function (zone) { savedZone = zone },
         onCalendarStatus: function () { retryBlocked() },
         connectSelector: CONNECT,
+        disconnectSelector: DISCONNECT,
+        // grants/delete/v3 can end services on the Google calendar: show what
+        // the server has now (load() reads the hours, Free and Paid again).
+        // A refused Disconnect changed nothing, so its message stays.
+        // Returns true when a Paid call is on.
+        afterDisconnect: async function (result) {
+          if (result && result.removed) return (await load()) && Boolean(activeService(paid, 'paid-call'))
+          try {
+            return Boolean(activeService(await readPaid(), 'paid-call'))
+          } catch (error) {
+            warn('settings read after disconnect failed', error && error.message)
+            return false
+          }
+        },
+        // A Google pop-up ended: the new calendar has new services.
+        afterConnect,
       })
       // This page is the Google pop-up return: the shared module finishes it.
       if (controller.setupGoogle()) return 'google-return'
@@ -567,9 +832,13 @@
       root.addEventListener('click', onClick)
       root.addEventListener('change', onChange)
       root.addEventListener('input', onInput)
+      wireSave()
+      if (typeof win.addEventListener === 'function') win.addEventListener('beforeunload', onBeforeUnload)
       if (typeof win.document.addEventListener === 'function') win.document.addEventListener(STRIPE_EVENT, onStripe)
       if (!(await load())) return 'load-failed'
       controller.wireConnect(root, editor)
+      controller.wireDisconnect(root, editor)
+      setSaveButtons(true)
       return 'ready'
     }
 
@@ -577,10 +846,10 @@
       if (win.console) win.console.warn.apply(win.console, ['[edit-profile-calls]'].concat(Array.prototype.slice.call(arguments)))
     }
 
-    return { mount, load, saveHours, syncFree, syncPaid }
+    return { mount, load, saveHours, syncFree, syncPaid, saveAll }
   }
 
-  const exported = { bootAllowed, paidBlocker, paidIntent, createEditCalls, ROUTE }
+  const exported = { bootAllowed, paidBlocker, paidIntent, createEditCalls, ROUTE, ROUTES }
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = exported
     return

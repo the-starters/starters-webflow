@@ -2333,6 +2333,66 @@ test('a stale Free description readback leaves the editor open and reports an er
   assert.equal(result.events.some((event) => event.type === 'starterFreeCallWriteSuccess'), false)
 })
 
+test('a placeholder activation with an empty field accepts the description the server kept (ep 5674, 2026-12-04)', async () => {
+  const result = load({
+    initial: canonical({
+      public_description: 'Kept intro',
+      services: [service({ revision: 1, sync_status: null })],
+    }),
+    routes: {
+      '/starter/free-call-settings/upsert/v3': ({ setState }) => {
+        setState(canonical({
+          public_description: 'Kept intro',
+          services: [service({ revision: 2, sync_status: 'ready' })],
+          readiness: { free_call_enabled: true, bookable: true },
+        }))
+        return { ok: true, status: 200, json: async () => ({ ok: true }) }
+      },
+    },
+  })
+  await settle()
+  await result.dom.open.dispatch('click')
+  result.dom.title.value = ''
+  result.dom.yes.checked = true
+  result.dom.no.checked = false
+  await result.dom.save.dispatch('click')
+  await settle()
+
+  const upsert = result.calls.find((call) => call.path === '/starter/free-call-settings/upsert/v3')
+  assert.equal(upsert.body.description, '')
+  assert.notEqual(result.document.documentElement.getAttribute('data-free-call-settings'), 'error')
+  assert.equal(result.events.some((event) => event.type === 'starterFreeCallWriteSuccess'), true)
+  assert.equal(result.dom.title.value, 'Kept intro', 'the field shows the kept text')
+})
+
+test('an empty description on a ready service still needs an exact readback', async () => {
+  const result = load({
+    initial: canonical({
+      public_description: 'Old description',
+      services: [service({ sync_status: 'ready' })],
+      readiness: { free_call_enabled: true, bookable: true },
+    }),
+    routes: {
+      '/starter/free-call-settings/upsert/v3': ({ setState }) => {
+        setState(canonical({
+          public_description: 'Old description',
+          services: [service({ revision: 5, sync_status: 'ready' })],
+          readiness: { free_call_enabled: true, bookable: true },
+        }))
+        return { ok: true, status: 200, json: async () => ({ ok: true }) }
+      },
+    },
+  })
+  await settle()
+  await result.dom.open.dispatch('click')
+  result.dom.title.value = ''
+  await result.dom.save.dispatch('click')
+  await settle()
+
+  assert.equal(result.document.documentElement.getAttribute('data-free-call-settings'), 'error')
+  assert.match(result.dom.status.textContent, /description did not match canonical readback/)
+})
+
 test('a guarded Free update mirrors the error to both outputs and clears the native block on retry', async () => {
   let attempts = 0
   const active = canonical({

@@ -170,12 +170,12 @@
       }
     },
     "v3/build-profile/submit-writer.js": {
-      "candidateCharacters": 24966,
-      "candidateSha256": "45f770e50c536116c61dbb1a233439649d7ac715820ddc73388fa07115138689",
+      "candidateCharacters": 29744,
+      "candidateSha256": "c82cf100c9fdb0892d464a74711ebc074d8d6f97864757e9c4dec0b8287d6bf2",
       "transformation": {
         "kind": "whitespace_plus_idempotency_guard_plus_behavior_change",
         "guardKey": "buildProfileSubmitWriter",
-        "restoreTrailingWhitespace": { "536": "          " },
+        "restoreTrailingWhitespace": { "619": "          " },
         "terminalNewlinesRemoved": 0,
         "liveCaptureAsset": "v3/profile-form/build-submit-writer-published.capture.txt"
       }

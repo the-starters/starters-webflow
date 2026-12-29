@@ -225,7 +225,17 @@
         }
         if (!entry.inFlight) {
           const runAttempt = function () {
-            if (!previousRun) return entry.attempt.run()
+            if (!previousRun) {
+              /* A refusal thrown before the command starts (the booking
+                 notice recheck) must still reach the cleanup below. Thrown
+                 straight out of runBooking, it left state.active set and
+                 every later request on the page failed until a refresh. */
+              try {
+                return entry.attempt.run()
+              } catch (error) {
+                return Promise.reject(error)
+              }
+            }
             try {
               return previousRun(container, fingerprint, function () {
                 return { run: function () { return state.attempts.get(fingerprint).attempt.run() } }
@@ -291,6 +301,24 @@
     const minimumStartMs = Number(nowMs === undefined ? Date.now() : nowMs) +
       minimumBookingNoticeMinutes() * 60 * 1000
     return Number.isFinite(start) && start >= minimumStartMs
+  }
+
+  // The earliest start a loaded calendar may offer for this config.
+  function calendarNoticeFloorMs(config, nowMs) {
+    const resolvedNowMs = Number(nowMs === undefined ? Date.now() : nowMs)
+    return (
+      String((config && config.booking_id) || '').trim()
+        ? Math.floor(resolvedNowMs / 1000) * 1000
+        : resolvedNowMs
+    ) + minimumBookingNoticeMinutes(config) * 60 * 1000
+  }
+
+  /* The load-time floor, measured again now. A calendar left open drifts: a
+     time that met the notice at load can fall inside it before the visitor
+     confirms. */
+  function slotStillMeetsCalendarNotice(slot, config, nowMs) {
+    const start = Number(slot && slot.start)
+    return Number.isFinite(start) && start >= calendarNoticeFloorMs(config, nowMs)
   }
 
   function isValidGuestEmail(email) {
@@ -519,12 +547,7 @@
 
   function normalizeAvailabilitySlots(result, config, nowMs) {
     const durationMs = Number(config && config.duration) * 60 * 1000
-    const resolvedNowMs = Number(nowMs === undefined ? Date.now() : nowMs)
-    const minimumStartMs = (
-      String((config && config.booking_id) || '').trim()
-        ? Math.floor(resolvedNowMs / 1000) * 1000
-        : resolvedNowMs
-    ) + minimumBookingNoticeMinutes(config) * 60 * 1000
+    const minimumStartMs = calendarNoticeFloorMs(config, nowMs)
     const rows = Array.isArray(result && result.time_slots) ? result.time_slots : []
     return rows.map(function (slot) {
       const startSeconds = Number(slot && slot.start_time)
@@ -2656,6 +2679,26 @@
     let selectedDate = ''
     let selectedSlot = null
     let confirmationPending = false
+    /* Caller-supplied candidates (F08 pending offers) keep their caller's
+       rules. Server availability is rechecked against the notice window each
+       time the times are drawn and again on confirm. */
+    const recheckNotice = !Array.isArray(settings.slots)
+    // Set while an uncertain request waits for its same-key retry. That retry
+    // must reach the server even after the slot ages out: the server decides.
+    let awaitingSameRetry = false
+    function slotStillOffered(slot) {
+      return !recheckNotice || slotStillMeetsCalendarNotice(slot, config)
+    }
+    // Stale times stay in place, deselected and disabled, so the list does not
+    // jump under the visitor's pointer. The next redraw leaves them out.
+    const staleTimeButtons = new WeakSet()
+    function disableStaleTimes() {
+      Array.from(times.querySelectorAll('[data-paid-calendar-slot]')).forEach(function (button) {
+        if (slotStillOffered({ start: Number(button.getAttribute('data-paid-calendar-slot')) })) return
+        button.disabled = true
+        staleTimeButtons.add(button)
+      })
+    }
 
     function groupSlots() {
       groups = {}
@@ -2856,7 +2899,12 @@
     function renderTimes() {
       clearSelection()
       times.textContent = ''
-      groups[selectedDate].forEach(function (slot) {
+      const offered = (groups[selectedDate] || []).filter(slotStillOffered)
+      if (!offered.length) {
+        setStatus('No times are left on this day. Please choose another date.', 'empty')
+        return
+      }
+      offered.forEach(function (slot) {
         const button = global.document.createElement('button')
         button.type = 'button'
         button.textContent = new Intl.DateTimeFormat('en-US', {
@@ -2964,6 +3012,12 @@
             : confirmationPending ? 'pending' : 'disabled')
         return
       }
+      if (!awaitingSameRetry && !slotStillOffered(selectedSlot)) {
+        clearSelection()
+        disableStaleTimes()
+        setStatus(STALE_SLOT_ERROR, 'error')
+        return
+      }
       if (details && !showingDetails) {
         setDetailsVisible(true)
         return
@@ -3027,6 +3081,7 @@
         )
       } finally {
         confirmationPending = false
+        awaitingSameRetry = retrySameBooking
         if (isCurrent()) {
           if (details) {
             details.setBusy(retrySameBooking)
@@ -3039,7 +3094,7 @@
             $(calendarHost).datepicker('option', 'disabled', retrySameBooking)
           }
           Array.from(times.querySelectorAll('[data-paid-calendar-slot]')).forEach(function (button) {
-            button.disabled = retrySameBooking
+            button.disabled = retrySameBooking || staleTimeButtons.has(button)
           })
           setConfirmDisabled(!selectedSlot)
           timezoneControl.select.disabled = retrySameBooking
