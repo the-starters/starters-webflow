@@ -1,6 +1,6 @@
 # Google sign-up recovery wiring
 
-Status: draft, 2026-12-22. Not installed. Needs one site Head Code tag; a jsDelivr tag alone does not activate it.
+Status: closed-window line live since 2026-12-22 (site Head Code pin `v1.59.792`). The Facebook app hint is not installed; it needs a new tag and a pin move.
 
 `v3/signup-google-recovery.js` gives a visitor a next step when the "Continue with Google" window closes, or is blocked, before the sign-up is complete. Memberstack writes nothing on the page in that case.
 
@@ -24,6 +24,17 @@ Status: draft, 2026-12-22. Not installed. Needs one site Head Code tag; a jsDeli
 Login windows are ignored; login copy belongs to `v3/auth-route.js`. `v3/native-form-diagnostics.js` stays an observer that never changes the page, and its `brand_signup` receipt stays open, so a later success is still recorded.
 
 Known limit: an in-app browser that opens Google in the same view sends no event, so no line shows.
+
+## Facebook app hint
+
+Inside the Facebook app no closed-window event has arrived, most likely because Google opens in the same view. So one line shows directly above the Google button of each `form[data-ms-form="signup"]` as soon as the script runs: "In the Facebook app, sign-up works best with the email form."
+
+- Shown: user agent with `FBAN`, `FBAV` or `FB_IAB` (iPhone and Android).
+- Not shown: Messenger, Instagram, Safari, Chrome, desktop browsers, and every login form.
+- The Google button stays usable. The hint sends no event.
+- Forms added to the page after the script runs get no hint. On 2026-12-29 the forms on `/sign-up`, `/hire/*`, `/learn/*` and `/quiz` are in the page source.
+
+Reason (60 days to 2026-12-29, account within 10 minutes of the first try): Google 13 of 24, email 30 of 35.
 
 ## Install
 

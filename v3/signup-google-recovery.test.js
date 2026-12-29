@@ -5,6 +5,8 @@ const test = require('node:test')
 const vm = require('node:vm')
 
 const source = fs.readFileSync(path.join(__dirname, 'signup-google-recovery.js'), 'utf8')
+const HINT = 'In the Facebook app, sign-up works best with the email form.'
+const FACEBOOK_IOS = 'Mobile/22G86 [FBAN/FBIOS;FBAV/530.0]'
 const COPY = 'Google sign-up did not finish. Try again or use the email form.'
 
 class Node {
@@ -39,7 +41,7 @@ class Node {
   scrollIntoView() { this.scrolled = true }
 }
 
-function page({ userAgent = 'Safari', tracker = true } = {}) {
+function page({ userAgent = 'Safari', tracker = true, formType = 'signup' } = {}) {
   const listeners = {}
   const events = []
   const form = new Node()
@@ -54,7 +56,14 @@ function page({ userAgent = 'Safari', tracker = true } = {}) {
     addEventListener(type, listener) { (listeners[type] ||= []).push(listener) },
   }
   if (tracker) window.StartersTrack = { track: (name, props) => events.push([name, { ...props }]) }
-  const context = vm.createContext({ window, document: { createElement: () => new Node() } })
+  const context = vm.createContext({ window, document: {
+    createElement: () => new Node(),
+    querySelectorAll(selector) {
+      const match = selector.match(/^form\[data-ms-form="(\w+)"\] \[data-ms-auth-provider="google"\]$/)
+      if (!match) throw new Error(`unexpected ${selector}`)
+      return match[1] === formType ? [button] : []
+    },
+  } })
   const boot = () => vm.runInContext(source, context)
   boot()
   const fire = (type, event = {}) => (listeners[type] || []).forEach((listener) => listener(event))
@@ -66,6 +75,7 @@ function page({ userAgent = 'Safari', tracker = true } = {}) {
     popup: (detail) => fire('memberstack:popup', {
       detail: { status: 'closed', action: 'signup', provider: 'google', ...detail },
     }),
+    hints: () => form.children.filter((node) => node.textContent === HINT),
     messages: () => form.children.filter((node) => node.textContent === COPY),
   }
 }
@@ -152,4 +162,39 @@ test('the line still shows when analytics is not on the page', () => {
   view.clickGoogle()
   view.popup()
   assert.equal(view.messages().length, 1)
+})
+
+test('the Facebook app gets one hint directly above the Google button, before any tap', () => {
+  for (const userAgent of [FACEBOOK_IOS, 'Chrome/156 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/530.0]']) {
+    const view = page({ userAgent })
+    view.boot()
+    const [hint] = view.hints()
+    assert.deepEqual(view.form.children, [view.email, hint, view.button, view.footer])
+    assert.deepEqual(view.events, [])
+  }
+})
+
+test('browsers other than the Facebook app get no hint', () => {
+  for (const userAgent of [
+    'Version/18.6 Mobile/15E148 Safari/604.1',
+    'Chrome/156 Mobile Safari/537.36',
+    'Mobile/22G86 Instagram 390.0.0.0',
+    'Mobile/22G86 [FBAN/MessengerForiOS;FBAV/530.0]',
+    'Chrome/156 Mobile Safari/537.36 [FB_IAB/Orca-Android;FBAV/530.0]',
+  ]) assert.equal(page({ userAgent }).hints().length, 0, userAgent)
+})
+
+test('a login form gets no hint in the Facebook app', () => {
+  assert.equal(page({ userAgent: FACEBOOK_IOS, formType: 'login' }).hints().length, 0)
+})
+
+test('the hint stays when the closed-window line shows and is removed', () => {
+  const view = page({ userAgent: FACEBOOK_IOS })
+  view.clickGoogle()
+  view.popup()
+  assert.equal(view.hints().length, 1)
+  assert.equal(view.messages().length, 1)
+  view.submit()
+  assert.equal(view.hints().length, 1)
+  assert.equal(view.messages().length, 0)
 })

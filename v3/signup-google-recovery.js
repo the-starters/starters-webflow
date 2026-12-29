@@ -8,11 +8,16 @@
  * this script shows one line under the Google button and sends one analytics
  * event, `signup_provider_unfinished`.
  *
+ * Inside the Facebook app that event has never arrived, most likely because
+ * Google opens in the same view. So there one hint shows above the Google
+ * button of each sign-up form before the tap. No other browser gets the hint.
+ *
  * It never opens or closes a window, reads a form value, sends a request, or
  * changes the form. Sign-up only: login copy belongs to auth-route.js.
  *
  * Why (2026-12-22, 60 days): on phones 61% of first Google sign-up attempts
- * had a new account within 10 minutes, against 89% for email.
+ * had a new account within 10 minutes, against 89% for email. Inside the
+ * Facebook app (2026-12-29, 60 days): 13 of 24 for Google, 30 of 35 for email.
  *
  * Wiring: docs/wiring/SIGNUP-GOOGLE-RECOVERY-WIRING.md
  */
@@ -23,6 +28,9 @@
   window.__startersSignupGoogleRecoveryBooted = true
 
   var PROVIDER_SELECTOR = '[data-ms-auth-provider="google"]'
+  var SIGNUP_FORM_SELECTOR = 'form[data-ms-form="signup"]'
+  var HINT_ATTRIBUTE = 'data-starters-signup-facebook-hint'
+  var HINT_TEXT = 'In the Facebook app, sign-up works best with the email form.'
   var MESSAGE_ATTRIBUTE = 'data-starters-signup-google-recovery'
   var MESSAGE_TEXT = 'Google sign-up did not finish. Try again or use the email form.'
 
@@ -34,16 +42,21 @@
     message = null
   }
 
+  function createLine(attribute, text, margin) {
+    var line = document.createElement('p')
+    line.setAttribute(attribute, '')
+    line.style.margin = margin
+    line.style.fontSize = '0.875rem'
+    line.style.textAlign = 'center'
+    line.textContent = text
+    return line
+  }
+
   function showMessage(button) {
     clearMessage()
     if (!button.parentNode) return
-    message = document.createElement('p')
-    message.setAttribute(MESSAGE_ATTRIBUTE, '')
+    message = createLine(MESSAGE_ATTRIBUTE, MESSAGE_TEXT, '0.5rem 0 0')
     message.setAttribute('role', 'alert')
-    message.style.margin = '0.5rem 0 0'
-    message.style.fontSize = '0.875rem'
-    message.style.textAlign = 'center'
-    message.textContent = MESSAGE_TEXT
     button.parentNode.insertBefore(message, button.nextSibling)
     // The button is the last item of the sign-up modal, so the line can land
     // below the visible part of a phone screen.
@@ -55,6 +68,19 @@
     if (/Instagram/i.test(userAgent)) return 'instagram'
     if (/FBAN|FBAV|FB_IAB/i.test(userAgent)) return 'facebook'
     return 'none'
+  }
+
+  function isFacebookApp() {
+    // Messenger sends the same Facebook tokens, but the hint names the Facebook app.
+    var userAgent = String((window.navigator && window.navigator.userAgent) || '')
+    return inAppBrowser() === 'facebook' && !/Messenger|Orca-Android/i.test(userAgent)
+  }
+
+  function showFacebookHints() {
+    var buttons = document.querySelectorAll(SIGNUP_FORM_SELECTOR + ' ' + PROVIDER_SELECTOR)
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].parentNode.insertBefore(createLine(HINT_ATTRIBUTE, HINT_TEXT, '0 0 0.5rem'), buttons[i])
+    }
   }
 
   function onPopup(event) {
@@ -85,4 +111,7 @@
   }, true)
   window.addEventListener('submit', clearMessage, true)
   window.addEventListener('memberstack:popup', onPopup)
+
+  // The file loads deferred, so the sign-up forms are already in the page.
+  if (isFacebookApp()) showFacebookHints()
 })()
