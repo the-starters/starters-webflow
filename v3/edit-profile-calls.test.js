@@ -1159,6 +1159,43 @@ test('a Paid call restored by the pop-up does not replace terms the Starter is e
   assert.equal(page.price.value, '300')
 })
 
+async function consultRestore(typed) {
+  const page = makePage({ fail: { [PAID_UPSERT]: 500 } })
+  page.win.activeProfile = { type: 'consult', last_update: 1 }
+  page.storage.set(KEEP, kept())
+  assert.equal(await page.controller.mount(), 'ready')
+  assert.equal(page.paidToggle.checked, true)
+  assert.equal(page.title.value, '')
+  assert.equal(page.price.value, '')
+  const signal = await connectReturn(page)
+  Object.entries(typed).forEach(([key, value]) => { page[key].value = value })
+  delete page.server.fail[PAID_UPSERT]
+  page.server.paid.services = [paidService({ title: 'Growth audit', price_cents: 25000 })]
+  page.storage.delete(KEEP)
+  await signal()
+  return page
+}
+
+test('Consult: a Paid call restored by the pop-up fills the blank title and price while the switch is forced on', async () => {
+  const page = await consultRestore({})
+  assert.equal(page.paidToggle.checked, true)
+  assert.equal(page.title.value, 'Growth audit')
+  assert.equal(page.price.value, '250')
+  await page.controller.saveAll()
+  assert.equal(page.root.getAttribute('data-edit-calls-save'), 'saved')
+  assert.equal(page.server.paid.services[0].title, 'Growth audit')
+  assert.equal(page.server.paid.services[0].price_cents, 25000)
+})
+
+test('Consult: a Paid call restored by the pop-up does not replace a title or a price the Starter typed', async () => {
+  const titled = await consultRestore({ title: 'New title' })
+  assert.equal(titled.title.value, 'New title')
+  assert.equal(titled.price.value, '')
+  const priced = await consultRestore({ price: '300' })
+  assert.equal(priced.title.value, '')
+  assert.equal(priced.price.value, '300')
+})
+
 // Every Paid save answers with an error; from the given try on, the server did save it.
 function lateUpsert(page, savedFrom) {
   const real = page.win.fetch

@@ -469,6 +469,9 @@ function editPage(pathname = '/starter-edit-profile-test', context = 'edit', vie
   const price = el('input', { 'data-call-settings-input': 'price' })
   const free = service('free', [description])
   const paid = service('paid', [title, price])
+  // Authored hidden on Edit Profile (live page 2026-12-29).
+  const requiredTag = paid.row.appendChild(el('div', { 'data-calls-step-element': 'required-tag' }))
+  requiredTag.hidden = true
   const day = (n) => el('button', { 'data-day': String(n), 'aria-pressed': n === 1 ? 'true' : 'false' })
   const windows = el('div', { 'data-calls-step-element': 'windows' }, [el('div', { 'data-calls-step-element': 'window' }, [
     select('window-start', '9:00 AM'), select('window-end', '6:00 PM'), el('button', { 'data-calls-step-action': 'remove-window' }),
@@ -485,7 +488,7 @@ function editPage(pathname = '/starter-edit-profile-test', context = 'edit', vie
   ])
   root.ownerDocument = { defaultView: { location: { pathname }, ...viewExtras }, createElement: (tag) => el(tag) }
   extra.hidden = true
-  return { root, free, paid, description, title, price, windows, extra, timezone, api: mount(root) }
+  return { root, free, paid, description, title, price, requiredTag, windows, extra, timezone, api: mount(root) }
 }
 
 test('to12h turns saved 24 h times into editor times and passes editor times through', () => {
@@ -1133,4 +1136,63 @@ test('Edit Profile gets no inline paid field messages from the calls step', () =
   title.value = 'ab'
   ;(root.listeners.focusout || []).forEach((listener) => listener({ target: title }))
   assert.equal(root.querySelectorAll('p').some((node) => node.getAttribute('data-calls-step-output') === 'field-error'), false)
+})
+
+// Kaeser 2026-12-29: a Consult Starter could not turn on the paid call in Edit
+// Profile. The page hides the Consult switch, and nothing turned the call on.
+const savedProfile = (type) => ({ type, last_update: 1798483937, data: {} })
+
+test('Edit Profile, Consult profile with no paid call: the paid call is on, its fields show and the Required tag shows', () => {
+  const page = editPage('/starter-edit-profile', 'edit', { activeProfile: savedProfile('consult') })
+  // What an older page script leaves while the switch is off.
+  page.price.disabled = true
+  page.title.disabled = true
+  page.api.load({ free: { enabled: false, description: '' }, paid: { enabled: false } })
+  assert.equal(page.paid.toggle.checked, true, 'the hidden switch is on, so the save writer creates the paid call')
+  assert.equal(page.paid.toggle.disabled, true, 'Consult cannot turn the required call off')
+  assert.equal(page.paid.panel.hidden, false, 'title and price are visible')
+  assert.equal(page.price.disabled, false)
+  assert.equal(page.title.disabled, false)
+  assert.equal(page.requiredTag.hidden, false)
+})
+
+test('Edit Profile, Consult profile with a paid call: the saved title and price stay', () => {
+  const page = editPage('/starter-edit-profile', 'edit', { activeProfile: savedProfile('consult') })
+  page.api.load({ paid: { enabled: true, title: 'Strategy call', price: 150 } })
+  assert.equal(page.paid.toggle.checked, true)
+  assert.equal(page.title.value, 'Strategy call')
+  assert.equal(page.price.value, '150')
+  assert.equal(page.paid.panel.hidden, false)
+})
+
+test('Edit Profile, Full profile: the paid switch keeps the saved state and the Required tag stays hidden', () => {
+  const page = editPage('/starter-edit-profile', 'edit', { activeProfile: savedProfile('full') })
+  page.api.load({ paid: { enabled: false } })
+  assert.equal(page.paid.toggle.checked, false)
+  assert.notEqual(page.paid.toggle.disabled, true)
+  assert.equal(page.paid.panel.hidden, true)
+  assert.equal(page.requiredTag.hidden, true)
+})
+
+test('Edit Profile: the Consult rule waits for the saved profile, not the empty placeholder', () => {
+  const timers = []
+  const view = { activeProfile: { type: 'consult', last_update: null, data: {} }, setTimeout: (fn) => { timers.push(fn); return timers.length } }
+  const page = editPage('/starter-edit-profile', 'edit', view)
+  page.api.load({ paid: { enabled: false } })
+  assert.equal(page.paid.toggle.checked, false, 'the placeholder type is not the saved type')
+  assert.equal(page.requiredTag.hidden, true)
+  assert.ok(timers.length > 0, 'the editor waits for the saved profile')
+  // The profile loader replaces the placeholder (canonical-profile-loader.js).
+  page.root.ownerDocument.defaultView.activeProfile = savedProfile('consult')
+  timers.shift()()
+  assert.equal(page.paid.toggle.checked, true)
+  assert.equal(page.paid.panel.hidden, false)
+  assert.equal(page.requiredTag.hidden, false)
+})
+
+test('Build Profile and onboarding do not read the Edit Profile type', () => {
+  const page = editPage('/starter-onboarding-v2', 'onboarding', { activeProfile: savedProfile('consult') })
+  page.api.load({ paid: { enabled: false } })
+  assert.notEqual(page.paid.toggle.checked, true)
+  assert.equal(page.requiredTag.hidden, true)
 })

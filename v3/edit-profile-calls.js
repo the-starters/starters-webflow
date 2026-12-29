@@ -466,6 +466,18 @@
       })
     }
 
+    function paidBlank() {
+      return ['title', 'price'].every(function (key) {
+        const input = field('paid', key)
+        return !input || !String(input.value || '').trim()
+      })
+    }
+
+    function showPaid(current) {
+      editor.load({ paid: paidState(current) })
+      setRow('paid', 'saved', COPY.saved)
+    }
+
     function syncPaid() {
       if (!loaded) return Promise.resolve()
       return serial('paid', async function () {
@@ -473,8 +485,10 @@
         if (!toggle) return
         const want = Boolean(toggle.checked)
         try {
+          const before = activeService(paid, 'paid-call')
           paid = await readPaid()
           const current = activeService(paid, 'paid-call')
+          if (want && toggle.checked && current && !before && paidBlank()) return showPaid(current)
           if (!want) {
             if (!current) return setRow('paid', 'saved', COPY.paidOff)
             setRow('paid', 'saving')
@@ -545,7 +559,7 @@
     }
 
     // After a Google pop-up: read the new services and show a Paid call that came
-    // back, unless the switch is already on (its title and price can be unsaved
+    // back, unless the switch is on with a title or price (they can be unsaved
     // edits). paidKept false = the Paid call could not be put back, so do not
     // save it again at once. Returns true when a Paid call is on.
     async function afterConnect(result) {
@@ -561,10 +575,7 @@
       }
       const current = activeService(paid, 'paid-call')
       const toggle = field('paid', 'enabled')
-      if (current && !before && toggle && !toggle.checked) {
-        editor.load({ paid: paidState(current) })
-        setRow('paid', 'saved', COPY.saved)
-      }
+      if (current && !before && toggle && (!toggle.checked || paidBlank())) showPaid(current)
       if (result && result.paidKept === false && !current) {
         setRow('paid', 'error', COPY.paidFailed)
         return false
