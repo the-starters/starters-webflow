@@ -262,12 +262,12 @@ test('a click whose event names two different conversations is refused, with no 
 
 /* ------------------------------ config ------------------------------ */
 
-test('the mode is one value in the source, client until JP connects the backend', () => {
+test('the mode is one value in the source: JP\'s backend', () => {
   const source = fs.readFileSync(path.join(__dirname, 'call-request-adapter.js'), 'utf8')
   const assignments = source.match(/const CALL_REQUEST_MODE = '[a-z]+'/g)
-  assert.deepEqual(assignments, ["const CALL_REQUEST_MODE = 'client'"])
-  assert.equal(api.CALL_REQUEST_MODE, 'client')
-  assert.equal(create({}, { window: null, hostname: STAGING }).mode, 'client')
+  assert.deepEqual(assignments, ["const CALL_REQUEST_MODE = 'server'"])
+  assert.equal(api.CALL_REQUEST_MODE, 'server')
+  assert.equal(create({}, { window: null, hostname: STAGING }).mode, 'server')
 })
 
 test('create refuses an unknown mode, role or a non-https apiBase', () => {
@@ -880,7 +880,7 @@ test('as a browser script it sets window.StartersCallRequestAdapter once', () =>
   vm.runInContext(source, context)
   const loaded = window.StartersCallRequestAdapter
   assert.equal(typeof loaded.create, 'function')
-  assert.equal(loaded.CALL_REQUEST_MODE, 'client')
+  assert.equal(loaded.CALL_REQUEST_MODE, 'server')
   vm.runInContext(source, context)
   assert.equal(window.StartersCallRequestAdapter, loaded)
 })

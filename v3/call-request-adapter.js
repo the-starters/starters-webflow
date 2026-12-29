@@ -1,21 +1,20 @@
 /**
  * Call request adapter for /messages.
  *
- * Every call request write the front end makes goes through this file, so
- * JP's booking backend replaces the staging client mode with one config
- * change. The hand-off contract (card custom data, endpoints, error reasons,
+ * Every call request write the front end makes goes through this file. The hand-off contract (card custom data, endpoints, error reasons,
  * browser events) is docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md. Keep the
  * two in step: v3/call-request-adapter.test.js checks that every endpoint,
  * event, reason and card field named here is also in the contract.
  *
  * CALL_REQUEST_MODE below is the one switch:
- * - 'client' (staging, the default until JP's endpoints exist): send posts
- *   the card as the signed-in Starter through the TalkJS Classic SDK, with
- *   call_request custom data and status open. Nothing else is written:
- *   change, cancel and decline answer backend_not_connected. Client mode is
- *   refused on every host except the staging site and localhost.
- * - 'server': send, change, cancel and decline POST to JP's endpoints with
- *   the member's Xano bearer, and JP's backend writes and edits the card.
+ * - 'server' (staging since 2026-12-29): send, change, cancel and decline
+ *   POST to JP's endpoints with the member's Xano bearer, and JP's backend
+ *   writes and edits the card. The endpoints accept test members only.
+ * - 'client' (staging before that, and the way back): send posts the card as
+ *   the signed-in Starter through the TalkJS Classic SDK, with call_request
+ *   custom data and status open. Nothing else is written: change, cancel and
+ *   decline answer backend_not_connected. Client mode is refused on every
+ *   host except the staging site and localhost.
  *
  * Book and decline raise cancelable window events
  * (starters:call-request-book, starters:call-request-decline) before
@@ -40,7 +39,7 @@
   'use strict'
 
   // The single switch between staging client mode and JP's endpoints.
-  const CALL_REQUEST_MODE = 'client'
+  const CALL_REQUEST_MODE = 'server'
 
   const MODES = Object.freeze(['client', 'server'])
   const ROLES = Object.freeze(['starter', 'brand'])

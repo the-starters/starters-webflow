@@ -5470,8 +5470,8 @@ node --test v3/messages-call-request.test.js v3/messages.test.js
 `call-request-card-actions.js` handles the Book this call and Decline buttons
 the `the-starters-3-0` theme draws on an open call request card (US-006), and
 Join on a confirmed one.
-JP's booking backend connects later; until then the buttons work in the
-adapter's client mode.
+On staging they work through JP's booking backend (the adapter's server mode)
+since 2026-12-29.
 
 - **Staging only.** `v3/messages.js` loads it, after the
   [call request adapter](#call-request-adapter), for Brands and Starters on
@@ -5510,10 +5510,11 @@ node --test v3/call-request-card-actions.test.js v3/messages.test.js
 `call-request-adapter.js` is the one place the Messages call request front end
 writes through: the Starter sends, changes or cancels a call request, and the
 Brand books or declines one from the card. `CALL_REQUEST_MODE` at the top of
-the file is the only switch. `'client'` (staging, until JP's booking backend
-exists) posts an open card as the Starter through the page's TalkJS session,
-on the staging site and localhost only, and writes nothing else. `'server'`
-calls JP's endpoints, `check` and the timezone save included. Book and decline raise the cancelable window events
+the file is the only switch. `'server'` (staging since 2026-12-29) calls JP's
+endpoints, `check` and the timezone save included. `'client'` (before that,
+and the way back) posts an open card as the Starter through the page's TalkJS
+session, on the staging site and localhost only, and writes nothing else. Book
+and decline raise the cancelable window events
 `starters:call-request-book` and `starters:call-request-decline`, so JP's
 booking flow can take over. When no listener takes a booking, `book()`
 answers `handled: false`, so the card's Book this call can fall back to the
