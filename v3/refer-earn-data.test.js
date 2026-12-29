@@ -87,6 +87,12 @@ const STATS_BODY = {
     },
 }
 const STATS_READY = { status: 200, body: STATS_BODY }
+/** Payouts as /stats sends them, newest first. STATS_BODY has none, like a backend from before them. */
+const PAYOUTS = [
+    { paidAt: '2026-12-22T12:00:00.000Z', amountCents: 30000, method: 'stripe', status: 'paid' },
+    { paidAt: '2026-12-15T12:00:00.000Z', amountCents: 125050, method: 'paypal', status: 'paid' },
+    { paidAt: '2025-11-15T12:00:00.000Z', amountCents: 60000, method: 'paypal', status: 'paid' },
+]
 const NOW = new Date('2026-12-09T12:00:00Z')
 
 test('talks to the staging function when the site sets an https address, else production', () => {
@@ -122,6 +128,19 @@ test('each referred Brand gets the row the earnings list draws', () => {
     same(row({ status: 'not_counted' }), { name: 'Glow Skincare', sub: 'Already a member before your code', status: 'out', date: 'Signed up 7 Dec', amt: '$0' })
     assert.equal(row({ status: 'counted', name: null }).name, 'A Brand')
     assert.equal(row({ status: 'something_new' }).status, 'out', 'an unknown status never reaches the page as is')
+})
+
+test('each payout gets the row the payout history draws: date, method, paid and amount', () => {
+    const { api } = load()
+    same(api.payoutRows(PAYOUTS), [
+        { name: '22 Dec 2026', sub: 'Stripe', status: 'paid', amt: '$300' },
+        { name: '15 Dec 2026', sub: 'PayPal', status: 'paid', amt: '$1,250.50' },
+        { name: '15 Nov 2025', sub: 'PayPal', status: 'paid', amt: '$600' },
+    ])
+    same(api.payoutRows([{ paidAt: null, amountCents: null, method: 'something_new', status: 'paid' }]), [{ name: 'Payout', sub: '', status: 'paid', amt: '—' }], 'nothing made up')
+
+    const odd = ['failed', 'voided', 'something_new', undefined].map((status) => ({ ...PAYOUTS[0], status }))
+    same(api.payoutRows([...odd, null]), [], 'only paid payouts: the page shows a status it does not know as "Scheduled"')
 })
 
 test('the totals panel: earned, the next bonus, pending, paid and every tier', () => {
@@ -247,6 +266,30 @@ test('hands the page its code, link and data in the shape the section embeds rea
     const paused = pageR()
     same(api.apply(paused, { state: 'suspended', join: null, stats: null }, NOW), { note: 'suspended', earningsFailed: false, rules: null })
     assert.deepEqual([paused.D, paused.DATA, paused.CODE], ['error', null, undefined], 'no code: the design sample never shows as theirs')
+})
+
+test('payout history: the payouts from /stats in their order, and an empty list when there are none', async () => {
+    const { api } = load()
+    const payouts = (stats) => {
+        const R = pageR()
+        api.apply(R, { state: 'ready', join: JOIN_READY.body, stats }, NOW)
+        return R.DATA.payouts
+    }
+    same(
+        payouts({ ...STATS_BODY, payouts: PAYOUTS }).map((p) => p.name),
+        ['22 Dec 2026', '15 Dec 2026', '15 Nov 2025'],
+    )
+    // The page says "No payouts yet" for an empty list, and breaks on anything that is not a list.
+    same(payouts({ ...STATS_BODY, payouts: [] }), [], 'not paid yet')
+    same(payouts(STATS_BODY), [], 'a backend that does not send payouts')
+    same(payouts({ ...STATS_BODY, payouts: null }), [])
+    same(payouts({ ...STATS_BODY, payouts: 'none' }), [])
+    same(payouts(null), [], '/stats failed')
+
+    const R = pageR()
+    load({ join: JOIN_READY, stats: { status: 200, body: { ...STATS_BODY, payouts: PAYOUTS.slice(0, 1) } } }, { R, memberstack: signedIn() })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    same(R.flushes[0].DATA.payouts, [{ name: '22 Dec 2026', sub: 'Stripe', status: 'paid', amt: '$300' }], 'on the page itself')
 })
 
 test('on the page: loads, fills window.ReferEarn, then lets the sections draw once', async () => {
