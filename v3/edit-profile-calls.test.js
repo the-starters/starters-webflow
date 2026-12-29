@@ -717,13 +717,47 @@ test('Free placeholder activation with an empty field keeps the stored descripti
   const placeholder = freeService({ revision: 1, sync_status: null })
   const page = await ready({ free: { services: [placeholder], readiness: { calendar_connected: true, availability_configured: true }, public_description: 'Hello' } })
   page.description.value = ''
-  page.description.dispatch('change')
+  // The placeholder loads with the switch off; the Starter turns it on.
+  page.freeToggle.checked = true
+  page.freeToggle.dispatch('change')
   await page.tick()
   const upserts = page.writesTo(FREE_UPSERT)
   assert.equal(upserts.length, 1)
   assert.equal(upserts[0].body.expected_revision, 1)
   assert.equal(page.freeRow.getAttribute('data-edit-calls-state'), 'saved')
   assert.equal(page.description.value, 'Hello')
+})
+
+test('Free placeholder: the switch loads off, because Brands cannot book it yet', async () => {
+  const placeholder = freeService({ revision: 1, sync_status: null })
+  const page = await ready({ free: { services: [placeholder], readiness: { calendar_connected: true, availability_configured: true }, public_description: 'Hello' } })
+  assert.equal(page.freeToggle.checked, false)
+  const synced = await ready({ free: { services: [freeService({ sync_status: 'ready' })], readiness: { calendar_connected: true, availability_configured: true }, public_description: 'Hello' } })
+  assert.equal(synced.freeToggle.checked, true)
+})
+
+test('Free placeholder: turning the switch on with the same description still saves, which activates it', async () => {
+  const placeholder = freeService({ revision: 1, sync_status: null })
+  const page = await ready({ free: { services: [placeholder], readiness: { calendar_connected: true, availability_configured: true }, public_description: 'Hello' } })
+  page.description.value = 'Hello'
+  page.freeToggle.checked = true
+  page.freeToggle.dispatch('change')
+  await page.tick()
+  const upserts = page.writesTo(FREE_UPSERT)
+  assert.equal(upserts.length, 1)
+  assert.equal(upserts[0].body.config_id, 11)
+  assert.equal(upserts[0].body.expected_revision, 1)
+  assert.equal(page.freeRow.getAttribute('data-edit-calls-state'), 'saved')
+})
+
+test('Free placeholder: with the switch off, a description change writes nothing', async () => {
+  const placeholder = freeService({ revision: 1, sync_status: '' })
+  const page = await ready({ free: { services: [placeholder], readiness: { calendar_connected: true, availability_configured: true }, public_description: 'Hello' } })
+  page.description.value = 'New text'
+  page.description.dispatch('change')
+  await page.tick()
+  assert.equal(page.writesTo(FREE_UPSERT).length, 0)
+  assert.equal(page.writesTo(FREE_DISABLE).length, 0)
 })
 
 test('Free edit of a ready service with an empty field still clears the description', async () => {
@@ -1123,6 +1157,43 @@ test('a Paid call restored by the pop-up does not replace terms the Starter is e
   await signal()
   assert.equal(page.title.value, 'New title')
   assert.equal(page.price.value, '300')
+})
+
+async function consultRestore(typed) {
+  const page = makePage({ fail: { [PAID_UPSERT]: 500 } })
+  page.win.activeProfile = { type: 'consult', last_update: 1 }
+  page.storage.set(KEEP, kept())
+  assert.equal(await page.controller.mount(), 'ready')
+  assert.equal(page.paidToggle.checked, true)
+  assert.equal(page.title.value, '')
+  assert.equal(page.price.value, '')
+  const signal = await connectReturn(page)
+  Object.entries(typed).forEach(([key, value]) => { page[key].value = value })
+  delete page.server.fail[PAID_UPSERT]
+  page.server.paid.services = [paidService({ title: 'Growth audit', price_cents: 25000 })]
+  page.storage.delete(KEEP)
+  await signal()
+  return page
+}
+
+test('Consult: a Paid call restored by the pop-up fills the blank title and price while the switch is forced on', async () => {
+  const page = await consultRestore({})
+  assert.equal(page.paidToggle.checked, true)
+  assert.equal(page.title.value, 'Growth audit')
+  assert.equal(page.price.value, '250')
+  await page.controller.saveAll()
+  assert.equal(page.root.getAttribute('data-edit-calls-save'), 'saved')
+  assert.equal(page.server.paid.services[0].title, 'Growth audit')
+  assert.equal(page.server.paid.services[0].price_cents, 25000)
+})
+
+test('Consult: a Paid call restored by the pop-up does not replace a title or a price the Starter typed', async () => {
+  const titled = await consultRestore({ title: 'New title' })
+  assert.equal(titled.title.value, 'New title')
+  assert.equal(titled.price.value, '')
+  const priced = await consultRestore({ price: '300' })
+  assert.equal(priced.title.value, '')
+  assert.equal(priced.price.value, '300')
 })
 
 // Every Paid save answers with an error; from the given try on, the server did save it.

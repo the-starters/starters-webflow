@@ -136,6 +136,16 @@
     return active[0] || null
   }
 
+  // Calendar connect creates a placeholder Free service: active, revision 1,
+  // no sync_status. Brands cannot book it until a Free save activates it
+  // (same rule as serviceAwaitingActivation in v3/free-call-settings.js). It
+  // is not a Free call the Starter turned on, so the switch shows off.
+  function awaitingActivation(service) {
+    if (!service || !Object.prototype.hasOwnProperty.call(service, 'sync_status')) return false
+    const status = service.sync_status
+    return (status === null || status === '') && Number(service.revision) === 1
+  }
+
   function minutesOf(service) {
     return Number(service.duration === undefined || service.duration === null ? service.duration_minutes : service.duration)
   }
@@ -152,10 +162,7 @@
     const stored = String((canonical && canonical.public_description) || '')
     if (sent !== '' || stored === '') return null
     if (!current) return stored
-    const status = current.sync_status
-    const placeholder = Object.prototype.hasOwnProperty.call(current, 'sync_status') &&
-      (status === null || status === '') && Number(current.revision) === 1
-    return placeholder ? stored : null
+    return awaitingActivation(current) ? stored : null
   }
 
   function freeReady(value) {
@@ -317,7 +324,7 @@
         const freeService = activeService(free, 'free-call')
         const paidService = activeService(paid, 'paid-call')
         const state = {
-          free: { enabled: Boolean(freeService), description: String(free.public_description || '') },
+          free: { enabled: Boolean(freeService) && !awaitingActivation(freeService), description: String(free.public_description || '') },
           paid: paidState(paidService),
         }
         if (parsed.hours) Object.assign(state, parsed.hours)
@@ -399,7 +406,8 @@
           free = await readFree()
           let current = activeService(free, 'free-call')
           if (!want) {
-            if (!current) return setRow('free', 'saved', COPY.freeOff)
+            // A placeholder is already off for Brands: nothing to disable.
+            if (!current || awaitingActivation(current)) return setRow('free', 'saved', COPY.freeOff)
             setRow('free', 'saving')
             await controller.post(FREE + 'disable/v3', {
               config_id: current.config_id,
@@ -428,7 +436,8 @@
             current = activeService(free, 'free-call')
             if (!current && !freeReady(free)) return setRow('free', 'blocked', COPY.freeBlocked)
           }
-          if (current && freeValid(current) && String(free.public_description || '') === description) {
+          // A placeholder always needs the save: the save is what turns it on.
+          if (current && !awaitingActivation(current) && freeValid(current) && String(free.public_description || '') === description) {
             return setRow('free', 'saved', COPY.saved)
           }
           setRow('free', 'saving')
@@ -440,7 +449,7 @@
           })
           const canonical = await readFree()
           const saved = activeService(canonical, 'free-call')
-          if (!saved || !freeValid(saved)) throw new Error('free-call settings did not match the 30-minute/$0 readback')
+          if (!saved || !freeValid(saved) || awaitingActivation(saved)) throw new Error('free-call settings did not match the 30-minute/$0 readback')
           const kept = keptFreeDescription(description, current, canonical)
           if (kept !== null) {
             // Show the kept text so the next save sends it, not "" again.
@@ -457,6 +466,18 @@
       })
     }
 
+    function paidBlank() {
+      return ['title', 'price'].every(function (key) {
+        const input = field('paid', key)
+        return !input || !String(input.value || '').trim()
+      })
+    }
+
+    function showPaid(current) {
+      editor.load({ paid: paidState(current) })
+      setRow('paid', 'saved', COPY.saved)
+    }
+
     function syncPaid() {
       if (!loaded) return Promise.resolve()
       return serial('paid', async function () {
@@ -464,8 +485,10 @@
         if (!toggle) return
         const want = Boolean(toggle.checked)
         try {
+          const before = activeService(paid, 'paid-call')
           paid = await readPaid()
           const current = activeService(paid, 'paid-call')
+          if (want && toggle.checked && current && !before && paidBlank()) return showPaid(current)
           if (!want) {
             if (!current) return setRow('paid', 'saved', COPY.paidOff)
             setRow('paid', 'saving')
@@ -526,7 +549,7 @@
       if (!loaded) return
       const freeToggle = field('free', 'enabled')
       const paidToggle = field('paid', 'enabled')
-      const freeActive = (function () { try { return Boolean(activeService(free, 'free-call')) } catch (_e) { return true } })()
+      const freeActive = (function () { try { const service = activeService(free, 'free-call'); return Boolean(service) && !awaitingActivation(service) } catch (_e) { return true } })()
       const paidActive = (function () { try { return Boolean(activeService(paid, 'paid-call')) } catch (_e) { return true } })()
       const retryFree = Boolean(freeToggle && freeToggle.checked && !freeActive)
       const retryPaid = Boolean(paidToggle && paidToggle.checked && !paidActive)
@@ -536,7 +559,7 @@
     }
 
     // After a Google pop-up: read the new services and show a Paid call that came
-    // back, unless the switch is already on (its title and price can be unsaved
+    // back, unless the switch is on with a title or price (they can be unsaved
     // edits). paidKept false = the Paid call could not be put back, so do not
     // save it again at once. Returns true when a Paid call is on.
     async function afterConnect(result) {
@@ -552,10 +575,7 @@
       }
       const current = activeService(paid, 'paid-call')
       const toggle = field('paid', 'enabled')
-      if (current && !before && toggle && !toggle.checked) {
-        editor.load({ paid: paidState(current) })
-        setRow('paid', 'saved', COPY.saved)
-      }
+      if (current && !before && toggle && (!toggle.checked || paidBlank())) showPaid(current)
       if (result && result.paidKept === false && !current) {
         setRow('paid', 'error', COPY.paidFailed)
         return false
