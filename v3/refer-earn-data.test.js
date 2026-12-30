@@ -113,7 +113,7 @@ test('each referred Brand gets the row the earnings list draws', () => {
 
     same(row({ status: 'counted', countedAt: '2026-11-28T12:00:00Z', dueAt: '2026-12-28T12:00:00Z', amountCents: 30000 }), {
         name: 'Glow Skincare',
-        sub: 'Stayed past the trial. Paid on 15 Jan.',
+        sub: 'Stayed past the trial. Will be paid on 15 Jan.',
         status: 'counted',
         date: 'Counted 28 Nov',
         amt: '$300',
@@ -128,6 +128,18 @@ test('each referred Brand gets the row the earnings list draws', () => {
     same(row({ status: 'not_counted' }), { name: 'Glow Skincare', sub: 'Already a member before your code', status: 'out', date: 'Signed up 7 Dec', amt: '$0' })
     assert.equal(row({ status: 'counted', name: null }).name, 'A Brand')
     assert.equal(row({ status: 'something_new' }).status, 'out', 'an unknown status never reaches the page as is')
+})
+
+test('counted Brands show upcoming payouts through the end of the local payout day', () => {
+    const { api } = load()
+    const row = { status: 'counted', dueAt: '2027-01-12T12:00:00', amountCents: 30000 }
+    const sub = (day, over) => api.referralRow({ ...row, ...over }, RULES, new Date(2027, 0, day, 23, 59)).sub
+    assert.equal(sub(14), 'Stayed past the trial. Will be paid on 15 Jan.')
+    assert.equal(sub(15), 'Stayed past the trial. Will be paid on 15 Jan.')
+    assert.equal(sub(16), 'Stayed past the trial.')
+    assert.equal(sub(14, { dueAt: null }), 'Stayed past the trial.')
+    assert.equal(sub(14, { amountCents: null }), 'Stayed past the trial.')
+    assert.equal(sub(14, { status: 'paid' }), 'Paid out')
 })
 
 test('each payout gets the row the payout history draws: date, method, paid and amount', () => {
@@ -268,6 +280,16 @@ test('hands the page its code, link and data in the shape the section embeds rea
     assert.deepEqual([paused.D, paused.DATA, paused.CODE], ['error', null, undefined], 'no code: the design sample never shows as theirs')
 })
 
+test('the Page states embed gets the account note for its announcement, or falls back on a load error', () => {
+    const { api } = load()
+    for (const state of ['not-joined', 'not-eligible', 'pending', 'suspended', 'no-code', 'error']) {
+        const R = pageR()
+        api.apply(R, { state }, NOW)
+        const note = api.NOTES[state]
+        assert.equal(R.accountMessage, note ? note.title + ' ' + note.text : undefined, state)
+    }
+})
+
 test('payout history: the payouts from /stats in their order, and an empty list when there are none', async () => {
     const { api } = load()
     const payouts = (stats) => {
@@ -328,7 +350,11 @@ class El {
         this.textContent = ''
         this.attrs = {}
         this.listeners = {}
-        this.style = {}
+        this.style = {
+            setProperty(name, value, priority) {
+                this[name] = { value, priority }
+            },
+        }
         this.disabled = false
         this.checked = false
         this.type = ''
@@ -452,6 +478,14 @@ async function notJoinedPage(joinAnswers) {
     const checkbox = () => box.querySelector('input')
     return { box, card, calls, reloads, button, checkbox, R: window.ReferEarn }
 }
+
+test('the terms checkbox overrides the site’s important input reset', async () => {
+    const page = await notJoinedPage([])
+    const check = page.checkbox()
+    assert.equal(check.type, 'checkbox')
+    assert.deepEqual(check.style.appearance, { value: 'auto', priority: 'important' })
+    assert.deepEqual(check.style.height, { value: '18px', priority: 'important' })
+})
 
 test('not joined: the note offers the terms box and Get my code, not a link to a page that does not exist', async () => {
     const { api } = load()

@@ -205,8 +205,10 @@
         var sub
         if (row.status === 'in_trial') sub = trialText(row.signedUpAt, now)
         else if (row.status === 'counted') {
-            var paysOn = amount !== null ? shortDate(payoutDate(row.dueAt, rules && rules.payoutDay)) : null
-            sub = paysOn ? 'Stayed past the trial. Paid on ' + paysOn + '.' : 'Stayed past the trial.'
+            var paysOn = amount !== null ? payoutDate(row.dueAt, rules && rules.payoutDay) : null
+            var today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+            sub = 'Stayed past the trial.'
+            if (paysOn && paysOn >= today) sub += ' Will be paid on ' + shortDate(paysOn) + '.'
         } else if (row.status === 'paid') sub = 'Paid out'
         else if (row.status === 'didnt_continue') sub = row.countedAt ? 'Cancelled after the trial' : 'Cancelled during the trial'
         else sub = 'Already a member before your code'
@@ -429,6 +431,8 @@
         if (result.state !== 'ready') {
             R.D = 'error'
             R.DATA = null
+            var note = NOTES[result.state]
+            if (note) R.accountMessage = note.title + ' ' + note.text
             return { note: result.state, earningsFailed: false, rules: null }
         }
         var page = pageData(result.join, result.stats, now)
@@ -506,7 +510,9 @@
         var check = document.createElement('input')
         check.type = 'checkbox'
         check.id = 're-join-terms'
-        check.style.cssText = 'margin:.2rem 0 0;width:1rem;height:1rem;flex:none;accent-color:currentColor'
+        check.style.cssText = 'margin:.2rem 0 0;width:18px;flex:none;accent-color:currentColor;outline-offset:2px'
+        check.style.setProperty('appearance', 'auto', 'important')
+        check.style.setProperty('height', '18px', 'important')
         var terms = document.createElement('label')
         terms.className = 'refer-earn_terms'
         terms.setAttribute('for', 're-join-terms')
