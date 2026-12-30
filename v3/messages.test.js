@@ -9,6 +9,10 @@ const MY_ID = 'mem_me00000000000000000000'
 const OTHER_ID = 'mem_other0000000000000000'
 const HANDOFF_KEY = 'starters:hire-message-handoff'
 const TALKJS_RELOAD_GUARD_KEY = 'starters:messages-talkjs-recovery-reload'
+const CALL_REQUEST_STATUS_URL =
+  'https://x08a-5ko8-jj1r.n7c.xano.io/api:tCpV3oqd/talkjs/call-request/status/v3'
+const SWITCH_ON = { enabled: true, can_send: true, has_requests: false, save_timezone: true }
+const SWITCH_OFF = { enabled: false, can_send: false, has_requests: false, save_timezone: false }
 
 function member(id = MY_ID) {
   return {
@@ -27,6 +31,9 @@ function member(id = MY_ID) {
  * options.handoff   — value stored under the handoff key (object or string)
  * options.onSelect  — override inbox.select (e.g. to throw)
  * options.onMount   — override inbox.mount (e.g. to defer completion)
+ * options.callRequestStatus — JP's switch: the answer's body (default: on), or
+ *                     a function (attempt, init) returning the response
+ * options.xanoToken — replaces window.getXanoAuthToken (null = not on the page)
  * options.authorize — override the owner's authorizeConversation (e.g. to defer
  *                     or refuse it)
  * options.talk      — false to omit the TalkJS stub entirely
@@ -53,6 +60,9 @@ function loadMessages(options = {}) {
     conversations: [],
     selected: [],
     mounted: [],
+    // JP's call request switch: each question's init, and each token asked for.
+    statusAsks: [],
+    tokenAsks: [],
     // 'mount' and 'select' in the order the module called them.
     sequence: [],
     // Clickable Identity: which actions were registered, and what the handler
@@ -224,6 +234,12 @@ function loadMessages(options = {}) {
       return handle
     },
     fetch(url, init) {
+      if (url === CALL_REQUEST_STATUS_URL) {
+        calls.statusAsks.push(init)
+        const status = options.callRequestStatus
+        if (typeof status === 'function') return status(calls.statusAsks.length, init)
+        return Promise.resolve({ ok: true, status: 200, json: async () => status || SWITCH_ON })
+      }
       calls.fetches.push({ url, init })
       if (init && init.signal) {
         init.signal.addEventListener('abort', () => calls.aborts.push(url))
@@ -250,7 +266,7 @@ function loadMessages(options = {}) {
       const timer = setTimeout(fn, ms, ...rest)
       // The deep link's own waits: no test sits them out, so they must not
       // keep the test process open either.
-      if ([2500, 5000, 10000].includes(ms)) timer.unref()
+      if ([2500, 5000, 8000, 10000].includes(ms)) timer.unref()
       return timer
     },
     clearTimeout,
@@ -273,6 +289,12 @@ function loadMessages(options = {}) {
         }
       },
     },
+  }
+  if (options.xanoToken !== null) {
+    window.getXanoAuthToken = options.xanoToken || (async (...args) => {
+      calls.tokenAsks.push(args)
+      return 'xano-token-' + calls.tokenAsks.length
+    })
   }
   if (options.talk !== false) window.Talk = Talk
   const sessionOwner = window.StartersTalkJsSessionOwner
@@ -2163,7 +2185,7 @@ test('an unsafe or overlong query on messages.js is dropped: the call request fi
   await settle()
 })
 
-test('a refresh marker on the tag changes nothing on thestarters.com: the whole page does the same as without it', async () => {
+test('with JP\'s switch off, a refresh marker on the tag changes nothing on thestarters.com: the whole page does the same as without it', async () => {
   const LATEST_SRC = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732'
   // Mounted with the session owner already on the page; and downloading
   // TalkJS and the auth helper itself, so its script URLs are compared too.
@@ -2180,6 +2202,7 @@ test('a refresh marker on the tag changes nothing on thestarters.com: the whole 
           search: '?with=' + OTHER_ID,
           hostname,
           currentScriptSrc,
+          callRequestStatus: SWITCH_OFF,
           ...setup,
         })
         await settle()
@@ -2200,62 +2223,208 @@ test('a refresh marker on the tag changes nothing on thestarters.com: the whole 
   }
 })
 
-test('thestarters.com never requests the call request files, not even for a Starter with STARTERS_DEBUG', async () => {
-  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'hirethestarters.com']) {
-    for (const currentScriptSrc of [
-      'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
-      'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732&s=1734300000000',
-      REFRESH_SRC,
+/* ---------- JP's switch ---------- */
+
+const LATEST_SRC = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.800'
+const LATEST_BASE = 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/'
+const LIVE_HOSTS = ['thestarters.com', 'www.thestarters.com']
+
+test('the page asks JP\'s switch once, as the member, and requests no call request file before the answer', async () => {
+  for (const [hostname, currentScriptSrc, base] of [
+    [STAGING_HOST, MAIN_SRC, MAIN_BASE],
+    ['thestarters.com', LATEST_SRC, LATEST_BASE],
+    ['www.thestarters.com', LATEST_SRC, LATEST_BASE],
+  ]) {
+    for (const [plan, files] of [
+      [TALENT_PLAN, ['call-request-adapter.js', 'messages-call-request.js', 'call-request-card-actions.js']],
+      [PAID_BRAND_PLAN, ['call-request-adapter.js', 'call-request-card-actions.js']],
     ]) {
+      const answer = deferred()
       const loaded = loadMessages({
-        member: withPlans([TALENT_PLAN]),
-        search: '',
+        member: withPlans([plan]), search: '', hostname, currentScriptSrc, callRequestStatus: () => answer.promise,
+      })
+      await settle()
+      assert.equal(loaded.calls.mounted.length, 1, hostname + ': the inbox does not wait for the answer')
+      assert.deepEqual(callRequestScripts(loaded), [], hostname)
+      assert.equal(loaded.calls.statusAsks.length, 1, hostname)
+      assert.deepEqual(plain(loaded.calls.statusAsks[0]), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: 'Bearer xano-token-1' },
+        body: '{}',
+      })
+
+      answer.resolve({ ok: true, status: 200, json: async () => SWITCH_ON })
+      await settle()
+      const query = currentScriptSrc.slice(currentScriptSrc.indexOf('?'))
+      assert.deepEqual(callRequestScripts(loaded).map((script) => script.src), files.map((file) => base + file + query), hostname)
+      const installed = []
+      deliverCallRequest(loaded, () => installed.push('row'), () => installed.push('buttons'))
+      await settle()
+      assert.deepEqual(installed.sort(), plan === TALENT_PLAN ? ['buttons', 'row'] : ['buttons'], hostname)
+      assert.equal(loaded.calls.statusAsks.length, 1, hostname)
+      assert.deepEqual(loaded.errors, [], hostname)
+    }
+  }
+})
+
+test('unless the switch says on, nothing loads and nothing installs, on staging and on the live site', async () => {
+  const answers = {
+    off: SWITCH_OFF,
+    'enabled is not the boolean true': Object.assign({}, SWITCH_ON, { enabled: 'true' }),
+    'no enabled': { can_send: true, save_timezone: true },
+    'an empty answer': () => Promise.resolve({ ok: true, status: 200, json: async () => null }),
+    'not JSON': () => Promise.resolve({ ok: true, status: 200, json: async () => { throw new Error('bad json') } }),
+    refused: () => Promise.resolve({ ok: false, status: 403, json: async () => SWITCH_ON }),
+    'a server error': () => Promise.resolve({ ok: false, status: 500, json: async () => SWITCH_ON }),
+    'no network': () => Promise.reject(new Error('offline')),
+    'signed out twice': () => Promise.resolve({ ok: false, status: 401, json: async () => SWITCH_ON }),
+  }
+  for (const [label, callRequestStatus] of Object.entries(answers)) {
+    for (const [hostname, currentScriptSrc] of [[STAGING_HOST, MAIN_SRC], ['www.thestarters.com', LATEST_SRC]]) {
+      for (const plan of [TALENT_PLAN, PAID_BRAND_PLAN]) {
+        const where = label + ', ' + hostname
+        const used = []
+        const loaded = loadMessages({
+          member: withPlans([plan]), search: '?with=' + OTHER_ID, hostname, currentScriptSrc, callRequestStatus,
+        })
+        // Even with the code already on the page.
+        loaded.window.StartersCallRequestAdapter = { create() { used.push('adapter') } }
+        loaded.window.StartersMessagesCallRequest = { install() { used.push('row') } }
+        loaded.window.StartersCallRequestCardActions = { install() { used.push('buttons') } }
+        await settle()
+        assert.deepEqual(callRequestScripts(loaded), [], where)
+        assert.deepEqual(used, [], where)
+        assert.equal(loaded.calls.mounted.length, 1, where)
+        assert.equal(loaded.calls.selected.length, 1, where)
+        assert.deepEqual(loaded.errors, [], where)
+        if (hostname !== STAGING_HOST) assert.deepEqual(loaded.warnings, [], where)
+      }
+    }
+  }
+})
+
+test('a switch that cannot be asked, or never answers, counts as off', async () => {
+  const cases = {
+    'no token helper': { xanoToken: null },
+    'an empty token': { xanoToken: async () => '' },
+    'a token helper that throws': { xanoToken: async () => { throw new Error('No Memberstack session') } },
+  }
+  for (const [label, options] of Object.entries(cases)) {
+    const loaded = loadMessages({ member: withPlans([TALENT_PLAN]), search: '', hostname: 'thestarters.com', currentScriptSrc: LATEST_SRC, ...options })
+    await settle()
+    assert.equal(loaded.calls.statusAsks.length, 0, label)
+    assert.deepEqual(callRequestScripts(loaded), [], label)
+    assert.equal(loaded.calls.mounted.length, 1, label)
+    assert.deepEqual(loaded.errors.concat(loaded.warnings), [], label)
+  }
+
+  const answer = deferred()
+  const slow = loadMessages({
+    member: withPlans([TALENT_PLAN]), search: '', hostname: 'thestarters.com', currentScriptSrc: LATEST_SRC, callRequestStatus: () => answer.promise,
+  })
+  await settle()
+  assert.equal(fireTimers(slow, 8000), 1)
+  await settle()
+  answer.resolve({ ok: true, status: 200, json: async () => SWITCH_ON })
+  await settle()
+  assert.deepEqual(callRequestScripts(slow), [], 'a late answer changes nothing')
+})
+
+test('an expired token gets one retry with a fresh one', async () => {
+  const loaded = loadMessages({
+    member: withPlans([TALENT_PLAN]),
+    search: '',
+    hostname: STAGING_HOST,
+    currentScriptSrc: MAIN_SRC,
+    callRequestStatus: (attempt) => Promise.resolve(attempt === 1
+      ? { ok: false, status: 401, json: async () => ({}) }
+      : { ok: true, status: 200, json: async () => SWITCH_ON }),
+  })
+  await settle()
+  assert.deepEqual(plain(loaded.calls.tokenAsks), [[null], [{ forceRefresh: true }]])
+  assert.deepEqual(loaded.calls.statusAsks.map((init) => init.headers.Authorization), ['Bearer xano-token-1', 'Bearer xano-token-2'])
+  assert.equal(callRequestScripts(loaded).length, 3)
+})
+
+test('the row and the buttons get what the switch allows, and only a true allows anything', async () => {
+  for (const [answer, canSend, saveTimezone] of [
+    [SWITCH_ON, true, true],
+    [{ enabled: true, can_send: false, has_requests: true, save_timezone: false }, false, false],
+    [{ enabled: true, can_send: true, save_timezone: false }, true, false],
+    [{ enabled: true, can_send: 'true', save_timezone: 1 }, false, false],
+    [{ enabled: true }, false, false],
+  ]) {
+    const rows = []
+    const buttons = []
+    const loaded = loadMessages({
+      member: withPlans([TALENT_PLAN]), search: '', hostname: 'www.thestarters.com', currentScriptSrc: LATEST_SRC, callRequestStatus: answer,
+    })
+    await settle()
+    deliverCallRequest(loaded, (options) => rows.push(options.canSend), (options) => buttons.push(options.saveTimezone))
+    await settle()
+    assert.deepEqual([rows, buttons], [[canSend], [saveTimezone]], JSON.stringify(answer))
+  }
+})
+
+test('with JP\'s switch off, a member\'s page on thestarters.com asks once and otherwise does what a page without call requests does', async () => {
+  const SELECTED = { conversation: { id: 'conv_shared' }, others: [{ id: OTHER_ID, name: 'Other' }], me: { id: MY_ID } }
+  for (const hostname of LIVE_HOSTS) {
+    const runs = {}
+    for (const [label, plans] of [['starter', [TALENT_PLAN]], ['brand', [PAID_BRAND_PLAN]], ['no plan', []]]) {
+      const used = []
+      const loaded = loadMessages({
+        member: withPlans(plans),
+        search: '?with=' + OTHER_ID,
         hostname,
-        currentScriptSrc,
+        currentScriptSrc: LATEST_SRC,
+        callRequestStatus: SWITCH_OFF,
       })
       loaded.window.STARTERS_DEBUG = true
+      loaded.window.StartersCallRequestAdapter = { create() { used.push('adapter') } }
+      loaded.window.StartersMessagesCallRequest = { install() { used.push('row') } }
+      loaded.window.StartersCallRequestCardActions = { install() { used.push('buttons') } }
       await settle()
-      assert.deepEqual(callRequestScripts(loaded), [], hostname + ' ' + currentScriptSrc)
+      for (const handler of loaded.calls.conversationSelected) handler(SELECTED)
+      await settle()
+      assert.deepEqual(used, [], hostname + ' ' + label)
+      assert.equal(loaded.calls.statusAsks.length, label === 'no plan' ? 0 : 1, hostname + ' ' + label)
+      runs[label] = {
+        scripts: loaded.calls.scripts.map((script) => script.src),
+        messageActions: [...loaded.calls.messageActions.keys()].sort(),
+        mounted: loaded.calls.mounted.length,
+        selected: loaded.calls.selected.length,
+        errors: loaded.errors,
+        warnings: loaded.warnings,
+      }
+    }
+    assert.deepEqual(runs.starter, runs['no plan'], hostname)
+    assert.deepEqual(runs.brand, runs['no plan'], hostname)
+    assert.equal(runs.starter.selected, 1, hostname + ': the deep link still opens')
+    assert.ok(!runs.brand.messageActions.some((action) => /call-request/.test(action)), hostname)
+  }
+})
+
+test('hirethestarters.com and lookalikes never ask the switch and load nothing, not even with STARTERS_DEBUG', async () => {
+  for (const hostname of [
+    'hirethestarters.com', 'www.hirethestarters.com', 'notthestarters.com', 'app.thestarters.com',
+    'www.thestarters.com.evil.example', 'other-site.webflow.io', 'abc.trycloudflare.com',
+  ]) {
+    for (const plan of [TALENT_PLAN, PAID_BRAND_PLAN]) {
+      const loaded = loadMessages({ member: withPlans([plan]), search: '', hostname, currentScriptSrc: LATEST_SRC })
+      loaded.window.STARTERS_DEBUG = true
+      await settle()
+      assert.equal(loaded.calls.statusAsks.length, 0, hostname)
+      assert.deepEqual(callRequestScripts(loaded), [], hostname)
       assert.equal(loaded.calls.mounted.length, 1, hostname)
     }
   }
 })
 
-test('on thestarters.com a Starter\'s page adds nothing: no file, listener, timer or install, even with the row code already on the page', async () => {
-  const SELECTED = { conversation: { id: 'conv_shared' }, others: [{ id: OTHER_ID, name: 'Brand' }], me: { id: MY_ID } }
-  for (const hostname of ['thestarters.com', 'www.thestarters.com']) {
-    const used = []
-    const runs = {}
-    // A Starter, and a member with no mapped plan (who never gets the row on
-    // any host): on production their pages must do exactly the same things.
-    for (const [label, plans] of [['starter', [TALENT_PLAN]], ['no plan', []]]) {
-      const loaded = loadMessages({
-        member: withPlans(plans),
-        search: '?with=' + OTHER_ID,
-        hostname,
-        currentScriptSrc: 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
-      })
-      loaded.window.STARTERS_DEBUG = true
-      loaded.window.StartersCallRequestAdapter = { create() { used.push('adapter') } }
-      loaded.window.StartersMessagesCallRequest = { install() { used.push('install') } }
-      await settle()
-      for (const handler of loaded.calls.conversationSelected) handler(SELECTED)
-      await settle()
-      runs[label] = {
-        scripts: loaded.calls.scripts.map((script) => script.src),
-        timers: loaded.calls.timers.map((timer) => timer.ms),
-        selectionListeners: loaded.calls.conversationSelected.length,
-        mounted: loaded.calls.mounted.length,
-        selected: loaded.calls.selected.length,
-        errors: loaded.errors,
-      }
-    }
-    assert.deepEqual(runs.starter, runs['no plan'], hostname)
-    assert.equal(runs.starter.selectionListeners, 2, hostname + ': only the identity listener and the deep link\'s own')
-    assert.equal(runs.starter.mounted, 1, hostname)
-    assert.equal(runs.starter.selected, 1, hostname + ': the deep link still opens')
-    assert.deepEqual(used, [], hostname)
-  }
+test('the switch\'s address is the one in the contract', () => {
+  const contract = fs.readFileSync(require.resolve('../docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md'), 'utf8')
+  assert.ok(source.includes("'" + CALL_REQUEST_STATUS_URL + "'"))
+  assert.ok(contract.includes('talkjs/call-request/status/v3'))
+  for (const key of ['enabled', 'can_send', 'has_requests', 'save_timezone']) assert.ok(contract.includes('`' + key + '`'), key)
 })
 
 test('only the exact staging host counts: lookalikes and other webflow.io sites load nothing', async () => {
@@ -2299,6 +2468,7 @@ test('unmapped and conflicting plans never request the call request files', asyn
     })
     await settle()
     assert.deepEqual(callRequestScripts(loaded), [])
+    assert.equal(loaded.calls.statusAsks.length, 0)
     assert.equal(loaded.calls.mounted.length, 1)
   }
 })
@@ -2413,58 +2583,6 @@ test('a stale mount never installs the card buttons', async () => {
   assert.equal(callRequestScripts(loaded).length, 2)
 })
 
-test('on thestarters.com a Brand\'s page adds nothing: no file, listener, action, timer or install, even with the button code already on the page', async () => {
-  const SELECTED = { conversation: { id: 'conv_shared' }, others: [{ id: OTHER_ID, name: 'Starter' }], me: { id: MY_ID } }
-  for (const hostname of ['thestarters.com', 'www.thestarters.com']) {
-    const used = []
-    const runs = {}
-    for (const [label, plans] of [['brand', [PAID_BRAND_PLAN]], ['starter', [TALENT_PLAN]], ['no plan', []]]) {
-      const loaded = loadMessages({
-        member: withPlans(plans),
-        search: '?with=' + OTHER_ID,
-        hostname,
-        currentScriptSrc: 'https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/messages.js?v=1.59.732',
-      })
-      loaded.window.STARTERS_DEBUG = true
-      loaded.window.StartersCallRequestAdapter = { create() { used.push('adapter') } }
-      loaded.window.StartersCallRequestCardActions = { install() { used.push('card buttons') } }
-      loaded.window.StartersMessagesCallRequest = { install() { used.push('row') } }
-      await settle()
-      for (const handler of loaded.calls.conversationSelected) handler(SELECTED)
-      await settle()
-      runs[label] = {
-        scripts: loaded.calls.scripts.map((script) => script.src),
-        timers: loaded.calls.timers.map((timer) => timer.ms),
-        selectionListeners: loaded.calls.conversationSelected.length,
-        messageActions: [...loaded.calls.messageActions.keys()].sort(),
-        mounted: loaded.calls.mounted.length,
-        selected: loaded.calls.selected.length,
-        errors: loaded.errors,
-      }
-    }
-    assert.deepEqual(runs.brand, runs['no plan'], hostname)
-    assert.deepEqual(runs.starter, runs['no plan'], hostname)
-    assert.ok(!runs.brand.messageActions.some((action) => /call-request/.test(action)), hostname)
-    assert.ok(runs.brand.scripts.every((src) => !/call-request/.test(src)), hostname)
-    assert.deepEqual(used, [], hostname)
-  }
-})
-
-test('thestarters.com and lookalike hosts never request the card buttons for a Brand, not even with STARTERS_DEBUG', async () => {
-  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'other-site.webflow.io', 'the-starters-3-0.webflow.io.evil.example', 'abc.trycloudflare.com']) {
-    const loaded = loadMessages({
-      member: withPlans([PAID_BRAND_PLAN]),
-      search: '',
-      hostname,
-      currentScriptSrc: MAIN_SRC,
-    })
-    loaded.window.STARTERS_DEBUG = true
-    await settle()
-    assert.deepEqual(callRequestScripts(loaded), [], hostname)
-    assert.equal(loaded.calls.mounted.length, 1, hostname)
-  }
-})
-
 test('messages.js served from anywhere but the repository\'s jsDelivr v3 folder loads nothing', async () => {
   for (const currentScriptSrc of [
     undefined,
@@ -2473,15 +2591,19 @@ test('messages.js served from anywhere but the repository\'s jsDelivr v3 folder 
     'http://cdn.jsdelivr.net/gh/the-starters/starters-webflow@main/v3/messages.js',
     'https://evil.example/gh/the-starters/starters-webflow@main/v3/messages.js',
     'https://the-starters-3-0.webflow.io/v3/messages.js',
+    'https://www.thestarters.com/v3/messages.js',
   ]) {
-    const loaded = loadMessages({
-      member: withPlans([TALENT_PLAN]),
-      search: '',
-      hostname: STAGING_HOST,
-      currentScriptSrc,
-    })
-    await settle()
-    assert.deepEqual(callRequestScripts(loaded), [], String(currentScriptSrc))
+    for (const hostname of [STAGING_HOST, 'www.thestarters.com']) {
+      const loaded = loadMessages({
+        member: withPlans([TALENT_PLAN]),
+        search: '',
+        hostname,
+        currentScriptSrc,
+      })
+      await settle()
+      assert.deepEqual(callRequestScripts(loaded), [], hostname + ' ' + String(currentScriptSrc))
+      assert.equal(loaded.calls.statusAsks.length, 0, hostname + ' ' + String(currentScriptSrc))
+    }
   }
 })
 

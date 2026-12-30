@@ -1095,21 +1095,21 @@ test('US-007: trackAction sends one event through window.StartersTrack with the 
     role: 'starter', callTypes: ['free'], status: 'open', source: 'ai', startUtc: START, conversationId: CONVERSATION, requestId: 'req_123',
   }, { window: win, now: () => NOW }), true)
   assert.deepEqual(calls, [{ name: 'call_request_sent', props: { role: 'starter', call_types: ['free'], status: 'open', source: 'ai', hours_until_call: 69 } }])
-  // localhost QA too.
-  for (const hostname of ['localhost', '127.0.0.1', 'The-Starters-3-0.Webflow.io']) {
+  // localhost QA and the live site too.
+  for (const hostname of ['localhost', '127.0.0.1', 'The-Starters-3-0.Webflow.io', 'thestarters.com', 'www.thestarters.com']) {
     const local = trackingWindow(hostname)
     assert.equal(trackAction(ANALYTICS_EVENTS.bookClicked, { role: 'brand' }, { window: local.win, now: () => NOW }), true, hostname)
     assert.equal(local.calls.length, 1, hostname)
   }
 })
 
-test('US-007: trackAction refuses an unknown event name and every host but staging and localhost, even with STARTERS_DEBUG', () => {
+test('US-007: trackAction refuses an unknown event name and every other host, even with STARTERS_DEBUG', () => {
   const { win, calls } = trackingWindow()
   for (const name of ['call_request_booked', 'form_submitted', '', undefined, 'CALL_REQUEST_SENT']) {
     assert.equal(trackAction(name, { role: 'starter' }, { window: win, now: () => NOW }), false, String(name))
   }
   assert.deepEqual(calls, [])
-  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'hirethestarters.com', 'other-site.webflow.io',
+  for (const hostname of ['hirethestarters.com', 'app.thestarters.com', 'www.thestarters.com.evil.example', 'other-site.webflow.io',
     'the-starters-3-0.webflow.io.evil.example', 'abc.trycloudflare.com', '']) {
     const off = trackingWindow(hostname)
     off.win.STARTERS_DEBUG = true

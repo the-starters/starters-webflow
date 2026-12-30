@@ -280,6 +280,7 @@ function page(options = {}) {
   const isCurrent = { value: true }
   const controller = (options.install ? install : createController)({
     inbox, role: options.role || 'brand', container, calls: chooser, isCurrent: () => isCurrent.value,
+    ...(options.saveTimezone === undefined ? {} : { saveTimezone: options.saveTimezone }),
   }, {
     window: win,
     document: doc,
@@ -969,14 +970,15 @@ test('a note sits at the top of the chat, under the TalkJS header and centred in
 
 /* ------------------------------ lifecycle and hosts ------------------------------ */
 
-test('install refuses every host but the staging site and localhost, and registers nothing', () => {
-  for (const hostname of ['thestarters.com', 'www.thestarters.com', 'other.webflow.io', 'the-starters-3-0.webflow.io.evil.example']) {
+test('install refuses every host but the live site, the staging site and localhost, and registers nothing', () => {
+  for (const hostname of ['hirethestarters.com', 'app.thestarters.com', 'other.webflow.io', 'the-starters-3-0.webflow.io.evil.example']) {
     const p = page({ install: true, hostname })
     assert.equal(p.controller, null, hostname)
     assert.equal(p.calls.actions.size, 0, hostname)
   }
-  assert.equal(hostAllowed('The-Starters-3-0.Webflow.io'), true)
-  assert.equal(hostAllowed('localhost'), true)
+  for (const hostname of ['The-Starters-3-0.Webflow.io', 'localhost', 'thestarters.com', 'www.thestarters.com']) {
+    assert.equal(hostAllowed(hostname), true, hostname)
+  }
 })
 
 test('install needs a known role, and a re-mount replaces the old handlers', () => {
@@ -1137,13 +1139,21 @@ test('US-007: a missing or throwing tracker changes nothing: Book opens the choo
   }
 })
 
-test('US-007: off the staging hosts the buttons send no event, even when the controller is created directly', async () => {
+test('US-007: on any other host the buttons send no event, even when the controller is created directly', async () => {
   const t = tracker()
-  const p = page({ tracker: t, hostname: 'thestarters.com' })
+  const p = page({ tracker: t, hostname: 'hirethestarters.com' })
   await p.press('book', card())
   await p.press('decline', card())
   assert.equal(p.calls.chooserOpens, 1)
   assert.deepEqual(t.events, [])
+})
+
+test('US-007: on the live site the buttons\' events run', async () => {
+  const t = tracker()
+  const p = page({ tracker: t, hostname: 'www.thestarters.com' })
+  await p.press('book', card())
+  await p.press('decline', card())
+  assert.deepEqual(t.events.map((event) => event.name), ['call_request_book_clicked', 'call_request_decline_clicked'])
 })
 
 test('US-007: the events carry no ids, times, timezones or card text', async () => {
@@ -1200,6 +1210,15 @@ test('server mode: opening Messages saves the browser\'s timezone once, for eith
   assert.equal(client.calls.fetches.length, 0)
   // The switch is off: the chooser is asked for the chat alone, as before.
   assert.deepEqual(client.calls.chooserArgs, [[CONVERSATION]])
+})
+
+test('server mode: the timezone is not saved when JP\'s switch says so, and the buttons still work', async () => {
+  const p = server(backend({ services: SERVICES }), { saveTimezone: false })
+  await settle()
+  assert.deepEqual(p.calls.fetches, [])
+  await p.press('book', card())
+  assert.equal(p.calls.chooserOpens, 1)
+  assert.deepEqual(p.calls.fetches.map((call) => call.url.split('/api:tCpV3oqd')[1]), [CHECK])
 })
 
 test('as shipped, the buttons ask JP\'s backend', async () => {

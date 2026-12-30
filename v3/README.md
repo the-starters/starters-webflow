@@ -5429,11 +5429,12 @@ empty Messages footer for Brands that need the Hire payment-method dialog.
 Native dialog guest fields are optional; the shared booking details step supplies
 generated guest entry when no authored guest tree is present.
 
-The Starter's call request row is the other call entry on this page, staging
-only: `v3/messages.js` itself loads `call-request-adapter.js` and
-`messages-call-request.js` for Starters on the staging site, from its own
-jsDelivr ref. Nothing changes in the page head; see
-[Messages call request row](#messages-call-request-row). On the same gate it
+The Starter's call request row is the other call entry on this page.
+`v3/messages.js` first asks JP's switch
+(`talkjs/call-request/status/v3`) whether call requests are on for the member.
+Only then does it load `call-request-adapter.js` and `messages-call-request.js`
+for a Starter, from its own jsDelivr ref. Nothing changes in the page head; see
+[Messages call request row](#messages-call-request-row). On the same answer it
 loads `call-request-card-actions.js` for Brands and Starters, and the card's
 Book this call falls back to this chooser; see
 [Messages call request card buttons](#messages-call-request-card-buttons).
@@ -5445,23 +5446,26 @@ message box (US-004). It reads the chat for the time the two people agreed
 on through the Xano read-time endpoint, shows it as a suggestion, and sends
 it through the [call request adapter](#call-request-adapter) from a picker.
 
-- **Staging only.** `v3/messages.js` loads it, with the adapter, only for a
-  Starter (`talent` plan family) on the exact hosts
-  `the-starters-3-0.webflow.io`, `localhost` or `127.0.0.1`, from the folder
-  `messages.js` was served from (`document.currentScript.src`; staging serves
-  `@main`). Brands and every other host, thestarters.com included, request
-  neither file, and `STARTERS_DEBUG` cannot change that. Any load or install
-  failure leaves the inbox as it was.
+- **Behind JP's switch.** `v3/messages.js` loads it, with the adapter, only for a
+  Starter (`talent` plan family) for whom the switch is on, on the exact hosts
+  `thestarters.com`, `www.thestarters.com`, `the-starters-3-0.webflow.io`,
+  `localhost` or `127.0.0.1`, from the folder `messages.js` was served from
+  (`document.currentScript.src`; staging serves `@main`, the live site
+  `@latest`). Any other answer, a failed one included, loads nothing, and
+  `STARTERS_DEBUG` cannot change that. A Starter who may not send gets the row
+  only for an open request (Cancel, no Change) or a booked call. Any load or
+  install failure leaves the inbox as it was.
 - **Row.** A TalkJS HTML panel (a self-contained `data:` page, which TalkJS
   accepts); if it has not said ready within 8 seconds, the same row is drawn
   over the chat. Jerico's Figma states: "Agreed on a time?" with Send call
   request, the spotted time (with dismiss), Request sent with Change and
   Cancel, or a booked call. The picker and the once-per-member first-time
   tip follow the same Figma file; the icons are in `assets/call-request-row/`.
-- **Reading the time.** read-time runs only when a new chat message mentions
-  a day or time, or for the 3 messages after a found time. A failed read, or
-  a "did not read" code such as `cap_reached`, falls back to the staging
-  test's text match.
+- **Reading the time.** On staging, read-time runs only when a new chat message
+  mentions a day or time, or for the 3 messages after a found time. A failed
+  read, or a "did not read" code such as `cap_reached`, falls back to the text
+  match. On the live site the AI is never asked: the text match is the only
+  source.
 - **Data.** Call types come from the Starter's own Free and Paid Call
   settings (`readiness.bookable`). No source holds a Brand's timezone, so the
   row uses the timezone read-time names, else the Starter's.
@@ -5482,12 +5486,11 @@ Join on a confirmed one.
 On staging they work through JP's booking backend (the adapter's server mode)
 since 2026-12-29.
 
-- **Staging only.** `v3/messages.js` loads it, after the
+- **Behind JP's switch.** `v3/messages.js` loads it, after the
   [call request adapter](#call-request-adapter), for Brands and Starters on
-  the same exact-host gate as the row (`the-starters-3-0.webflow.io`,
-  `localhost`, `127.0.0.1`). thestarters.com and every other host request
-  neither file and get no new listener or global; `STARTERS_DEBUG` cannot
-  change that.
+  the same hosts and the same answer as the row. Without a yes nothing loads
+  and no message action is registered; `STARTERS_DEBUG` cannot change that. It
+  saves the browser's timezone only when the switch says so.
 - **Role.** The adapter is made with the viewer's role. A Starter's click
   (on a card forged by a Brand) gets `not_allowed` and nothing shows.
 - **Book this call** raises `starters:call-request-book` with the card's
@@ -5530,7 +5533,7 @@ answers `handled: false`, so the card's Book this call can fall back to the
 Schedule a call chooser above. The card's custom data, the endpoints,
 the error reasons and the events are defined in the
 [hand-off contract](../docs/wiring/MESSAGES-CALL-REQUEST-CONTRACT.md).
-`/messages` loads it on the staging site for Starters with the
+`/messages` loads it, when JP's switch is on, for Starters with the
 [call request row](#messages-call-request-row) and for Brands with the
 [card buttons](#messages-call-request-card-buttons); status and the live send
 check are in the
@@ -5539,7 +5542,7 @@ It also holds the call request PostHog events both of those send (US-007,
 not part of JP's contract): `trackAction` sends one of six `call_request_*`
 events through `utils/posthog-track.js`, with the properties rebuilt from an
 allowlist (`role`, `call_types`, `status`, `source`, `hours_until_call`), on
-the staging site and localhost only, and never throws. See
+the live site, the staging site and localhost only, and never throws. See
 [PostHog events](../docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#posthog-events).
 
 ```sh

@@ -1,13 +1,13 @@
 /**
- * Call request card buttons (US-006). Staging only.
+ * Call request card buttons (US-006).
  *
  * The card's two Brand buttons, Book this call and Decline, and Join on a
  * confirmed call (both people), are TalkJS message actions
  * (starters-call-request-book, -decline and -join, drawn by
  * talkjs-themes/the-starters-3-0/UserMessage.template). v3/messages.js
  * loads this file, with v3/call-request-adapter.js, for Brand and Starter
- * members on the exact staging host or localhost only, and calls install()
- * after the inbox is mounted. Nothing here exists on thestarters.com.
+ * members only when JP's switch says call requests are on for them, and calls
+ * install() after the inbox is mounted.
  *
  * - Book this call: adapter.book() raises the contract's cancelable
  *   starters:call-request-book event (requestId, start time, call types).
@@ -49,7 +49,9 @@
 
   // Exact hosts, compared after lower-casing; STARTERS_DEBUG cannot widen it.
   // v3/messages.js gates the load the same way; this is the second lock.
-  const HOSTS = Object.freeze(['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1'])
+  const HOSTS = Object.freeze([
+    'thestarters.com', 'www.thestarters.com', 'the-starters-3-0.webflow.io', 'localhost', '127.0.0.1',
+  ])
   const ACTIONS = Object.freeze({
     book: 'starters-call-request-book',
     decline: 'starters-call-request-decline',
@@ -153,9 +155,10 @@
 
   /**
    * Wire the two card buttons for one mounted inbox.
-   * @param {object} options { inbox, role: 'brand'|'starter', container, calls?, isCurrent? }
+   * @param {object} options { inbox, role: 'brand'|'starter', container, calls?, saveTimezone?, isCurrent? }
    *   calls is the v3/messages-calls.js controller ({ openFor, isSelected }),
-   *   or null.
+   *   or null. saveTimezone: false keeps the browser's timezone unsaved (JP's
+   *   switch decides).
    * @param {object} [env] test seams: window, document, adapter (the
    *   StartersCallRequestAdapter API), now, setTimeout, clearTimeout
    */
@@ -371,6 +374,7 @@
     // The Brand's timezone for the next card. Messages opens after sign-in,
     // so each opening saves the browser's own; nothing waits for it.
     async function saveTimezone() {
+      if (options.saveTimezone === false) return
       if (!adapter || adapter.mode !== 'server' || typeof adapter.saveTimezone !== 'function') return
       try {
         const result = await adapter.saveTimezone()
@@ -708,9 +712,9 @@
 
   /**
    * Called by v3/messages.js after the inbox is mounted, for Brand and
-   * Starter members on the staging site or localhost. A second call (the
-   * page re-mounted) replaces the first. Refuses any other host, and an
-   * unknown role.
+   * Starter members for whom JP's switch is on. A second call (the page
+   * re-mounted) replaces the first. Refuses any host but HOSTS, and an unknown
+   * role.
    */
   function install(options, env) {
     const win = (env && env.window) || global

@@ -23,6 +23,8 @@ Install steps and staging checks live in the
   site only. JP tested them signed in on 2026-12-28 and 2026-12-29, the job that
   closes old cards is on, and staging uses them since 2026-12-29.
 - The card draws every status and field below.
+- JP's backend is ready for the live site, with its switch off (2026-12-30). The
+  page asks that switch, [`status`](#status-the-switch), before it loads anything.
 - Before that, client mode sent cards live on staging. The first live send (US-002
   e2e test 1) ran with the owner's go on 2026-12-15: one card sent as the
   test Starter, read back by both people with `call_request` custom data and
@@ -293,6 +295,30 @@ card's exact start time, made after the request. So Book must use the card's
 exact start time; any other time leaves the card open. A job closes old
 requests every 2 minutes.
 
+### status (the switch)
+
+`talkjs/call-request/status/v3`: is the feature on for this member? The adapter
+does not call it. `v3/messages.js` does, for a signed-in Brand or Starter, once
+each time `/messages` opens and before it loads any call request file. Request:
+an empty JSON object.
+
+Response: `200` with
+
+```json
+{ "enabled": true, "can_send": true, "has_requests": false, "save_timezone": true }
+```
+
+| Key | Meaning for the page |
+| --- | --- |
+| `enabled` | Anything but `true`, or a failed call: load nothing, show nothing |
+| `can_send` | Anything but `true`: no Send and no Change. Cancel, Decline and Join stay, so people with a card can still use it. |
+| `save_timezone` | Anything but `true`: do not call `set_timezone` |
+| `has_requests` | Not used by the page |
+
+JP sets the switch in Xano: off, staff, pilot (a small group of Starters) or on.
+In the staff position a Starter on the list gets `not_allowed` for a Brand who is
+not on it.
+
 ### send
 
 Request:
@@ -395,7 +421,7 @@ browser's own zone (`Intl.DateTimeFormat().resolvedOptions().timeZone`), sent
 after sign-in. It gives `brand_tz` on that Brand's next card. This is where the
 Brand's timezone comes from (JP, 2026-12-22). In server mode the page sends it
 each time `/messages` opens, for either person, which works for JP
-(2026-12-24). `send` uses the saved zone, then the `brand_tz` in its body, then
+(2026-12-24), unless `status` answers `save_timezone: false`. `send` uses the saved zone, then the `brand_tz` in its body, then
 the Starter's zone. The zone on a card is fixed when the card is sent.
 
 ## Error reasons
@@ -543,4 +569,6 @@ file.
 
 ## Left to JP
 
-- Letting production members in, at a later release.
+- Turning the switch on for the live site: staff first, then pilot, then on.
+- A way for the page to read the Brand's saved timezone. Without the AI, the
+  suggested time reads a Brand's "5pm" in the Starter's zone.
