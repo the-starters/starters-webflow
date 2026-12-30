@@ -11059,7 +11059,11 @@ test('P9 review: payment line only on live calls, allow-list for "confirmed", no
       assert.equal(api.paymentStatusText(paid({ payment_status: s }), 'brand', now), 'Card declined. Change card.')
       assert.equal(api.paymentStatusText(paid({ payment_status: s }), 'starter', now), 'Payment is being checked.')
     }
-    for (const s of ['intent_cancelled', 'intent_captured', 'refunded', 'something_new']) {
+    // A released payment on an open call: the Brand can add a card, the Starter sees the neutral text.
+    assert.equal(api.paymentStatusText(paid({ payment_status: 'intent_cancelled' }), 'brand', now), 'Payment needs attention.')
+    assert.equal(api.paymentStatusText(paid({ payment_status: 'intent_cancelled' }), 'starter', now), 'Payment is being checked.')
+    assert.equal(api.paymentStatusText(paid({ status: 'cancelled', payment_status: 'intent_cancelled' }), 'brand', now), '')
+    for (const s of ['intent_captured', 'refunded', 'something_new']) {
       assert.equal(api.paymentStatusText(paid({ payment_status: s }), 'brand', now), 'Payment is being checked.', s)
     }
     assert.equal(api.paymentStatusText(paid({}), undefined, now), 'Payment method confirmed.')

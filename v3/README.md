@@ -2877,9 +2877,9 @@ Cancel is available to either participant on a canonical Free confirmed or
 rescheduled row whose start is in the future. A Brand can also cancel its own
 canonical pending request, Free or Paid, before its start; a Starter declines a
 pending request instead. A confirmed Paid call is cancellable by either
-participant only when the start is more than 48 hours 15 minutes away, before
-the 48-hour card authorization window. Inside that window only a reconciled
-authorized hold is cancellable (P5, below); for every other Paid state the
+participant when the start is more than 48 hours 15 minutes away, before
+the 48-hour card authorization window. Inside that window, P5 (below) owns
+which payment states stay cancellable; for every other Paid state the
 server refuses, so the client hides Cancel. Paid rescheduled bookings stay
 hidden because the server admits Paid cancellation only in `confirmed` status.
 For Decline and Cancel eligibility, a row with neither `is_paid` nor
@@ -2941,11 +2941,18 @@ returns full rows, so `payment_status`, `payment_reconciliation_status`,
   participant can then cancel until start. A confirmed saved-card row with no
   hold yet (`paidSavedCardState`) also stays cancellable until start (Gap B,
   JP 3a 2026-10-23, #2099 P4 window), except a Brand at or within 8 h, which
-  the server refuses because there is no hold to take the fee from. Every
-  other Paid payment state inside 48 h 15 min stays hidden, including a
-  failed hold (`card_or_payment_declined`, `auth_required`; JP 10-04 rule,
-  3c). `cancelFeeText` gives the cancel
-  confirmation one line: a Brand on a confirmed Paid call with
+  the server refuses because there is no hold to take the fee from. Since
+  2026-12-30 a confirmed row with a failed hold (`paidFailedHoldState`, same
+  `data_environment` list) follows the same window: the Starter can cancel
+  until start, and a Brand at or within 8 h stays refused. This replaces the
+  JP 10-04 rule (3c) that hid it. With a `payment_intent`, `payment_status`
+  must be `card_or_payment_declined`, `insufficient_funds`,
+  `lost_or_stolen_card`, `expired_card`, `payment_intent_confirm_expired` or
+  `auth_required`, and `payment_reconciliation_status` must be `failed`,
+  `reconciled` or `pending`. Without a `payment_intent`, reconciliation must
+  be `failed`, and `payment_status` may also be `waiting_for_intent`. Every
+  other Paid payment state inside 48 h 15 min stays hidden. `cancelFeeText`
+  gives the cancel confirmation one line: a Brand on a confirmed Paid call with
   `start - now <= 8 h` (`PAID_LATE_CANCEL_FEE_WINDOW_MS`) sees "This call
   starts within 8 hours. Cancelling now charges the full session fee."; the
   24 h rule is the minimum booking notice only. Every other Paid cancellation (Starter, earlier Brand, pending
@@ -3158,7 +3165,9 @@ authenticated V3 transcript proxy with an exact ownership contract.
 
 `dashboard-call-payment.js` owns the Brand dashboard payment-method panel and
 auth-required approval action for eligible Paid bookings. Declined-card recovery
-still runs in a canonical `test` or `live` `payment_environment`; 3DS approval
+still runs in a canonical `test` or `live` `payment_environment`. Change card is
+also offered for a released payment (`intent_cancelled`) on a `confirmed` or
+`rescheduled` call before its `start`, by the bound canonical clock. 3DS approval
 is open only for booking rows whose `data_environment` is listed in
 `PAYMENT_ACTION_OPEN_ENVIRONMENTS` (`['test', 'production']`), with the matching
 `payment_environment` (`"test"` for Test rows and `"live"` for production rows).

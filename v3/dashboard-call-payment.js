@@ -84,18 +84,31 @@
     )
   }
 
+  // The declined payment was released, but the card change did not finish. Only a
+  // call that is still open qualifies: a cancelled call also ends in this state.
+  function releasedPaymentOpen(booking) {
+    const start = normalizeTimestamp(booking && booking.start)
+    const now = paymentActionNow(booking)
+    return (
+      clean(booking && booking.payment_status).toLowerCase() === 'intent_cancelled' &&
+      ['confirmed', 'rescheduled'].includes(clean(booking && booking.status).toLowerCase()) &&
+      now != null && Number.isFinite(start) && start > now
+    )
+  }
+
   function canReplacePaymentMethod(role, booking) {
     return (
       role === 'brand' &&
       Boolean(booking && booking.paid_meeting) &&
       clean(booking && booking.booking_id) !== '' &&
-      [
-        'card_or_payment_declined',
-        'insufficient_funds',
-        'lost_or_stolen_card',
-        'expired_card',
-        'payment_intent_confirm_expired',
-      ].includes(clean(booking && booking.payment_status).toLowerCase()) &&
+      (releasedPaymentOpen(booking) ||
+        [
+          'card_or_payment_declined',
+          'insufficient_funds',
+          'lost_or_stolen_card',
+          'expired_card',
+          'payment_intent_confirm_expired',
+        ].includes(clean(booking && booking.payment_status).toLowerCase())) &&
       ['test', 'live'].includes(
         clean(booking && booking.payment_environment).toLowerCase(),
       )
@@ -227,15 +240,19 @@
       !validPaymentMethodId(paymentMethodId) ||
       !validReplacementKey(key)
     ) return null
+    return postPaymentMethodReplacement(clean(booking.booking_id), clean(paymentMethodId), key)
+  }
+
+  async function postPaymentMethodReplacement(bookingId, methodId, key) {
     const result = await canonicalPost(PAYMENT_METHOD_REPLACE_PATH, {
-      booking_id: clean(booking.booking_id),
-      payment_method_id: clean(paymentMethodId),
+      booking_id: bookingId,
+      payment_method_id: methodId,
       idempotency_key: key,
     })
     const recovery = result && result.payment_recovery
     if (
       !recovery ||
-      clean(recovery.booking_id) !== clean(booking.booking_id) ||
+      clean(recovery.booking_id) !== bookingId ||
       clean(recovery.payment_status) === ''
     ) {
       throw new Error('Canonical payment replacement response is invalid')
@@ -246,7 +263,7 @@
   function createCardReplacementAttempt(role, booking, paymentMethodId, isCurrent) {
     if (!canReplacePaymentMethod(role, booking) || !validPaymentMethodId(paymentMethodId) ||
         typeof isCurrent !== 'function') throw new Error('A current Brand payment recovery context is required')
-    const snapshot = Object.assign({}, booking)
+    const bookingId = clean(booking.booking_id)
     const methodId = clean(paymentMethodId)
     const key = createReplacementKey()
     if (!key) throw new Error('Payment replacement identity is unavailable')
@@ -257,7 +274,7 @@
         if (!isCurrent()) return Promise.reject(new Error('Payment recovery context changed'))
         if (result) return Promise.resolve(result)
         if (pending) return pending
-        pending = replacePaymentMethod(role, snapshot, methodId, key).then(function (response) {
+        pending = postPaymentMethodReplacement(bookingId, methodId, key).then(function (response) {
           result = response
           if (!isCurrent()) throw new Error('Payment recovery context changed')
           return response
@@ -479,7 +496,7 @@
       try {
         if (!active || !active.picker || !active.isCurrent() || active.bookingId !== booking.booking_id) {
           if (active) active.invalidate()
-          const context = { modal, bookingId: booking.booking_id, booking: Object.assign({}, booking), attempts: new Map(), adding: false }
+          const context = { modal, bookingId: booking.booking_id, attempts: new Map(), adding: false }
           let valid = true
           let observer
           context.invalidate = () => {
@@ -518,7 +535,7 @@
             release: () => { selecting = false; if (active) paintAdd(active) },
             onSaved: async function (methodId) {
               if (!context.attempts.has(methodId)) context.attempts.set(methodId,
-                createCardReplacementAttempt(settings.role, context.booking, methodId, context.isCurrent))
+                createCardReplacementAttempt(settings.role, settings.getBooking(modal), methodId, context.isCurrent))
               await context.attempts.get(methodId).run()
               if (!context.isCurrent()) return
               actions.switchPopupContent(modal, 'base')
