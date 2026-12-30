@@ -7,7 +7,7 @@ const adapterApi = require('./call-request-adapter')
 const {
   createController, install, hostAllowed, gate, mentionsTime, spot, format, inputValues, fromInputs,
   city, readMessages, readAnswer, quoteSourceAt, textMatch, callTypesFrom, openRequest, bookedCall, rowView,
-  panelUrl, selectionOf, READ_TIME_URL, SETTINGS_URLS, PANEL_FALLBACK_MS, PANEL_HEIGHT, FROM_PANEL, TO_PANEL,
+  panelUrl, selectionOf, READ_TIME_URL, SETTINGS_URLS, PANEL_FALLBACK_MS, PANEL_HEIGHT, TIP_ROOM, FROM_PANEL, TO_PANEL,
   TIP_KEY_PREFIX, DISMISSED_KEY_PREFIX, LAYER_ATTRIBUTE, PANEL_MARKER, ICONS, ICON_FILES, CALENDAR_PAGE, CALL_MINUTES,
 } = row
 
@@ -286,7 +286,15 @@ function page(options = {}) {
   }
   // utils/posthog-track.js's window.StartersTrack (US-007), when given.
   if (options.tracker !== undefined) win.StartersTrack = options.tracker
-  const panel = { shown: true, destroyed: false, hide() { this.shown = false }, show() { this.shown = true }, destroy() { this.destroyed = true } }
+  const panel = {
+    shown: true, destroyed: false, heights: [],
+    hide() { this.shown = false }, show() { this.shown = true }, destroy() { this.destroyed = true },
+    setHeight(height) {
+      if (options.panelResize === 'throws') throw new Error('no resize')
+      this.heights.push(height)
+    },
+  }
+  if (options.panelResize === false) delete panel.setHeight
   const panelWindow = { messages: [], postMessage(message, target) { this.messages.push({ message, target }) } }
   const inbox = {
     onConversationSelected(handler) {
@@ -397,6 +405,14 @@ function page(options = {}) {
     },
     ready() {
       this.postFromPanel({ action: 'ready' })
+    },
+    lastPanelTip() {
+      const sent = panelWindow.messages.filter((entry) => entry.message.type === TO_PANEL)
+      return sent.length ? sent[sent.length - 1].message.tip : null
+    },
+    lastPanelRoom() {
+      const sent = panelWindow.messages.filter((entry) => entry.message.type === TO_PANEL)
+      return sent.length ? sent[sent.length - 1].message.room : null
     },
     lastPanelView() {
       const sent = panelWindow.messages.filter((entry) => entry.message.type === TO_PANEL)
@@ -636,8 +652,17 @@ function runPanel(url) {
   const posted = []
   const top = { postMessage: (message, target) => posted.push({ message, target }) }
   const listeners = { message: [] }
+  const tip = {
+    hidden: / id="tip" hidden>/.test(html),
+    style: {},
+    listeners: [],
+    addEventListener(type, handler) {
+      this.listeners.push(handler)
+    },
+  }
   const row = {
     className: '',
+    style: {},
     listeners: [],
     _html: '',
     set innerHTML(value) {
@@ -652,7 +677,7 @@ function runPanel(url) {
     },
   }
   const sandbox = {
-    document: { getElementById: (id) => (id === 'row' ? row : null) },
+    document: { getElementById: (id) => ({ row, tip }[id] || null) },
     window: { top, addEventListener: (type, handler) => listeners[type].push(handler) },
   }
   vm.runInNewContext(script, sandbox)
@@ -660,6 +685,8 @@ function runPanel(url) {
     html,
     posted,
     row,
+    tip,
+    clickTip: (action) => tip.listeners.forEach((handler) => handler({ target: { closest: () => ({ getAttribute: () => action }) } })),
     send: (data, source = top) => listeners.message.forEach((handler) => handler({ data, source })),
     click: (action) => row.listeners.forEach((handler) => handler({ target: { closest: () => ({ getAttribute: () => action }) } })),
   }
@@ -1381,6 +1408,7 @@ test('Q6: the first-time tip shows once per member', async () => {
 
 test('the tip waits for the row, and steps aside for the picker', async () => {
   const p = page()
+  await settle()
   assert.equal(p.controller.snapshot().tip, false, 'no tip before the row shows')
   p.ready()
   assert.equal(p.controller.snapshot().tip, true)
@@ -1388,6 +1416,133 @@ test('the tip waits for the row, and steps aside for the picker', async () => {
   assert.equal(p.controller.snapshot().tip, false)
   p.doc.key('Escape')
   assert.equal(p.controller.snapshot().tip, true)
+})
+
+test('the tip sits in the panel, which grows for it, so it covers no message', async () => {
+  const p = page()
+  await settle()
+  assert.equal(p.calls.panels[0].height, PANEL_HEIGHT)
+  assert.deepEqual(p.panel.heights, [], 'the panel keeps its height until the row shows')
+  p.ready()
+  assert.deepEqual(p.panel.heights, [PANEL_HEIGHT + TIP_ROOM])
+  assert.equal(p.lastPanelTip(), true)
+  assert.equal(p.controller.snapshot().tipPlace, 'panel')
+  assert.equal(p.container.querySelector('[data-starters-call-request-tip]'), null, 'nothing is drawn over the chat')
+
+  // A redraw or a new suggestion asks TalkJS for nothing more.
+  p.deliver(CONVERSATION, SEED)
+  await settle()
+  assert.equal(p.controller.snapshot().view.mode, 'suggest')
+  assert.equal(p.lastPanelTip(), true)
+  assert.deepEqual(p.panel.heights, [PANEL_HEIGHT + TIP_ROOM])
+
+  // The picker hides the tip but keeps its room, so the chat does not jump.
+  p.postFromPanel({ action: 'open-picker' })
+  assert.equal(p.lastPanelTip(), false)
+  assert.equal(p.lastPanelRoom(), true)
+  assert.deepEqual(p.panel.heights, [PANEL_HEIGHT + TIP_ROOM])
+  p.doc.key('Escape')
+  assert.equal(p.lastPanelTip(), true)
+
+  p.postFromPanel({ action: 'tip-got-it' })
+  assert.equal(p.storageMap.get(TIP_KEY_PREFIX + ME), '1')
+  assert.equal(p.lastPanelTip(), false)
+  assert.equal(p.lastPanelRoom(), false)
+  assert.equal(p.controller.snapshot().tip, false)
+  assert.equal(p.controller.snapshot().tipPlace, '')
+  assert.deepEqual(p.panel.heights, [PANEL_HEIGHT + TIP_ROOM, PANEL_HEIGHT])
+})
+
+test('a member who has seen the tip gets a panel that never grows', async () => {
+  const p = page({ storage: { [TIP_KEY_PREFIX + ME]: '1' } })
+  await settle()
+  p.ready()
+  p.deliver(CONVERSATION, SEED)
+  await settle()
+  assert.deepEqual(p.panel.heights, [])
+  assert.equal(p.lastPanelTip(), false)
+  assert.equal(p.controller.snapshot().tip, false)
+})
+
+test('an open request has no tip and gives the room back; without Send the panel never grows', async () => {
+  const p = page()
+  await settle()
+  p.ready()
+  p.deliver(CONVERSATION, [cardMessage('c1', '2026-12-18T09:00:00.000Z', NOW - 1000)])
+  await settle()
+  assert.equal(p.controller.snapshot().view.mode, 'sent')
+  assert.equal(p.lastPanelTip(), false)
+  assert.deepEqual(p.panel.heights, [PANEL_HEIGHT + TIP_ROOM, PANEL_HEIGHT])
+
+  const quiet = page({ canSend: false })
+  await settle()
+  quiet.deliver(CONVERSATION, [cardMessage('c1', '2026-12-18T09:00:00.000Z', NOW - 1000)])
+  await settle()
+  quiet.ready()
+  assert.equal(quiet.controller.snapshot().surface, 'panel')
+  assert.deepEqual(quiet.panel.heights, [])
+  assert.equal(quiet.lastPanelTip(), false)
+})
+
+test('a panel page that is ready before TalkJS hands over the panel gets the tip once it does', async () => {
+  const p = page()
+  p.ready()
+  assert.equal(p.controller.snapshot().surface, 'panel')
+  assert.equal(p.controller.snapshot().tip, false)
+  assert.equal(p.container.querySelector('[data-starters-call-request-tip]'), null)
+  await settle()
+  assert.equal(p.controller.snapshot().tipPlace, 'panel')
+  assert.deepEqual(p.panel.heights, [PANEL_HEIGHT + TIP_ROOM])
+})
+
+test('a panel that cannot grow keeps the row, and the tip goes over the chat as before', async () => {
+  for (const panelResize of [false, 'throws']) {
+    const p = page({ panelResize })
+    await settle()
+    p.ready()
+    assert.equal(p.controller.snapshot().tipPlace, 'chat', String(panelResize))
+    assert.equal(p.lastPanelTip(), false)
+    const tip = p.container.querySelector('[data-starters-call-request-tip]')
+    tip.querySelector('[data-a="tip-got-it"]').click()
+    assert.equal(p.controller.snapshot().tip, false)
+    assert.equal(p.storageMap.get(TIP_KEY_PREFIX + ME), '1')
+  }
+})
+
+test('the panel page draws the tip above the row only when told to, and posts its Got it', () => {
+  const panel = runPanel(panelUrl('nonce-x'))
+  assert.equal(panel.tip.hidden, true)
+  assert.ok(panel.html.indexOf('id="tip"') < panel.html.indexOf('id="row"'))
+  const markup = /<div class="tip-room" id="tip" hidden>([\s\S]*)<div class="crt-row"/.exec(panel.html)[1]
+  assert.equal(markup.replace(/<[^>]+>/g, ''), 'NewSend a call requestAgreed on a time in the chat? Send it here and the brand can book it from the chat.Got it')
+  assert.match(markup, /<button type="button" class="scr-tip-ok" data-a="tip-got-it">Got it<\/button>/)
+
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, room: true, tip: true })
+  assert.equal(panel.tip.hidden, false)
+  assert.equal(panel.tip.style.visibility, '')
+  // The row says what it said before: the tip is no part of it.
+  assert.equal(panel.posted[panel.posted.length - 1].message.text, 'Agreed on a time?Send call request')
+  panel.clickTip('tip-got-it')
+  const last = panel.posted[panel.posted.length - 1].message
+  assert.deepEqual([last.action, last.type, last.nonce], ['tip-got-it', FROM_PANEL, 'nonce-x'])
+  // The picker is open: the tip is gone but keeps its room, so the row stays put.
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, room: true, tip: false })
+  assert.equal(panel.tip.hidden, false)
+  assert.equal(panel.tip.style.visibility, 'hidden')
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, room: false, tip: false })
+  assert.equal(panel.tip.hidden, true)
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, room: 'yes', tip: 'yes' })
+  assert.equal(panel.tip.hidden, true)
+  assert.equal(panel.tip.style.visibility, 'hidden')
+
+  // 12 px around the 138 px tip, and no tip in a panel that did not grow.
+  const style = panelStyle()
+  assert.equal(TIP_ROOM, 162)
+  assert.ok(style.includes('.tip-room{height:162px;padding:12px;'))
+  assert.ok(style.includes('.tip-room[hidden]{display:none}'))
+  assert.ok(style.includes('.tip-room .scr-tip{width:416px;max-width:100%}'))
+  assert.ok(style.includes('@media (max-height:225px){.tip-room{display:none}}'))
+  assert.ok(style.includes('.tip-room .scr-tip-ok{width:100%;height:30px;padding:0 10.75px;border:1.25px solid #EFFBA8;'))
 })
 
 test('a group chat, or no selection, hides the row and reads nothing', async () => {

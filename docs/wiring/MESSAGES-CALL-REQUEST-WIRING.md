@@ -1694,8 +1694,8 @@ Send call request, then Send to the Brand.
   static): a floating bar in the chat column, right above the message box,
   or full width when the inbox is one column (under 645 px).
 - **States** (Figma, white row with a 2 px silver line above it; 12 px
-  sides and 60 px tall in the Figma phone frames, drawn 64 px because a
-  TalkJS panel has one height):
+  sides and 60 px tall in the Figma phone frames, drawn 64 px at
+  every width):
   - **A** "Agreed on a time?" and a small outline **Send call request** with
     the calendar icon.
   - **B** the suggestion: sunny-melon row, olive icon box with the white
@@ -1750,6 +1750,13 @@ Send call request, then Send to the Brand.
   phone). Shown once per member (`localStorage`
   `starters:call-request:tip-seen:<member id>`), until Got it or the first
   sent request; not over E or G.
+  Since 2026-12-30 the tip is part of the TalkJS panel, so it covers no
+  message: the panel grows from 64 to 226 px (`HtmlPanel.setHeight`), TalkJS
+  moves the messages up, and Got it or the first sent request gives the room
+  back. While the picker is open the tip is hidden and the panel keeps its
+  height, so the chat does not jump. The tip is drawn over the chat, as it was
+  before, only for the overlay row and for a panel that cannot change its
+  height. `snapshot().tipPlace` says which: `panel` or `chat`.
 - **Dismissed times** (mockup Q7): the x keeps that time hidden, across
   reloads, until a newer message brings a different time (`localStorage`
   `starters:call-request:dismissed:<conversation id>`, the last 20 times).
@@ -1764,7 +1771,7 @@ Send call request, then Send to the Brand.
 | Desktop picker "Free on your calendar" (sky strip) | The same calendar check | The same |
 | G: **Join** (on 10 minutes before) | The card carries no join link, and a disabled Join with no function is not wanted | JP adding the link to the booked card |
 | F: "Send a new time" on the closed card | A card button; no card action for it | A card action that opens this picker |
-| Phone row 60 px, idle row 58 px | A TalkJS panel has one height, so every state is 64 px | Nothing needed |
+| Phone row 60 px, idle row 58 px | The panel changes height only for the first-time tip, so the row is 64 px in every state | Nothing needed |
 | Hover colours | Not in Figma | The card's: black buttons darken to `#404040`, outline buttons fill black |
 | The date tile showing "Thu, 26 Nov" | The field is the browser's own date input, which writes the date in the browser's format | A custom date control |
 | Error and status lines in the picker | Not in Figma | A silver box with red text (`#DD5555`) for a refusal; "Checking your call settings…" in olive |

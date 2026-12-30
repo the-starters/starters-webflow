@@ -83,6 +83,11 @@
   const AVAILABILITY_SPAN_MS = 14 * 24 * 3600 * 1000
   // The Figma row (Starter states 11182:1774) is 64 px with a time in it.
   const PANEL_HEIGHT = 64
+  // What the panel grows by while it holds the first-time tip: the 138 px tip
+  // with 12 px above and below it.
+  const TIP_ROOM = 162
+  const TIP_TITLE = 'Send a call request'
+  const TIP_TEXT = 'Agreed on a time in the chat? Send it here and the brand can book it from the chat.'
   const PANEL_FALLBACK_MS = 8000
   const READ_TIMEOUT_MS = 20000
   const SETTINGS_TIMEOUT_MS = 15000
@@ -620,6 +625,25 @@
     // full; Cancel is in the Change sheet there.
     '@media (max-width:420px){.crt-row{padding:8px 12px}.crt-row .wrap.clock{width:32px;height:32px}.crt-row .full{display:none}.crt-row .short{display:inline}.crt-row .btn.cancel{display:none}}'
 
+  // First-time tip 11184:1818, the same in the panel page and over the chat.
+  // 11184:1850 is 138 px: 14 + title 28 + 6 + two 20 px lines + 6 + Got it 30 + 14.
+  const TIP_CSS =
+    '.scr-tip{background:#434B43;color:#fff;border-radius:4px;padding:14px 16px;display:flex;flex-direction:column;gap:6px;pointer-events:auto}' +
+    '.scr-tip-title{display:flex;align-items:center;gap:8px;height:28px;font-size:14px;font-weight:600;line-height:24px}' +
+    '.scr-tip-new{padding:4px 6px;border-radius:3px;background:#fff;color:#1E211E;font-size:12px;font-weight:700;line-height:20px}' +
+    '.scr-tip-body{font-size:12px;line-height:20px;color:#fff}' +
+    '.scr-tip-ok{width:100%;height:30px;padding:0 10.75px;border:1.25px solid #EFFBA8;border-radius:4px;background:#EFFBA8;color:#1E211E;font-size:13px;font-weight:500;line-height:.9;cursor:pointer}'
+  // In the panel page the tip has its own room above the row, 12 px in on
+  // every side. A panel that did not grow shows the row alone.
+  const TIP_ROOM_CSS =
+    '.tip-room{height:' + TIP_ROOM + 'px;padding:12px;background:#fff;' + FONT + ';font-size:14px;line-height:1.7;letter-spacing:0;box-sizing:border-box}' +
+    '.tip-room[hidden]{display:none}' +
+    '.tip-room *{box-sizing:border-box}' +
+    '.tip-room button{font:inherit}' +
+    TIP_CSS.replace(/(^|\})\./g, '$1.tip-room .') +
+    '.tip-room .scr-tip{width:416px;max-width:100%}' +
+    '@media (max-height:' + (PANEL_HEIGHT + TIP_ROOM - 1) + 'px){.tip-room{display:none}}'
+
   /**
    * The panel page's script. Serialized into the data: URL, so it must not
    * use anything outside its own body. It posts the Starter's clicks to the
@@ -629,6 +653,7 @@
    */
   function panelMain(nonce, fromType, toType) {
     var row = document.getElementById('row')
+    var tip = document.getElementById('tip')
     var KINDS = { free: 'Free Call', paid: 'Paid Call' }
     function esc(value) {
       return String(value == null ? '' : value).replace(/[&<>"']/g, function (c) {
@@ -648,8 +673,12 @@
         window.top.postMessage(message, '*')
       } catch (error) {}
     }
-    function render(view) {
+    // room: the panel is tall enough for the tip. withTip: show it there.
+    // Room without the tip (the picker is open) keeps the row where it was.
+    function render(view, room, withTip) {
       view = view || { mode: 'default' }
+      tip.hidden = !room
+      tip.style.visibility = withTip ? '' : 'hidden'
       row.className = 'crt-row' + (view.mode === 'suggest' ? ' sug' : '')
       if (view.mode === 'suggest') {
         row.innerHTML = '<span class="wrap">' + icon('cal20') + '</span>' +
@@ -678,13 +707,15 @@
       var mode = view.mode === 'suggest' || view.mode === 'sent' || view.mode === 'booked' ? view.mode : 'default'
       post({ action: 'rendered', mode: mode, text: row.textContent })
     }
-    row.addEventListener('click', function (event) {
+    function onClick(event) {
       var button = event.target && event.target.closest ? event.target.closest('[data-a]') : null
       if (button) post({ action: button.getAttribute('data-a') })
-    })
+    }
+    row.addEventListener('click', onClick)
+    tip.addEventListener('click', onClick)
     // TalkJS can give the panel frame more width than it shows (the theme's
-    // panel padding), which would hide the row's right end. Fit the row to
-    // the part of the frame that is actually on screen.
+    // panel padding), which would hide the row's right end. Fit the row and
+    // the tip to the part of the frame that is actually on screen.
     if (typeof window.IntersectionObserver === 'function' && document.body) {
       var probe = document.createElement('div')
       probe.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:1px;pointer-events:none;visibility:hidden'
@@ -695,16 +726,16 @@
         var entry = entries[entries.length - 1]
         var full = probe.getBoundingClientRect().width
         var seen = entry.intersectionRect.width
-        row.style.width = entry.isIntersecting && seen > 120 && seen < full - 1 ? Math.floor(seen) + 'px' : ''
+        row.style.width = tip.style.width = entry.isIntersecting && seen > 120 && seen < full - 1 ? Math.floor(seen) + 'px' : ''
       }, { threshold: steps }).observe(probe)
     }
     window.addEventListener('message', function (event) {
       if (event.source !== window.top) return
       var data = event.data
       if (!data || data.type !== toType || data.nonce !== nonce) return
-      render(data.view)
+      render(data.view, data.room === true, data.tip === true)
     })
-    render({ mode: 'default' })
+    render({ mode: 'default' }, false, false)
     post({ action: 'ready' })
   }
 
@@ -714,8 +745,12 @@
     const html = '<!doctype html><html><head><meta charset="utf-8">' +
       '<meta name="' + PANEL_MARKER + '" content="1">' +
       '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-      '<style>html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#fff}' + ROW_CSS + ICON_CSS + '</style></head>' +
-      '<body><div class="crt-row" id="row"></div><script>' + script.replace(/<\/script/gi, '<\\/script') + '<\/script></body></html>'
+      '<style>html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#fff}' + ROW_CSS + ICON_CSS + TIP_ROOM_CSS + '</style></head>' +
+      '<body><div class="tip-room" id="tip" hidden><div class="scr-tip" role="note" data-starters-call-request-tip>' +
+      '<div class="scr-tip-title"><span class="scr-tip-new">New</span><span>' + TIP_TITLE + '</span></div>' +
+      '<div class="scr-tip-body">' + TIP_TEXT + '</div>' +
+      '<button type="button" class="scr-tip-ok" data-a="tip-got-it">Got it</button></div></div>' +
+      '<div class="crt-row" id="row"></div><script>' + script.replace(/<\/script/gi, '<\\/script') + '<\/script></body></html>'
     return 'data:text/html;charset=utf-8,' + encodeURIComponent(html)
   }
 
@@ -765,13 +800,9 @@
     L + ' .scr-actions{display:flex;gap:8px}' +
     L + ' .scr-actions .scr-send.light{background:transparent;color:#1E211E;border-color:#1E211E}' +
     L + ' .scr-actions .scr-send.light:hover{background:#1E211E;color:#fff}' +
-    // First-time tip 11184:1818: olive, 12 px in from the chat column, above the row.
-    L + ' .scr-tip{position:absolute;right:max(12px,calc(62% - 428px));bottom:172px;width:416px;max-width:calc(100% - 24px);background:#434B43;color:#fff;border-radius:4px;padding:14px 16px;display:flex;flex-direction:column;gap:6px;pointer-events:auto}' +
-    // 11184:1850 is 138 px: 14 + title 28 + 6 + two 20 px lines + 6 + Got it 30 + 14.
-    L + ' .scr-tip-title{display:flex;align-items:center;gap:8px;height:28px;font-size:14px;font-weight:600;line-height:24px}' +
-    L + ' .scr-tip-new{padding:4px 6px;border-radius:3px;background:#fff;color:#1E211E;font-size:12px;font-weight:700;line-height:20px}' +
-    L + ' .scr-tip-body{font-size:12px;line-height:20px;color:#fff}' +
-    L + ' .scr-tip-ok{width:100%;height:30px;padding:0 10.75px;border:1.25px solid #EFFBA8;border-radius:4px;background:#EFFBA8;color:#1E211E;font-size:13px;font-weight:500;line-height:.9;cursor:pointer}' +
+    // The tip when the panel cannot hold it: 12 px in from the chat column, above the row.
+    TIP_CSS.replace(/(^|\})\./g, '$1' + L + ' .') +
+    L + ' .scr-tip{position:absolute;right:max(12px,calc(62% - 428px));bottom:172px;width:416px;max-width:calc(100% - 24px)}' +
     // The Change sheet's way to Cancel (the only one on a phone, where the
     // row shows Change alone).
     L + ' .scr-sub{align-self:center;padding:4px 8px;border:0;background:transparent;color:#434B43;font-size:13px;font-weight:500;line-height:1.7;text-decoration:underline;cursor:pointer}' +
@@ -875,12 +906,14 @@
     let overlayRow = null
     let dialog = null
     let tipEl = null
+    let tipInPanel = false
     let destroyed = false
     let surface = 'none'
     let htmlPanel = null
     let panelWindow = null
     let panelTimer = null
     let panelHidden = false
+    let panelHeight = PANEL_HEIGHT
     let panelReadies = 0
     let callTypesRead = null
     let callTypesState = null
@@ -1212,14 +1245,41 @@
       Promise.resolve(created).then((panel) => {
         htmlPanel = panel || null
         if (surface === 'overlay' || destroyed) destroyPanel()
-        else applyPanelVisibility()
+        else render()
       }, () => useOverlay('panel-refused'))
+    }
+
+    // The tip sits in the panel, above the row, so TalkJS moves the messages
+    // up and the tip covers none of them. True when the panel has the room.
+    // The height stays while the picker is open, so the chat does not jump.
+    function fitPanel(view) {
+      if (surface !== 'panel' || !htmlPanel) return false
+      const height = PANEL_HEIGHT + (tipDue(view) ? TIP_ROOM : 0)
+      if (height !== panelHeight) {
+        try {
+          htmlPanel.setHeight(height)
+          panelHeight = height
+        } catch (error) {
+          warn('the panel kept its height')
+        }
+      }
+      return panelHeight > PANEL_HEIGHT
+    }
+
+    function drawPanel(view) {
+      const room = fitPanel(view)
+      tipInPanel = room && tipDue(view) && !dialog
+      if (surface !== 'panel' || !panelWindow || view.mode === 'hidden') return
+      try {
+        panelWindow.postMessage({ type: TO_PANEL, nonce, view, room, tip: tipInPanel }, '*')
+      } catch (error) {}
     }
 
     function destroyPanel() {
       const panel = htmlPanel
       htmlPanel = null
       panelWindow = null
+      panelHeight = PANEL_HEIGHT
       if (panel && typeof panel.destroy === 'function') {
         try {
           Promise.resolve(panel.destroy()).catch(() => {})
@@ -1360,8 +1420,7 @@
         return
       }
       if (action === 'tip-got-it') {
-        storageSet(storage, tipKey, '1')
-        render()
+        onRowAction(action)
       } else if (action === 'close') {
         closeDialog()
       } else if (action === 'cancel-request') {
@@ -1426,13 +1485,17 @@
       recordShown(view.mode, row.textContent)
     }
 
-    function tipVisible(view) {
-      return canSend && Boolean(current) && (surface === 'panel' || surface === 'overlay') && view.mode !== 'sent' &&
-        view.mode !== 'booked' && !dialog && storageGet(storage, tipKey) !== '1'
+    // This member has not seen the tip yet, and the row is one it explains.
+    function tipDue(view) {
+      return canSend && Boolean(current) && (view.mode === 'default' || view.mode === 'suggest') &&
+        storageGet(storage, tipKey) !== '1'
     }
 
+    // Over the chat, for the overlay row and for a panel that cannot grow. A
+    // panel page can say ready before TalkJS hands over the panel; the tip
+    // waits for it, so it never shows over the chat first.
     function renderTip(view) {
-      const show = tipVisible(view)
+      const show = tipDue(view) && !dialog && !tipInPanel && (surface === 'overlay' || (surface === 'panel' && Boolean(htmlPanel)))
       if (!show) {
         if (tipEl) {
           tipEl.remove()
@@ -1444,8 +1507,8 @@
       ensureLayer()
       if (!layer) return
       tipEl = h('div', { class: 'scr-tip', role: 'note', 'data-starters-call-request-tip': true }, [
-        h('div', { class: 'scr-tip-title' }, [h('span', { class: 'scr-tip-new', text: 'New' }), h('span', { text: 'Send a call request' })]),
-        h('div', { class: 'scr-tip-body', text: 'Agreed on a time in the chat? Send it here and the brand can book it from the chat.' }),
+        h('div', { class: 'scr-tip-title' }, [h('span', { class: 'scr-tip-new', text: 'New' }), h('span', { text: TIP_TITLE })]),
+        h('div', { class: 'scr-tip-body', text: TIP_TEXT }),
         h('button', { type: 'button', class: 'scr-tip-ok', 'data-a': 'tip-got-it', text: 'Got it' }),
       ])
       layer.appendChild(tipEl)
@@ -1456,11 +1519,7 @@
       const view = currentView()
       if (view.mode !== 'hidden') ensurePanel()
       applyPanelVisibility()
-      if (surface === 'panel' && panelWindow && view.mode !== 'hidden') {
-        try {
-          panelWindow.postMessage({ type: TO_PANEL, nonce, view }, '*')
-        } catch (error) {}
-      }
+      drawPanel(view)
       measure()
       renderOverlay(view)
       renderTip(view)
@@ -1476,6 +1535,9 @@
       if (action === 'open-picker') {
         const fromSuggestion = view.mode === 'suggest'
         openPicker('send', fromSuggestion ? new Date(view.startUtc) : null, null, fromSuggestion ? sourceOf(state) : '')
+      } else if (action === 'tip-got-it') {
+        storageSet(storage, tipKey, '1')
+        render()
       } else if (action === 'dismiss') {
         if (view.mode !== 'suggest') return render()
         state.dismissed.add(view.startUtc)
@@ -1582,7 +1644,9 @@
       const shade = h('div', { class: 'scr-shade', 'data-starters-call-request-dialog': kind }, [h('div', { class: 'scr-scrim', 'data-a': 'close' }), node])
       layer.appendChild(shade)
       dialog = { kind, node: shade }
-      renderTip(currentView())
+      const view = currentView()
+      if (tipInPanel) drawPanel(view)
+      renderTip(view)
       return shade
     }
 
@@ -1888,6 +1952,7 @@
       styleEl = null
       overlayRow = null
       tipEl = null
+      tipInPanel = false
       dialog = null
     }
 
@@ -1934,7 +1999,8 @@
         view: { mode: view.mode, label: view.label || '', proposed: Boolean(view.proposed) },
         shown: { mode: shown.mode, text: shown.text, at: shown.at },
         firstShownAt: Object.assign({}, firstShownAt),
-        tip: Boolean(tipEl),
+        tip: tipInPanel || Boolean(tipEl),
+        tipPlace: tipInPanel ? 'panel' : tipEl ? 'chat' : '',
         dialog: dialog ? dialog.kind : '',
         picker: picker ? {
           date: (field('[data-starters-call-request-date]') || {}).value || '',
@@ -2014,6 +2080,7 @@
     SETTINGS_URLS,
     PANEL_FALLBACK_MS,
     PANEL_HEIGHT,
+    TIP_ROOM,
     FOLLOW_UPS,
     FALLBACK_CODES,
     TIP_KEY_PREFIX,
