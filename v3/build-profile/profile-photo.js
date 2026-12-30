@@ -10,10 +10,14 @@
   // The -test paths are the staff-only Build Profile drafts (same wizard, same contract).
   var buildProfilePaths = ['/build-profile/full-profile', '/build-profile/consult', '/build-profile/full-profile-test', '/build-profile/consult-test']
   var isBuildProfile = buildProfilePaths.includes(String(window.location && window.location.pathname || ''))
+  // Same route list the hydrator checks before it auto-runs (BUILD_PROFILE_PATHS in
+  // canonical-profile-hydrator.js). Elsewhere it would load and do nothing; Edit Profile
+  // has its own canonical-profile-loader.js. The photo upload below still boots everywhere.
+  if (!isBuildProfile) return
   var originalWaitForProfile = window.waitProfileData
   var waitingForCanonical = []
   var canonicalReleased = false
-  if (isBuildProfile && typeof originalWaitForProfile === 'function') {
+  if (typeof originalWaitForProfile === 'function') {
     window.waitProfileData = function waitForCanonicalProfile(callback) {
       if (canonicalReleased) return originalWaitForProfile(callback)
       waitingForCanonical.push(callback)
