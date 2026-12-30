@@ -410,6 +410,10 @@ function page(options = {}) {
       const sent = panelWindow.messages.filter((entry) => entry.message.type === TO_PANEL)
       return sent.length ? sent[sent.length - 1].message.tip : null
     },
+    lastPanelRoom() {
+      const sent = panelWindow.messages.filter((entry) => entry.message.type === TO_PANEL)
+      return sent.length ? sent[sent.length - 1].message.room : null
+    },
     lastPanelView() {
       const sent = panelWindow.messages.filter((entry) => entry.message.type === TO_PANEL)
       return sent.length ? sent[sent.length - 1].message.view : null
@@ -1435,6 +1439,7 @@ test('the tip sits in the panel, which grows for it, so it covers no message', a
   // The picker hides the tip but keeps its room, so the chat does not jump.
   p.postFromPanel({ action: 'open-picker' })
   assert.equal(p.lastPanelTip(), false)
+  assert.equal(p.lastPanelRoom(), true)
   assert.deepEqual(p.panel.heights, [PANEL_HEIGHT + TIP_ROOM])
   p.doc.key('Escape')
   assert.equal(p.lastPanelTip(), true)
@@ -1442,6 +1447,7 @@ test('the tip sits in the panel, which grows for it, so it covers no message', a
   p.postFromPanel({ action: 'tip-got-it' })
   assert.equal(p.storageMap.get(TIP_KEY_PREFIX + ME), '1')
   assert.equal(p.lastPanelTip(), false)
+  assert.equal(p.lastPanelRoom(), false)
   assert.equal(p.controller.snapshot().tip, false)
   assert.equal(p.controller.snapshot().tipPlace, '')
   assert.deepEqual(p.panel.heights, [PANEL_HEIGHT + TIP_ROOM, PANEL_HEIGHT])
@@ -1511,17 +1517,23 @@ test('the panel page draws the tip above the row only when told to, and posts it
   assert.equal(markup.replace(/<[^>]+>/g, ''), 'NewSend a call requestAgreed on a time in the chat? Send it here and the brand can book it from the chat.Got it')
   assert.match(markup, /<button type="button" class="scr-tip-ok" data-a="tip-got-it">Got it<\/button>/)
 
-  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, tip: true })
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, room: true, tip: true })
   assert.equal(panel.tip.hidden, false)
+  assert.equal(panel.tip.style.visibility, '')
   // The row says what it said before: the tip is no part of it.
   assert.equal(panel.posted[panel.posted.length - 1].message.text, 'Agreed on a time?Send call request')
   panel.clickTip('tip-got-it')
   const last = panel.posted[panel.posted.length - 1].message
   assert.deepEqual([last.action, last.type, last.nonce], ['tip-got-it', FROM_PANEL, 'nonce-x'])
-  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, tip: false })
+  // The picker is open: the tip is gone but keeps its room, so the row stays put.
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, room: true, tip: false })
+  assert.equal(panel.tip.hidden, false)
+  assert.equal(panel.tip.style.visibility, 'hidden')
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, room: false, tip: false })
   assert.equal(panel.tip.hidden, true)
-  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, tip: 'yes' })
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'default' }, room: 'yes', tip: 'yes' })
   assert.equal(panel.tip.hidden, true)
+  assert.equal(panel.tip.style.visibility, 'hidden')
 
   // 12 px around the 138 px tip, and no tip in a panel that did not grow.
   const style = panelStyle()

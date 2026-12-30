@@ -673,9 +673,12 @@
         window.top.postMessage(message, '*')
       } catch (error) {}
     }
-    function render(view, withTip) {
+    // room: the panel is tall enough for the tip. withTip: show it there.
+    // Room without the tip (the picker is open) keeps the row where it was.
+    function render(view, room, withTip) {
       view = view || { mode: 'default' }
-      tip.hidden = !withTip
+      tip.hidden = !room
+      tip.style.visibility = withTip ? '' : 'hidden'
       row.className = 'crt-row' + (view.mode === 'suggest' ? ' sug' : '')
       if (view.mode === 'suggest') {
         row.innerHTML = '<span class="wrap">' + icon('cal20') + '</span>' +
@@ -730,9 +733,9 @@
       if (event.source !== window.top) return
       var data = event.data
       if (!data || data.type !== toType || data.nonce !== nonce) return
-      render(data.view, data.tip === true)
+      render(data.view, data.room === true, data.tip === true)
     })
-    render({ mode: 'default' }, false)
+    render({ mode: 'default' }, false, false)
     post({ action: 'ready' })
   }
 
@@ -1264,10 +1267,11 @@
     }
 
     function drawPanel(view) {
-      tipInPanel = fitPanel(view) && tipDue(view) && !dialog
+      const room = fitPanel(view)
+      tipInPanel = room && tipDue(view) && !dialog
       if (surface !== 'panel' || !panelWindow || view.mode === 'hidden') return
       try {
-        panelWindow.postMessage({ type: TO_PANEL, nonce, view, tip: tipInPanel }, '*')
+        panelWindow.postMessage({ type: TO_PANEL, nonce, view, room, tip: tipInPanel }, '*')
       } catch (error) {}
     }
 
