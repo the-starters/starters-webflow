@@ -182,12 +182,12 @@ test('payment-method replacement uses the canonical reconciliation command', asy
   }
 })
 
-test('dashboard Change Payment Method binds the selected booking to recovery', async () => {
+for (const paymentStatus of ['card_or_payment_declined', 'intent_cancelled']) test('dashboard Change Payment Method binds the selected booking to recovery: ' + paymentStatus, async () => {
   const previous = { client: global.StartersPaidCallBrandPayment, actions: global.StartersDashboardCallActions, fetch: global.xanoAuthFetch }
   let listener, pickerOptions, loaded = 0, restarted = 0
   const panels = []
   const requests = []
-  const booking = paidBooking('card_or_payment_declined')
+  const booking = paidBooking(paymentStatus)
   const modal = { open: true, querySelector: () => ({}) }
   const button = { getAttribute: () => 'change-card', hasAttribute: () => false,
     closest: selector => selector === '[popup-booking-info]' ? modal : selector === '[payment-action-btn], [popup-stripe-card-open]' ? button : null }
@@ -197,7 +197,7 @@ test('dashboard Change Payment Method binds the selected booking to recovery', a
     installSavedCardPicker: (panel, options) => { pickerOptions = options; return { load: async () => { loaded += 1 }, dispose() {} } },
     installCardSetupForm() {}, stripeForPaymentEnvironment() {},
   }
-  global.StartersDashboardCallActions = { switchPopupContent: (root, panel) => panels.push(panel), showActionError: (root, message) => { throw Error(message) } }
+  global.StartersDashboardCallActions = { canonicalNow: canonicalActions.canonicalNow, switchPopupContent: (root, panel) => panels.push(panel), showActionError: (root, message) => { throw Error(message) } }
   global.xanoAuthFetch = async (url, options) => {
     requests.push(JSON.parse(options.body))
     return { ok: true, json: async () => ({ payment_recovery: { booking_id: booking.booking_id, payment_status: 'authorized' } }) }
@@ -1149,10 +1149,24 @@ test('P9 stale approval cleanup preserves a successor card-picker owner', async 
   })
 }))
 
-test('Change card is offered for a released payment only while the call is open', () => {
-  const api = require('./dashboard-call-payment.js')
-  const row = (status) => ({ booking_id: 'b1', paid_meeting: true, payment_environment: 'test', payment_status: 'intent_cancelled', status })
-  for (const status of ['confirmed', 'rescheduled']) assert.equal(api.canReplacePaymentMethod('brand', row(status)), true, status)
-  for (const status of ['cancelled', 'completed', 'expired', '', undefined]) assert.equal(api.canReplacePaymentMethod('brand', row(status)), false, String(status))
-  assert.equal(api.canReplacePaymentMethod('starter', row('confirmed')), false)
+test('Change card is offered for a released payment only while the call is open and before its start', () => {
+  const row = extra => {
+    const booking = { ...paidBooking('intent_cancelled'), ...extra }
+    canonicalActions.bindCanonicalClock([booking], canonicalActions.monotonicNow())
+    return booking
+  }
+  const H = 3600000
+  for (const status of ['confirmed', 'rescheduled']) {
+    assert.equal(api.canReplacePaymentMethod('brand', row({ status })), true, status)
+    assert.equal(api.canReplacePaymentMethod('brand', row({ status, start: Date.now() - 5 * 60000 })), false, status + ' after start')
+    for (const start of [null, undefined, '', 'invalid']) {
+      assert.equal(api.canReplacePaymentMethod('brand', row({ status, start })), false, status + ' start ' + start)
+    }
+    assert.equal(api.canReplacePaymentMethod('brand', { ...row({ status }) }), false, status + ' without a bound clock')
+  }
+  for (const status of ['cancelled', 'completed', 'expired', '', undefined]) {
+    assert.equal(api.canReplacePaymentMethod('brand', row({ status })), false, String(status))
+  }
+  assert.equal(api.canReplacePaymentMethod('starter', row({})), false)
+  assert.equal(api.canReplacePaymentMethod('brand', { ...paidBooking('expired_card'), start: Date.now() - H }), true)
 })
