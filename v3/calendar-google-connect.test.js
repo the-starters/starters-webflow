@@ -1018,3 +1018,154 @@ test('switch success after the refusal fix: one call, connected, nothing kept', 
   assert.equal(page.messages[0].type, 'calendar-connected')
   assert.equal(page.storage.has(SWITCH_STORE), false)
 })
+
+// The server gives the owner the open switch (open_calendar_switch), so a browser
+// that never held the switch ID can continue the switch.
+const V1 = { nylas_grant_id: 'v-1', timezone: 'UTC', availability: { items: {} } }
+const serverOpen = (to = 'g-google', extra = {}) => ({ transition_id: 't-server', status: 'reconciliation_required', phase: 'preparing', from: 'v-1', to, updated_at: 1, ...extra })
+
+test('switch in a second browser: before the new calendar is selected, the server ID continues the switch', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { starter: { ...V1, open_calendar_switch: serverOpen() } })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(backend.preserve.length, 1)
+  assert.equal(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(backend.preserve[0].in_replace_grant_id, 'v-1')
+  assert.equal(backend.preserve[0].in_grant_id, 'g-google')
+  assert.equal(page.messages[0].type, 'calendar-connected')
+  assert.equal(page.storage.has(SWITCH_STORE), false)
+  assert.equal(realDeletes(backend), 0)
+})
+
+test('switch in a second browser: after the new calendar is selected, the server ID finishes the switch', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { starter: { ...ON_GOOGLE, open_calendar_switch: serverOpen() }, check: SWITCH_IS_OPEN })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(backend.preserve[0].in_replace_grant_id, 'v-1')
+  assert.equal(page.messages[0].type, 'calendar-connected')
+  assert.equal(realDeletes(backend), 0)
+})
+
+test('switch in a second browser: a server switch with no new calendar yet takes the returned account', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { starter: { ...V1, open_calendar_switch: serverOpen(null, { phase: 'claimed' }) } })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(backend.preserve[0].in_grant_id, 'g-google')
+})
+
+test('switch: the server ID wins over a kept ID for the same calendars, and a stopped try keeps only the server ID', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  keepV1(page)
+  const backend = switchBackend([[400, 'Calendar transition requires reconciliation']], { starter: { ...V1, open_calendar_switch: serverOpen() } })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.deepEqual(keptIds(page), ['t-server'])
+  assert.equal(realDeletes(backend), 0)
+})
+
+test('switch: a server switch to another account is not used for the returned account', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[400, 'Resolve the previous calendar switch first']], { starter: { ...V1, open_calendar_switch: serverOpen('g-other') } })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.notEqual(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.equal(realDeletes(backend), 0)
+})
+
+for (const [name, value] of [['no ID', serverOpen('g-google', { transition_id: null, status: 'invalid', from: null, to: null })], ['an empty ID', serverOpen('g-google', { transition_id: '' })],
+  ['no old calendar', serverOpen('g-google', { from: '' })], ['another old calendar', serverOpen('g-google', { from: 'v-other' })], ['a non-object', 'open'], ['null', null]]) {
+  test('switch: a server switch field with ' + name + ' changes nothing: a new ID starts as before', async () => {
+    const page = makeWin({ intent: goodIntent() })
+    const backend = switchBackend(['ok'], { starter: { ...V1, open_calendar_switch: value }, activeCalls: refusal })
+    assert.equal(await hostedReturn(page, backend), true)
+    assert.match(backend.preserve[0].in_transition_id, /^[A-Za-z0-9_-]{1,128}$/)
+    assert.notEqual(backend.preserve[0].in_transition_id, 't-server')
+    assert.equal(backend.preserve[0].in_replace_grant_id, 'v-1')
+  })
+}
+
+test('switch: a server switch to the platform calendar is not used for a Google return', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[400, 'Resolve the previous calendar switch first']], { starter: { ...V1, open_calendar_switch: serverOpen(null, { target: 'platform' }) } })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.notEqual(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.equal(realDeletes(backend), 0)
+})
+
+test('switch: a server switch with target calendar is used', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { starter: { ...V1, open_calendar_switch: serverOpen('g-google', { target: 'calendar' }) } })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(backend.preserve[0].in_transition_id, 't-server')
+})
+
+test('switch in a second browser: the setting is off while the server reports its switch: nothing is deleted', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[500, NOT_ENABLED]], { starter: { ...V1, open_calendar_switch: serverOpen() }, check: SWITCH_IS_OPEN })
+  assert.equal(await hostedReturn(page, backend), false)
+  assert.equal(backend.preserve[0].in_transition_id, 't-server')
+  assert.equal(page.messages[0].reason, 'switch-open')
+  assert.equal(realDeletes(backend), 0)
+  assert.deepEqual(keptIds(page), ['t-server'])
+})
+
+test('switch: the current account returns while the server switch has no new calendar, or starts from that account: the open switch is reported', async () => {
+  for (const open of [serverOpen(null), serverOpen('g-other', { from: 'g-google' })]) {
+    const page = makeWin({ intent: goodIntent() })
+    const backend = switchBackend(['ok'], { starter: { ...ON_GOOGLE, open_calendar_switch: open }, check: SWITCH_IS_OPEN })
+    assert.equal(await hostedReturn(page, backend), false)
+    assert.equal(page.messages[0].reason, 'switch-open')
+    assert.equal(backend.preserve.length, 0)
+    assert.equal(realDeletes(backend), 0)
+  }
+})
+
+const unusedServerSwitches = [
+  ['to another account', serverOpen('g-other')],
+  ['to the platform calendar', serverOpen(null, { target: 'platform' })],
+  ['with status invalid and no ID', serverOpen('g-google', { transition_id: null, status: 'invalid', from: null, to: null })],
+]
+
+for (const [name, open] of unusedServerSwitches) {
+  test('switch: the setting is off while the server reports a switch ' + name + ': nothing is deleted', async () => {
+    const page = makeWin({ intent: goodIntent() })
+    const backend = switchBackend([[500, NOT_ENABLED]], { starter: { ...V1, open_calendar_switch: open } })
+    assert.equal(await hostedReturn(page, backend), false)
+    assert.equal(backend.preserve.length, 1)
+    assert.notEqual(backend.preserve[0].in_transition_id, 't-server')
+    assert.equal(page.messages[0].reason, 'switch-open')
+    assert.equal(realDeletes(backend), 0)
+  })
+}
+
+test('switch: the setting is off and the server field is null: the older way runs as before', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend([[500, NOT_ENABLED]], { starter: { ...V1, open_calendar_switch: null } })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.deepEqual(backend.paths().slice(2), ['/grants/add/v3#keep', '/grants/delete/v3', '/grants/add/v3', '/onboarding/calendar/ensure-default/v3'])
+})
+
+for (const [name, open] of [['with no new calendar', serverOpen(null)], ['from the returned account', serverOpen('g-other', { from: 'g-google' })], ...unusedServerSwitches]) {
+  test('switch: the current account returns with an unclear dry run while the server reports a switch ' + name + ': the open switch is reported', async () => {
+    const page = makeWin({ intent: goodIntent() })
+    const backend = switchBackend(['ok'], { starter: { ...ON_GOOGLE, open_calendar_switch: open }, check: 'lost' })
+    assert.equal(await hostedReturn(page, backend), false)
+    assert.equal(page.messages[0].reason, 'switch-open')
+    assert.equal(backend.preserve.length, 0)
+    assert.equal(realDeletes(backend), 0)
+    assert.equal(backend.paths().includes('/onboarding/calendar/ensure-default/v3'), false)
+  })
+}
+
+test('switch: the current account returns with an unclear dry run and the server field is null: connected as before', async () => {
+  const page = makeWin({ intent: goodIntent() })
+  const backend = switchBackend(['ok'], { starter: { ...ON_GOOGLE, open_calendar_switch: null }, check: 'lost' })
+  assert.equal(await hostedReturn(page, backend), true)
+  assert.equal(page.messages[0].type, 'calendar-connected')
+  assert.equal(backend.preserve.length, 0)
+  assert.equal(realDeletes(backend), 0)
+})
