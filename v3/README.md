@@ -2877,9 +2877,9 @@ Cancel is available to either participant on a canonical Free confirmed or
 rescheduled row whose start is in the future. A Brand can also cancel its own
 canonical pending request, Free or Paid, before its start; a Starter declines a
 pending request instead. A confirmed Paid call is cancellable by either
-participant only when the start is more than 48 hours 15 minutes away, before
-the 48-hour card authorization window. Inside that window only a reconciled
-authorized hold is cancellable (P5, below); for every other Paid state the
+participant when the start is more than 48 hours 15 minutes away, before
+the 48-hour card authorization window. Inside that window, P5 (below) owns
+which payment states stay cancellable; for every other Paid state the
 server refuses, so the client hides Cancel. Paid rescheduled bookings stay
 hidden because the server admits Paid cancellation only in `confirmed` status.
 For Decline and Cancel eligibility, a row with neither `is_paid` nor
@@ -2951,8 +2951,8 @@ returns full rows, so `payment_status`, `payment_reconciliation_status`,
   `auth_required`, and `payment_reconciliation_status` must be `failed`,
   `reconciled` or `pending`. Without a `payment_intent`, reconciliation must
   be `failed`, and `payment_status` may also be `waiting_for_intent`. Every
-  other Paid payment state inside 48 h 15 min stays hidden. `cancelFeeText` gives the cancel
-  confirmation one line: a Brand on a confirmed Paid call with
+  other Paid payment state inside 48 h 15 min stays hidden. `cancelFeeText`
+  gives the cancel confirmation one line: a Brand on a confirmed Paid call with
   `start - now <= 8 h` (`PAID_LATE_CANCEL_FEE_WINDOW_MS`) sees "This call
   starts within 8 hours. Cancelling now charges the full session fee."; the
   24 h rule is the minimum booking notice only. Every other Paid cancellation (Starter, earlier Brand, pending
