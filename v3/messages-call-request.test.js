@@ -374,6 +374,7 @@ function page(options = {}) {
     inbox, session, member, container,
     selection: () => selectionEvent,
     isCurrent: () => isCurrent.value,
+    ...(options.canSend === undefined ? {} : { canSend: options.canSend }),
   }, env)
 
   return {
@@ -497,9 +498,9 @@ test('the gate reads on time talk, or within the follow-ups after a found time',
 
 /* ------------------------------ pure pieces ------------------------------ */
 
-test('only the exact staging host and localhost may install the row', () => {
-  for (const host of [STAGING, 'THE-STARTERS-3-0.WEBFLOW.IO', 'localhost', '127.0.0.1']) assert.equal(hostAllowed(host), true, host)
-  for (const host of ['thestarters.com', 'www.thestarters.com', 'other.webflow.io', 'the-starters-3-0.webflow.io.evil.example', 'x.trycloudflare.com', '']) {
+test('only the live site, the exact staging host and localhost may install the row', () => {
+  for (const host of [STAGING, 'THE-STARTERS-3-0.WEBFLOW.IO', 'thestarters.com', 'www.thestarters.com', 'localhost', '127.0.0.1']) assert.equal(hostAllowed(host), true, host)
+  for (const host of ['hirethestarters.com', 'app.thestarters.com', 'www.thestarters.com.evil.example', 'other.webflow.io', 'the-starters-3-0.webflow.io.evil.example', 'x.trycloudflare.com', '']) {
     assert.equal(hostAllowed(host), false, host)
   }
 })
@@ -728,8 +729,8 @@ test('the panel says ready, draws each view the top window sends with its nonce,
 
 /* ------------------------------ the controller ------------------------------ */
 
-test('install refuses every host but the staging site and localhost, and touches nothing', () => {
-  const p = page({ hostname: 'thestarters.com', install: true })
+test('install refuses every other host, and touches nothing', () => {
+  const p = page({ hostname: 'hirethestarters.com', install: true })
   assert.equal(p.controller, null)
   assert.equal(p.calls.panels.length, 0)
   assert.equal(p.calls.subscriptions.length, 0)
@@ -1970,12 +1971,127 @@ test('US-007: no event carries an id, a name, a timezone, a time or message text
   for (const event of t.events) assert.deepEqual(Object.keys(event.props).filter((key) => !ALLOWED_KEYS.includes(key)), [], event.name)
 })
 
-test('US-007: off the staging hosts the row sends no event, even when its controller is created directly', async () => {
+test('US-007: on any other host the row sends no event, even when its controller is created directly', async () => {
   const t = tracker()
-  const p = await overlayPage({ tracker: t, hostname: 'thestarters.com' })
+  const p = await overlayPage({ tracker: t, hostname: 'hirethestarters.com' })
   assert.equal(p.controller.snapshot().view.mode, 'suggest')
   rowButton(p, 'dismiss').click()
   assert.deepEqual(t.events, [])
+})
+
+test('US-007: on the live site the row\'s events run, and say the time came from the text match', async () => {
+  const t = tracker()
+  const p = await overlayPage({ tracker: t, hostname: 'www.thestarters.com' })
+  rowButton(p, 'dismiss').click()
+  assert.deepEqual(names(t), ['call_request_suggestion_shown', 'call_request_suggestion_dismissed'])
+  assert.deepEqual(t.events.map((event) => event.props.source), ['text', 'text'])
+})
+
+/* ------------------------------ the live site ------------------------------ */
+
+test('on the live site the AI is never asked: the text match alone makes the suggestion', async () => {
+  for (const hostname of ['thestarters.com', 'www.thestarters.com']) {
+    const p = await overlayPage({ hostname })
+    assert.equal(p.calls.readTime.length, 0, hostname)
+    assert.deepEqual(p.controller.snapshot().view, { mode: 'suggest', label: THURSDAY_LABEL, proposed: false }, hostname)
+
+    // A newer time in the chat takes over, still without the AI.
+    p.deliver(CONVERSATION, [chatMessage('n1', BRAND, 'Actually, Friday 10am instead?', NOW - 1000)].concat(SEED))
+    await settle()
+    assert.equal(p.controller.snapshot().view.label, 'Fri, 18 Dec · 10:00 AM', hostname)
+
+    // A chat with no time in it: just the plain button.
+    p.deliver(CONVERSATION, [chatMessage('n2', BRAND, 'Thanks!', NOW - 1000)])
+    await settle()
+    assert.equal(p.controller.snapshot().view.mode, 'default', hostname)
+    assert.equal(p.calls.readTime.length, 0, hostname)
+    assert.equal(p.controller.snapshot().readTime.readTimeCalls, 0, hostname)
+  }
+})
+
+/* ------------------------------ a Starter who may not send ------------------------------ */
+
+const OWN_OPEN = () => [cardMessage('c1', '2026-12-18T09:00:00.000Z', NOW - 3600000)]
+
+test('without Send, a chat with nothing to act on shows no row, no tip and no panel, and asks nothing', async () => {
+  for (const panel of ['rejects', undefined]) {
+    const p = page({ canSend: false, ...(panel ? { panel } : {}) })
+    p.deliver(CONVERSATION, SEED)
+    await settle()
+    assert.equal(p.controller.snapshot().view.mode, 'hidden')
+    assert.equal(p.calls.panels.length, 0)
+    assert.equal(p.layer(), null)
+    assert.equal(p.controller.snapshot().tip, false)
+    assert.equal(p.calls.readTime.length, 0)
+    assert.equal(p.calls.settings.length, 0)
+    // The row's own actions do nothing either.
+    for (const action of ['open-picker', 'change', 'dismiss', 'cancel']) p.controller.onRowAction(action)
+    await settle()
+    assert.equal(p.controller.snapshot().dialog, '')
+  }
+})
+
+test('without Send, an open request keeps Cancel and loses Change, even after a newer time in the chat', async () => {
+  const p = await overlayPage({ canSend: false, messages: SEED.concat(OWN_OPEN()) })
+  assert.equal(p.controller.snapshot().view.mode, 'sent')
+  assert.equal(rowButton(p, 'change'), null)
+  // On a phone Cancel normally sits in the Change sheet; here it must stay.
+  assert.equal(rowButton(p, 'cancel').getAttribute('class'), 'btn outline')
+  p.controller.onRowAction('change')
+  assert.equal(p.controller.snapshot().dialog, '')
+  rowButton(p, 'cancel').click()
+  await settle()
+  assert.equal(p.controller.snapshot().dialog, 'cancel')
+})
+
+test('without Send, the live site\'s text match suggests nothing either', async () => {
+  const p = await overlayPage({ canSend: false, hostname: 'www.thestarters.com' })
+  assert.equal(p.controller.snapshot().view.mode, 'hidden')
+  // Nor over an open request, when a newer message names another time.
+  p.deliver(CONVERSATION, SEED.concat(OWN_OPEN()))
+  await settle()
+  assert.deepEqual(p.controller.snapshot().view, { mode: 'sent', label: 'Fri, 18 Dec · 10:00 AM', proposed: false })
+})
+
+test('without Send, once the open request closes the row goes away and no first-time tip takes its place', async () => {
+  const p = await overlayPage({ canSend: false, messages: OWN_OPEN() })
+  assert.ok(rowButton(p, 'cancel'))
+  p.deliver(CONVERSATION, [cardMessage('c1', '2026-12-18T09:00:00.000Z', NOW - 3600000, { status: 'cancelled' })])
+  await settle()
+  assert.equal(p.controller.snapshot().view.mode, 'hidden')
+  assert.equal(p.container.querySelector('[data-starters-call-request-row]'), null)
+  assert.equal(p.controller.snapshot().tip, false)
+})
+
+test('without Send, a booked call still shows, and the panel is made when there is something to show and hidden when there is not', async () => {
+  const booked = [cardMessage('b1', THURSDAY_5PM, NOW - 1000, { status: 'booked', callType: 'free', bookingState: 'confirmed' })]
+  const p = page({ canSend: false })
+  p.deliver(CONVERSATION, SEED)
+  await settle()
+  assert.equal(p.calls.panels.length, 0)
+  p.deliver(CONVERSATION, booked.concat(SEED))
+  await settle()
+  assert.equal(p.calls.panels.length, 1)
+  p.ready()
+  await settle()
+  assert.equal(p.lastPanelView().mode, 'booked')
+
+  const open = page({ canSend: false })
+  open.deliver(CONVERSATION, OWN_OPEN())
+  await settle()
+  open.ready()
+  await settle()
+  assert.deepEqual([open.lastPanelView().mode, open.lastPanelView().canChange], ['sent', false])
+})
+
+test('the panel page draws Request sent without Change when the view says so', () => {
+  const panel = runPanel(panelUrl('nonce-x'))
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'sent', label: THURSDAY_LABEL } })
+  assert.match(panel.row.innerHTML, /data-a="change"/)
+  assert.match(panel.row.innerHTML, /class="btn outline cancel" data-a="cancel"/)
+  panel.send({ type: TO_PANEL, nonce: 'nonce-x', view: { mode: 'sent', label: THURSDAY_LABEL, canChange: false } })
+  assert.doesNotMatch(panel.row.innerHTML, /data-a="change"/)
+  assert.match(panel.row.innerHTML, /class="btn outline" data-a="cancel"/)
 })
 
 /* ------------------------------ the picker's open times (server mode) ------------------------------ */

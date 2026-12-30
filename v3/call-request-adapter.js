@@ -88,6 +88,9 @@
   const CLIENT_OWNER = 'messages-v3'
   // Exact hosts, compared after lower-casing. Not a pattern on purpose.
   const CLIENT_MODE_HOSTS = Object.freeze(['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1'])
+  // Where the PostHog events may run. Its own list, so that adding a host here
+  // never lets client mode post there.
+  const ANALYTICS_HOSTS = Object.freeze(['thestarters.com', 'www.thestarters.com'].concat(CLIENT_MODE_HOSTS))
 
   // The same conversation id shape v3/talkjs-auth-session.js accepts.
   const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9_:.|~-]{1,1024}$/
@@ -146,6 +149,10 @@
   // only, and STARTERS_DEBUG plays no part.
   function clientModeAllowed(hostname) {
     return CLIENT_MODE_HOSTS.includes(String(hostname || '').toLowerCase())
+  }
+
+  function analyticsAllowed(hostname) {
+    return ANALYTICS_HOSTS.includes(String(hostname || '').toLowerCase())
   }
 
   /* ------------------------------ values ------------------------------ */
@@ -390,8 +397,8 @@
   /**
    * Send one call request event through window.StartersTrack. Never throws
    * and never waits, so a tracker that is missing or fails changes nothing
-   * about the action. Exact staging hosts only, like client mode: a second
-   * lock, since v3/messages.js loads this file nowhere else.
+   * about the action. The exact ANALYTICS_HOSTS only: a second lock, since
+   * v3/messages.js loads this file nowhere else.
    * @param {string} name one of ANALYTICS_EVENTS
    * @param {object} details see analyticsProps
    * @param {object} [env] test seams: window, now
@@ -401,7 +408,7 @@
     try {
       if (!Object.values(ANALYTICS_EVENTS).includes(name)) return false
       const win = env && env.window !== undefined ? env.window : (typeof window !== 'undefined' ? window : null)
-      if (!win || !clientModeAllowed(win.location && win.location.hostname)) return false
+      if (!win || !analyticsAllowed(win.location && win.location.hostname)) return false
       const tracker = win.StartersTrack
       if (!tracker || typeof tracker.track !== 'function') return false
       const nowMs = env && typeof env.now === 'function' ? env.now() : Date.now()

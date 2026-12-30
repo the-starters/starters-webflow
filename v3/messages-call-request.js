@@ -1,11 +1,11 @@
 /**
- * Messages call request row (US-004). Staging only.
+ * Messages call request row (US-004).
  *
  * The Starter's "Send call request" row above the message box in /messages.
  * v3/messages.js loads this file (and v3/call-request-adapter.js, which it
- * needs) only for Starter (talent) members and only on the staging site or
- * localhost, then calls install() once the inbox is mounted. Brands never get
- * it. Wiring, data sources and the staging check:
+ * needs) only for Starter (talent) members, and only when JP's switch says
+ * call requests are on for them, then calls install() once the inbox is
+ * mounted. Brands never get it. Wiring, data sources and the staging check:
  * docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action-row-and-time-picker
  *
  * What it does, for the selected two-person conversation:
@@ -25,6 +25,10 @@
  *   ai_bad_answer), the staging test's text match picks the newest date and
  *   time from the last 6 chat messages instead. Nothing here ever blocks the
  *   chat: every failure ends in the row's own inline note or in no suggestion.
+ * - The AI reads the chat only on the AI_HOSTS (staging). On the live site
+ *   read-time is never called and the text match is the only source.
+ * - A Starter who may not send (install's canSend: false) sees the row only for
+ *   an open request, with Cancel and without Change, and for a booked call.
  * - Dismissing a suggestion (x) keeps that time hidden, across reloads, until
  *   a newer message brings a different time (mockup Q7).
  * - The picker (drawn over the chat) sends through
@@ -56,8 +60,13 @@
   'use strict'
 
   // Exact hosts, compared after lower-casing. window.STARTERS_DEBUG cannot
-  // widen this: the row leads to a client-mode write as the member.
-  const HOSTS = Object.freeze(['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1'])
+  // widen this: the row leads to a write as the member.
+  const HOSTS = Object.freeze([
+    'thestarters.com', 'www.thestarters.com', 'the-starters-3-0.webflow.io', 'localhost', '127.0.0.1',
+  ])
+  // Where the AI may read the chat. Not the live site: it starts with the text
+  // match alone (JP, 2026-12-30), and the privacy text for AI is not written.
+  const AI_HOSTS = Object.freeze(['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1'])
   const XANO = 'https://x08a-5ko8-jj1r.n7c.xano.io'
   const READ_TIME_URL = XANO + '/api:2PphXxRT/talkjs/call-request/read-time/v3'
   // The Starter's own call settings (user_v3 auth). readiness.bookable says
@@ -335,6 +344,10 @@
 
   function hostAllowed(hostname) {
     return HOSTS.includes(String(hostname || '').toLowerCase())
+  }
+
+  function aiAllowed(hostname) {
+    return AI_HOSTS.includes(String(hostname || '').toLowerCase())
   }
 
   function stagingHost(hostname) {
@@ -645,8 +658,12 @@
           '<button type="button" class="x" data-a="dismiss" aria-label="Dismiss">' + icon('x20') + '</button>'
       } else if (view.mode === 'sent') {
         row.innerHTML = '<span class="wrap clock">' + icon('clock20') + '</span>' + info('Request sent', view.label) +
-          '<button type="button" class="btn outline" data-a="change">Change</button>' +
-          '<button type="button" class="btn outline cancel" data-a="cancel">Cancel</button>'
+          // Without Change there is no sheet to cancel from, so Cancel stays
+          // on the row at every width (.cancel hides it on a phone).
+          (view.canChange === false
+            ? '<button type="button" class="btn outline" data-a="cancel">Cancel</button>'
+            : '<button type="button" class="btn outline" data-a="change">Change</button>' +
+              '<button type="button" class="btn outline cancel" data-a="cancel">Cancel</button>')
       } else if (view.mode === 'booked' && view.pending) {
         // The Brand booked it and the Starter still has to say yes: the
         // card's own words, not "Call booked".
@@ -845,6 +862,9 @@
     const parseCard = adapterApi && typeof adapterApi.parseCard === 'function' ? adapterApi.parseCard : null
     const nonce = env.nonce || randomNonce(win)
     const tipKey = TIP_KEY_PREFIX + myId
+    // JP's switch may let a member act on their cards without sending new ones.
+    const canSend = options.canSend !== false
+    const usesAi = aiAllowed(win && win.location ? win.location.hostname : '')
 
     const conversations = new Map()
     const cleanups = []
@@ -921,7 +941,8 @@
           busy: false,
           again: false,
           ai: null,
-          aiFailed: false,
+          // Without the AI every suggestion is the text match's.
+          aiFailed: !usesAi,
           readNewestAt: 0,
           brandTz: '',
           sent: null,
@@ -973,8 +994,12 @@
     function viewFor(state) {
       const open = openRequest(state.cards, now(), state.sent, state.closed)
       const booked = bookedCall(state.cards, now())
-      const suggestion = suggestionFor(state)
-      return rowView({ now: now(), suggestion, dismissed: state.dismissed, open, booked, starterTz })
+      const suggestion = canSend ? suggestionFor(state) : null
+      const view = rowView({ now: now(), suggestion, dismissed: state.dismissed, open, booked, starterTz })
+      if (canSend) return view
+      // Nothing to send with: only a request or a call that is already there.
+      if (view.mode === 'default') return { mode: 'hidden' }
+      return view.mode === 'sent' ? Object.assign(view, { canChange: false }) : view
     }
 
     function currentView() {
@@ -1085,6 +1110,7 @@
     }
 
     function maybeRead(state) {
+      if (!usesAi || !canSend) return
       if (state.busy) {
         state.again = true
         return
@@ -1156,7 +1182,9 @@
         render()
         return
       }
-      ensurePanel()
+      // Without Send the row may have nothing to show here: render() makes the
+      // panel once it does.
+      if (canSend) ensurePanel()
       subscribe(current.conversationId)
       render()
     }
@@ -1201,7 +1229,7 @@
 
     function applyPanelVisibility() {
       if (!htmlPanel) return
-      const hide = !current
+      const hide = currentView().mode === 'hidden'
       if (hide === panelHidden) return
       panelHidden = hide
       try {
@@ -1365,8 +1393,8 @@
       } else if (view.mode === 'sent') {
         row.appendChild(h('span', { class: 'wrap clock' }, [ico('clock20')]))
         row.appendChild(info('Request sent', view.label))
-        row.appendChild(h('button', { type: 'button', class: 'btn outline', 'data-a': 'change', text: 'Change' }))
-        row.appendChild(h('button', { type: 'button', class: 'btn outline cancel', 'data-a': 'cancel', text: 'Cancel' }))
+        if (view.canChange !== false) row.appendChild(h('button', { type: 'button', class: 'btn outline', 'data-a': 'change', text: 'Change' }))
+        row.appendChild(h('button', { type: 'button', class: 'btn outline' + (view.canChange === false ? '' : ' cancel'), 'data-a': 'cancel', text: 'Cancel' }))
       } else if (view.mode === 'booked' && view.pending) {
         row.appendChild(h('span', { class: 'wrap clock' }, [ico('clock20')]))
         row.appendChild(info('Waiting for you to confirm', view.label))
@@ -1399,7 +1427,7 @@
     }
 
     function tipVisible(view) {
-      return Boolean(current) && (surface === 'panel' || surface === 'overlay') && view.mode !== 'sent' &&
+      return canSend && Boolean(current) && (surface === 'panel' || surface === 'overlay') && view.mode !== 'sent' &&
         view.mode !== 'booked' && !dialog && storageGet(storage, tipKey) !== '1'
     }
 
@@ -1426,6 +1454,7 @@
     function render() {
       if (destroyed) return
       const view = currentView()
+      if (view.mode !== 'hidden') ensurePanel()
       applyPanelVisibility()
       if (surface === 'panel' && panelWindow && view.mode !== 'hidden') {
         try {
@@ -1443,6 +1472,7 @@
       if (!live() || !current) return
       const state = conversationState(current.conversationId)
       const view = viewFor(state)
+      if (!canSend && (action === 'open-picker' || action === 'change')) return render()
       if (action === 'open-picker') {
         const fromSuggestion = view.mode === 'suggest'
         openPicker('send', fromSuggestion ? new Date(view.startUtc) : null, null, fromSuggestion ? sourceOf(state) : '')
@@ -1932,9 +1962,10 @@
 
   /**
    * Called by v3/messages.js after the inbox is mounted, for Starter members
-   * on the staging site or localhost. A second call (the page re-mounted)
-   * replaces the first. Refuses any other host.
-   * @param {{inbox, session, member, container, selection?: function, isCurrent?: function}} options
+   * for whom JP's switch is on. A second call (the page re-mounted) replaces
+   * the first. Refuses any host but HOSTS. canSend: false leaves out Send and
+   * Change.
+   * @param {{inbox, session, member, container, canSend?: boolean, selection?: function, isCurrent?: function}} options
    */
   function install(options, env) {
     const win = (env && env.window) || global
@@ -1992,6 +2023,7 @@
     PANEL_MARKER,
     LAYER_ATTRIBUTE,
     HOSTS,
+    AI_HOSTS,
   })
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api

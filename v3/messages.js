@@ -65,21 +65,22 @@
  * createIdentityController for the full reasoning and for what happens on the
  * rare click that beats its own prefetch.
  *
- * Call request row (US-004, staging only): for a Starter (talent) member on
- * the exact hosts the-starters-3-0.webflow.io, localhost or 127.0.0.1, this
- * module loads v3/call-request-adapter.js and v3/messages-call-request.js from
- * the same jsDelivr ref as itself, with its own query string (so a refresh
- * value on the page tag refreshes them too), and installs the row after the
- * mount. On every other host it requests neither file, and a Brand never gets
- * the row. Any failure there leaves the inbox as it is. Wiring:
- * docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#starter-action-row-and-time-picker
+ * Call requests (US-004, US-006): for a Brand or a Starter (talent) member on
+ * the exact hosts in CALL_REQUEST_HOSTS, this module first asks JP's backend
+ * once whether call requests are on for this member
+ * (talkjs/call-request/status/v3). JP sets that switch in Xano: off, staff,
+ * pilot or on. Unless the answer says on, nothing else loads and nothing shows;
+ * the same when the question fails or takes too long. On every other host, and
+ * for any other member, it does not even ask.
  *
- * Card buttons (US-006, staging only, behind the same host gate): for a
- * Brand or a Starter it also loads v3/call-request-card-actions.js (and the
- * adapter) and installs it after the mount with the member's role and the
- * Schedule a call controller, so the card's Book this call and Decline
- * buttons reach the adapter. On every other host nothing of this loads.
- * Wiring: docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#brand-card-buttons
+ * When it is on, the module loads v3/call-request-adapter.js and
+ * v3/call-request-card-actions.js, and for a Starter also
+ * v3/messages-call-request.js (the row), from the same jsDelivr ref as itself
+ * and with its own query string (so a refresh value on the page tag refreshes
+ * them too). It installs them after the mount, with what the answer allows: a
+ * Starter who may not send gets no Send and no Change. A Brand never gets the
+ * row. Any failure there leaves the inbox as it is. Wiring:
+ * docs/wiring/MESSAGES-CALL-REQUEST-WIRING.md#the-live-switch
  */
 ;(function () {
   'use strict'
@@ -1157,18 +1158,23 @@
 
   /* --------------------------- call request row ---------------------------- */
 
-  // Staging only (US-004). Exact hosts, compared after lower-casing: the team
-  // cuts releases from main often, so this must stay off thestarters.com by
-  // itself. STARTERS_DEBUG plays no part.
-  const CALL_REQUEST_HOSTS = ['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1']
+  // Exact hosts, compared after lower-casing. STARTERS_DEBUG plays no part. On
+  // each of them JP's switch still decides (askCallRequestStatus).
+  const CALL_REQUEST_HOSTS = [
+    'thestarters.com', 'www.thestarters.com', 'the-starters-3-0.webflow.io', 'localhost', '127.0.0.1',
+  ]
+  const CALL_REQUEST_LOCAL_HOSTS = ['localhost', '127.0.0.1']
+  const CALL_REQUEST_STATUS_URL =
+    'https://x08a-5ko8-jj1r.n7c.xano.io/api:tCpV3oqd/talkjs/call-request/status/v3'
+  const CALL_REQUEST_STATUS_TIMEOUT_MS = 8000
   const CALL_REQUEST_LOAD_TIMEOUT_MS = 15000
   const JSDELIVR_MESSAGES_PATH = /^\/gh\/the-starters\/starters-webflow@[A-Za-z0-9._-]+\/v3\/messages\.js$/
 
   /**
    * The folder this file was served from, when the call request files may
-   * load from it: jsDelivr's starters-webflow v3/ folder at the same ref (on
-   * staging that is @main), or this page's own server on localhost. '' means
-   * load nothing.
+   * load from it: jsDelivr's starters-webflow v3/ folder at the same ref (@main
+   * on staging, @latest on the live site), or this page's own server on
+   * localhost. '' means ask nothing and load nothing.
    * @returns {string}
    */
   function callRequestScriptBase(scriptSrc, pageHostname) {
@@ -1185,7 +1191,7 @@
       url.hostname === 'cdn.jsdelivr.net' &&
       JSDELIVR_MESSAGES_PATH.test(url.pathname)
     const fromLocalhost =
-      host !== 'the-starters-3-0.webflow.io' &&
+      CALL_REQUEST_LOCAL_HOSTS.indexOf(host) !== -1 &&
       url.hostname === host &&
       /\/messages\.js$/.test(url.pathname)
     if (!fromJsDelivr && !fromLocalhost) return ''
@@ -1245,12 +1251,47 @@
   }
 
   /**
-   * Start downloading the call request files on a staging host, before
-   * TalkJS is ready: the adapter and the card buttons (US-006) for a Brand
-   * or a Starter, and the row (US-004) for a Starter only. Returns
-   * { role, row, cardActions } (the downloads), or null when nothing loads.
-   * The host is checked first, so on every other host nothing else runs, and
-   * it never throws: the inbox mount must not depend on it.
+   * JP's switch for this member, asked once per mount as the signed-in member
+   * (one retry with a fresh bearer on 401). `enabled` must be true, or call
+   * requests stay off; `can_send` and `save_timezone` allow something only
+   * when they are true. The answer's `has_requests` is not used.
+   * @returns {Promise<{canSend: boolean, saveTimezone: boolean}|null>} null: off
+   */
+  async function askCallRequestStatus() {
+    if (typeof window.getXanoAuthToken !== 'function' || typeof window.fetch !== 'function') return null
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      // The page's helper is either the inline one (forceRefresh = false) or
+      // scheduling-auth's (options): no argument reuses the saved token for
+      // both, and { forceRefresh: true } refreshes for both.
+      const token = await window.getXanoAuthToken(attempt === 0 ? undefined : { forceRefresh: true })
+      if (typeof token !== 'string' || !token) return null
+      const response = await window.fetch(CALL_REQUEST_STATUS_URL, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + token,
+        },
+        body: '{}',
+      })
+      if (response.status === 401 && attempt === 0) continue
+      if (!response.ok) return null
+      const answer = await response.json()
+      if (!answer || answer.enabled !== true) return null
+      return { canSend: answer.can_send === true, saveTimezone: answer.save_timezone === true }
+    }
+    return null
+  }
+
+  /**
+   * Ask JP's switch, before TalkJS is ready, and when it is on start
+   * downloading the call request files: the adapter and the card buttons
+   * (US-006) for a Brand or a Starter, and the row (US-004) for a Starter
+   * only. Returns { role, row, cardActions }, or null when nothing is asked.
+   * Each promise answers the switch once its files are there, or null when
+   * call requests are off. The host is checked first, so on every other host
+   * nothing else runs, and it never throws: the inbox mount must not depend
+   * on it.
    * @returns {{role: 'brand'|'starter', row: Promise|null, cardActions: Promise}|null}
    */
   function prepareCallRequest(member) {
@@ -1269,7 +1310,18 @@
     } catch {
       return null
     }
-    const adapter = loadCallRequestScript(base, 'call-request-adapter.js', query, () =>
+    const status = withinTime(askCallRequestStatus(), CALL_REQUEST_STATUS_TIMEOUT_MS).then(
+      (answer) => answer || null,
+      (error) => {
+        warn('The call request switch could not be read', error)
+        return null
+      },
+    )
+    // One file, requested only once the switch says on.
+    const load = (file, ready) => status.then((answer) =>
+      answer ? loadCallRequestScript(base, file, query, ready) : undefined,
+    )
+    const adapter = load('call-request-adapter.js', () =>
       Boolean(
         window.StartersCallRequestAdapter &&
           typeof window.StartersCallRequestAdapter.create === 'function',
@@ -1277,24 +1329,26 @@
     )
     const row = family === 'talent'
       ? Promise.all([
+        status,
         adapter,
-        loadCallRequestScript(base, 'messages-call-request.js', query, () =>
+        load('messages-call-request.js', () =>
           Boolean(
             window.StartersMessagesCallRequest &&
               typeof window.StartersMessagesCallRequest.install === 'function',
           ),
         ),
-      ])
+      ]).then(([answer]) => answer)
       : null
     const cardActions = Promise.all([
+      status,
       adapter,
-      loadCallRequestScript(base, 'call-request-card-actions.js', query, () =>
+      load('call-request-card-actions.js', () =>
         Boolean(
           window.StartersCallRequestCardActions &&
             typeof window.StartersCallRequestCardActions.install === 'function',
         ),
       ),
-    ])
+    ]).then(([answer]) => answer)
     adapter.catch(() => {})
     if (row) row.catch(() => {})
     cardActions.catch(() => {})
@@ -1305,8 +1359,8 @@
    * For the row, record the latest conversation selection from before the
    * mount (it may load after TalkJS selected one). Returns the function that
    * installs the row (Starter) and the card buttons (Brand and Starter) once
-   * the inbox is mounted. Never throws and never rejects: a failure only
-   * warns on staging.
+   * the inbox is mounted, if JP's switch is on. Never throws and never
+   * rejects: a failure only warns on staging.
    */
   function watchCallRequest(prepared, inbox) {
     if (!prepared) return function () {}
@@ -1323,10 +1377,10 @@
     return function startCallRequest(context) {
       if (prepared.row) {
         prepared.row
-          .then(() => {
-            if (!context.isCurrent()) return
+          .then((status) => {
+            if (!status || !context.isCurrent()) return
             window.StartersMessagesCallRequest.install(
-              Object.assign({ inbox, selection: () => latest }, context),
+              Object.assign({ inbox, selection: () => latest, canSend: status.canSend }, context),
             )
           })
           .catch((error) => {
@@ -1337,13 +1391,14 @@
       // created with this member's role, so a Starter's click on a card a
       // Brand forged is refused.
       prepared.cardActions
-        .then(() => {
-          if (!context.isCurrent()) return
+        .then((status) => {
+          if (!status || !context.isCurrent()) return
           window.StartersCallRequestCardActions.install({
             inbox,
             role: prepared.role,
             container: context.container,
             calls: context.calls || null,
+            saveTimezone: status.saveTimezone,
             isCurrent: context.isCurrent,
           })
         })

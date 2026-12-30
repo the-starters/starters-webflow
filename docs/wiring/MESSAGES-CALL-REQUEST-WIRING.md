@@ -22,7 +22,7 @@ Read with it:
 - [`v3/call-request-ai-contract.md`](../../v3/call-request-ai-contract.md):
   the read-time request and response.
 
-## Status on 2026-12-29
+## Status on 2026-12-30
 
 - US-001 to US-007 are built, merged to `main` and running on staging: the
   staging check, the adapter, the AI time reading, the Starter's row, the card
@@ -35,14 +35,19 @@ Read with it:
   card's exact time, opens Join with the backend's link, and offers only the
   Starter's open times in the picker. See
   [What server mode adds](#what-server-mode-adds).
-- Nothing new runs on thestarters.com. The released `messages.js` there
-  holds the US-004 loader, and its host gate requests no call request file.
+- The page is ready for thestarters.com behind JP's switch, which is off. Once
+  this code is released, the live Messages page asks the switch once per visit
+  and does nothing else while the answer is not on. See
+  [The live switch](#the-live-switch).
+- Planned with JP: page changes ready by 2027-01-14, a staff test on the live
+  site on 2027-01-16. The live TalkJS theme is a separate go and must be live
+  before that test (see the [Production checklist](#production-checklist)).
 
 ## Where the code is
 
 | What | File |
 | --- | --- |
-| Page loader, the staging host gate, the theme name | [`v3/messages.js`](../../v3/messages.js) (`CALL_REQUEST_HOSTS`, `callRequestScriptBase`, `TALKJS_THEME`) |
+| Page loader, JP's switch, the host gate, the theme name | [`v3/messages.js`](../../v3/messages.js) (`askCallRequestStatus`, `CALL_REQUEST_HOSTS`, `callRequestScriptBase`, `TALKJS_THEME`) |
 | Mode switch, endpoints, events, reason texts | [`v3/call-request-adapter.js`](../../v3/call-request-adapter.js) (`CALL_REQUEST_MODE`, `XANO_API_BASE`, `ENDPOINTS`, `EVENTS`, `REASONS`) |
 | Starter's row, picker, read-time caller | [`v3/messages-call-request.js`](../../v3/messages-call-request.js) |
 | Brand's Book this call and Decline (US-006, PR #1236) | [`v3/call-request-card-actions.js`](../../v3/call-request-card-actions.js) |
@@ -60,12 +65,13 @@ root.
 | | Staging, `the-starters-3-0.webflow.io` | Live, `thestarters.com` and `www.thestarters.com` |
 | --- | --- | --- |
 | Messages files | `starters-webflow@main`, with a new `s=<Date.now()>` marker on every load | `starters-webflow@latest` (the newest release tag, `v1.59.792` on 2026-12-22), no marker |
-| Call request files | Loaded by `messages.js`: the adapter and the row for a Starter; the adapter and the card buttons for a Brand or a Starter (card buttons once #1236 merges) | None requested |
+| JP's switch | Asked first; on for test members | Asked first; off until JP turns it on |
+| Call request files | Loaded by `messages.js` when the switch is on: the adapter and the row for a Starter; the adapter and the card buttons for a Brand or a Starter | The same, when the switch is on |
 | Members | Memberstack test mode (`mem_sb_` ids) | Production members |
 | TalkJS app | Test-mode app `tsvaeCVc` | Live app `LmYV8DIA` |
 | Theme `the-starters-3-0` | Draws the call request card | No card. Untouched. |
-| read-time endpoint | Answers test members from the staging origin | Refuses with 403 |
-| Adapter mode | Server: JP's endpoints write the cards | Never loaded. JP's endpoints refuse production members. |
+| read-time endpoint (the AI) | Answers test members from the staging origin | Never called; the text match makes the suggestion. It would refuse with 403. |
+| Adapter mode | Server: JP's endpoints write the cards | The same, when the switch is on |
 
 `v3/talkjs-auth-session.js` picks the TalkJS environment from the host:
 `the-starters-3-0.webflow.io` is test, thestarters.com and
@@ -73,25 +79,52 @@ hirethestarters.com (with or without `www`) are production. It refuses a
 member whose environment does not match (a test member on the live site, or
 the reverse).
 
-### The staging gate
+### The live switch
 
-Every call request file is behind one rule: the page host must be exactly
-`the-starters-3-0.webflow.io`, `localhost` or `127.0.0.1`, compared after
-lower-casing. The list is exact, and `window.STARTERS_DEBUG` cannot widen it.
-It is checked in four places:
+JP decides who has call requests, in Xano, with no page release. The switch has
+four positions: off, staff, pilot (a small group of Starters) and on.
 
-| File | Constant | What it stops |
-| --- | --- | --- |
-| `v3/messages.js` | `CALL_REQUEST_HOSTS` | Requesting any call request file |
-| `v3/messages-call-request.js` | `HOSTS` | Installing the row |
-| `v3/call-request-card-actions.js` | `HOSTS` | Registering the card's message actions |
-| `v3/call-request-adapter.js` | `CLIENT_MODE_HOSTS` | Client mode posting a card |
+Each time `/messages` opens for a Brand or a Starter, `messages.js` asks once,
+as that member, before any call request file loads:
+`POST api:tCpV3oqd/talkjs/call-request/status/v3` (shape in the
+[contract](MESSAGES-CALL-REQUEST-CONTRACT.md#status-the-switch)). The inbox never waits for
+the answer.
 
-The reason: the team cuts releases from `main` often, so anything merged
-reaches `@latest`, and thestarters.com, soon after. The gate keeps the
-feature off the live site whatever is released. `v3/messages.test.js` proves
-that a Brand, a Starter and a member with no plan add nothing on
-thestarters.com: no file, listener, message action or timer.
+| Answer | What the page does |
+| --- | --- |
+| `enabled` is not `true`, an error, no sign-in, or no answer in 8 s | Loads nothing and shows nothing |
+| `can_send` is not `true` | No Send, no Change, no suggestion, no first-time tip. A Starter's open request keeps Cancel, a booked call still shows, and the card's own buttons (Book, Decline, Join) work. |
+| `save_timezone` is not `true` | `member/set_timezone/v3` is not called |
+
+The answer holds until the page is opened again. A page that is open when JP
+turns the switch off keeps its buttons; JP's endpoints refuse them. In the staff
+position a Starter on the list gets `not_allowed` for a Brand who is not on it,
+and sees the normal text for it.
+
+On the live hosts the AI never reads a chat: `AI_HOSTS` in
+`v3/messages-call-request.js` holds staging and localhost only.
+
+### The host gate
+
+Before it asks, the page host must be exactly `thestarters.com`,
+`www.thestarters.com`, `the-starters-3-0.webflow.io`, `localhost` or
+`127.0.0.1`, compared after lower-casing. The lists are exact, and
+`window.STARTERS_DEBUG` cannot widen them:
+
+| File | Constant | Live hosts in it | What it stops |
+| --- | --- | --- | --- |
+| `v3/messages.js` | `CALL_REQUEST_HOSTS` | Yes | Asking the switch and requesting any call request file |
+| `v3/messages-call-request.js` | `HOSTS` | Yes | Installing the row |
+| `v3/messages-call-request.js` | `AI_HOSTS` | No | Asking the AI |
+| `v3/call-request-card-actions.js` | `HOSTS` | Yes | Registering the card's message actions |
+| `v3/call-request-adapter.js` | `ANALYTICS_HOSTS` | Yes | Sending a PostHog event |
+| `v3/call-request-adapter.js` | `CLIENT_MODE_HOSTS` | No, and it must stay so | Client mode posting a card |
+
+The team cuts releases from `main` often, so anything merged reaches
+`@latest`, and thestarters.com, soon after. JP's switch keeps the feature off
+whatever is released. `v3/messages.test.js` proves that with the switch off, a
+Brand's and a Starter's page on thestarters.com asks once and otherwise loads,
+registers and selects the same as a page without call requests.
 
 The Webflow switch below uses a looser rule, any `*.webflow.io` host, to pick
 `@main`. Another `webflow.io` host would get `@main` code but no call request
@@ -171,13 +204,13 @@ it writes the same `@latest` tags it had before.
 | --- | --- |
 | `https://cdn.talkjs.com/talk.js` | Every member |
 | `https://cdn.jsdelivr.net/gh/the-starters/starters-webflow@latest/v3/talkjs-auth-session.js?v=1.59.732` | Every member. Always `@latest`, on staging too. |
-| `<folder>/call-request-adapter.js<query>` | Staging hosts: Starters and Brands |
-| `<folder>/messages-call-request.js<query>` | Staging hosts: Starters only |
-| `<folder>/call-request-card-actions.js<query>` | Staging hosts: Starters and Brands (once #1236 merges) |
+| `<folder>/call-request-adapter.js<query>` | When JP's switch is on: Starters and Brands |
+| `<folder>/messages-call-request.js<query>` | When JP's switch is on: Starters only |
+| `<folder>/call-request-card-actions.js<query>` | When JP's switch is on: Starters and Brands |
 
 `<folder>` is the folder `messages.js` was served from: jsDelivr
-`gh/the-starters/starters-webflow@<ref>/v3/` (staging serves `@main`), or the
-page's own server on localhost. `<query>` is `messages.js`'s own query
+`gh/the-starters/starters-webflow@<ref>/v3/` (staging serves `@main`, the live
+site `@latest`), or the page's own server on localhost. `<query>` is `messages.js`'s own query
 (`?v=1.59.732&s=<time>` on staging) when it is at most 128 characters of
 letters, digits and `. _ ~ = & -`; otherwise the files load with no query. A
 file that fails or takes more than 15 seconds only logs a staging console
@@ -185,7 +218,7 @@ warning. The inbox works as before.
 
 **A new browser file for JP.** If JP's booking step needs its own file on
 `/messages`, load it from `messages.js` the same way (same folder, same
-query, same host gate) so it follows `@main` on staging with no Webflow
+query, same switch) so it follows `@main` on staging with no Webflow
 change. Only a file the page head itself must load goes into the switch.
 
 ## Read-time endpoint (US-003)
@@ -539,13 +572,12 @@ Done on staging on 2026-12-29, after JP's go. To go back, set
 before the switch have ids JP's backend does not know, so their buttons answer
 "This call request could not be found."
 
-What to expect from the backend (JP, 2026-12-29):
+What to expect from the backend (JP, 2026-12-29 and 2026-12-30):
 
 - After an accept, the Meet link takes 1 to 2 minutes to be saved. Until then
   `check` has no link and Join says "The call link isn’t available right now."
-- After an accept or a cancel, the card can take up to about 17 minutes to
-  change by itself: the backend looks at booked calls every 15 minutes. Pressing
-  Join always asks first.
+- After an accept, a move or a cancel, the card changes by itself in about 1 to 3
+  minutes. Pressing Join always asks first.
 - On `/hire` pages the staging scheduling adapter blocks these routes. The call
   request files load only on `/messages`, so nothing here is affected.
 
@@ -753,61 +785,60 @@ brand profile.
 
 ## Production checklist
 
-Nothing here is decided or done. Production is a separate decision after
-staging.
+The live start is without the AI (JP, 2026-12-30), so the three items marked
+"AI" wait until the AI follows. Order: the page files first, then the theme,
+then JP's switch.
 
-- [ ] **Privacy review.** Before production (PRD requirement). What leaves
+- [ ] **AI: privacy review.** Before the AI reads live chats. What leaves
       the site: the last 12 chat messages of both people, labelled
       "Starter" and "Brand" with their local send times, go to OpenAI with
       `store: false`. What Xano keeps in `call_time_read`: the conversation
       id, the newest message id, the status, start time and timezone, the
       AI's short quote from the chat, its reason, the model, latency and
       token counts. Covers the privacy policy and OpenAI as a data processor.
-- [ ] **User notice.** What Starters and Brands are told about the AI reading
+- [ ] **AI: user notice.** What Starters and Brands are told about the AI reading
       chat times. Today no screen says it: the row labels a suggestion "From
       the chat", and the first-time tip says "Agreed on a time in the chat?
       Send it here and the brand can book it from the chat." Brands are told
       nothing, though their messages are read too. The owner decides the
       wording and where it shows.
-- [ ] **Booking notice rule (JP).** The 24-hour rule built in `send` and
+- [x] **Booking notice rule (JP).** The 24-hour rule is in `send` and
       `change`: it sets `closesUtc` and `too_soon`.
-- [ ] **Cost cap.** Confirm the numbers for production volume: the $25 a
+- [ ] **AI: cost cap and the read-time endpoint.** Confirm the numbers for production volume: the $25 a
       month budget on the OpenAI project whose key Xano holds, and the Xano
       cap of 2,000 OpenAI reads a UTC day (`call_request/read_time_core`).
-      Keep the `CALL_REQUEST_AI_OFF` kill switch.
-- [ ] **read-time for production members.** The endpoint is locked to
+      Keep the `CALL_REQUEST_AI_OFF` kill switch. The endpoint is locked to
       Memberstack test members, the staging origin and the TalkJS test app.
       Production needs a version that serves production members on
-      thestarters.com and reads the live TalkJS app, and the row's
-      `READ_TIME_URL` (in `v3/messages-call-request.js`) points at it. Not
+      thestarters.com and reads the live TalkJS app, the row's
+      `READ_TIME_URL` (in `v3/messages-call-request.js`) pointing at it, and
+      the live hosts in `AI_HOSTS`. Not
       confirmed: which Xano environment variables hold the live TalkJS app id
       and secret.
-- [ ] **JP's backend live** and tested on staging in server mode, with
-      `CALL_REQUEST_MODE = 'server'` released.
-- [ ] **Decide the order.** The theme README's rule is controller first,
-      theme last: TalkJS drops card actions no script handles, and nothing
-      errors. If the row goes live before the theme, Brands see plain "Call
-      request" text with no buttons until the theme is promoted.
-- [ ] **Theme to the live TalkJS app** (`LmYV8DIA`). Snapshot first, then
+- [x] **JP's backend for the live site.** Ready, with its switch off (JP,
+      2026-12-30).
+- [x] **The page.** Asks JP's switch, allows the live hosts, leaves the AI out
+      there and sends its events there. `CLIENT_MODE_HOSTS` stays as it is:
+      client mode must never post on the live site.
+- [ ] **The Brand's timezone in the suggestion.** Without the AI, a Brand's "5pm"
+      with no zone named is read in the Starter's zone, so the suggested time is
+      wrong when the two live in different zones. The Starter sees and can change
+      it before sending. JP's backend has the Brand's saved zone; the page has no
+      way to read it. See
+      [Data sources](#data-sources-the-brands-timezone-and-the-call-types).
+- [ ] **Theme to the live TalkJS app** (`LmYV8DIA`), after the page files and
+      before anyone sends a live card, the staff test included: until then a card
+      is plain "Call request" text with no buttons. It is live for all members at
+      once, so it gets its own go. Snapshot first, then
       `node talkjs-themes/tools/promote-to-real.mjs` (dry run, read the diff),
       then `--confirm`, with the live key from `staging-qa/.env`
       ([Promotion](../../talkjs-themes/README.md#promotion-step-6-the-live-cutover)).
       Decide whether the profile modal theme needs the card too; the tool
       warns when one of the pair is promoted alone.
-- [ ] **Remove the staging gate.** Allow the production hosts in
-      `CALL_REQUEST_HOSTS` (`v3/messages.js`) and `HOSTS`
-      (`v3/messages-call-request.js`, `v3/call-request-card-actions.js`), and
-      update the tests in `v3/messages.test.js` and the module tests that
-      prove nothing loads on thestarters.com. Leave `CLIENT_MODE_HOSTS` in the
-      adapter as it is: client mode must never post on the live site.
-- [ ] **Analytics.** The US-007 events run only on the staging hosts:
-      `trackAction` reuses client mode's host list (`clientModeAllowed`).
-      Split that check from client mode before the events can run on
-      thestarters.com; adding the live host to `CLIENT_MODE_HOSTS` would also
-      let client mode post cards there. Include in the privacy review that the
-      PostHog SDK's `$current_url` keeps a `/messages?with=` or
-      `?conversation=` id unless the site's PostHog setup strips the query.
-      See [PostHog events](#posthog-events).
+- [ ] **Page address in PostHog.** The PostHog SDK's `$current_url` keeps a
+      `/messages?with=` or `?conversation=` id unless the site's PostHog setup
+      strips the query. The call request events now run on the live site, so
+      decide whether that is fine. See [PostHog events](#posthog-events).
 - [ ] **Release.** The repository's sequence for an `@latest` page: merge to
       `main`, tag a semver release, purge jsDelivr `@latest` for the changed
       files, verify the served bytes
@@ -816,8 +847,8 @@ staging.
       7-day copies. The same README prefers a pinned tag for production in an
       env-switch loader, with the previous tag as the rollback; the Messages
       switch still uses `@latest`. Decide whether to pin it for this rollout.
-- [ ] **Rollback plan.** Which tag to go back to (or switching the gate off
-      again), how to restore the live theme from the promotion's pre-PUT
+- [ ] **Rollback plan.** First JP's switch to off, which needs no release. Then
+      which tag to go back to, how to restore the live theme from the promotion's pre-PUT
       snapshot
       ([Restore](../../talkjs-themes/README.md#restore)), and the read-time
       kill switch.
@@ -1193,13 +1224,12 @@ The HQ operator checked this by running the served switch for each host.
 
 **Host gate rule for later stories.** The team cuts releases (`@latest`) from
 `main` often, so anything merged to `main` can reach thestarters.com soon
-after, whatever staging loads. Code that writes as a member before JP's
-backend exists (client mode) must keep itself off thestarters.com: gate it on
+after, whatever staging loads. Anything new for call requests stays behind
+[JP's switch](#the-live-switch). Code that writes as a member without JP's
+backend (client mode) must keep itself off thestarters.com: gate it on
 exact hosts, as the adapter's `clientModeAllowed` does
 (`the-starters-3-0.webflow.io`, `localhost`, `127.0.0.1`), never on a pattern,
-and never let `window.STARTERS_DEBUG` unlock it. UI that leads to such a write
-(the Starter row in US-004, the card buttons in US-006) should stay hidden or
-answer the adapter's `client_mode_not_allowed` text on thestarters.com.
+and never let `window.STARTERS_DEBUG` unlock it.
 
 ### Verification log
 
@@ -1349,6 +1379,23 @@ as the Brand; one Free Call booked, accepted and cancelled; Join refused early,
 opened in its window (with a simulated clock) and refused after the cancel.
 Not checked: our own signed-in run after the merge, a Paid Call from the card,
 and a time taken in the meantime.
+
+The live switch, 2026-12-30. Real Chrome on a page it took for
+`https://www.thestarters.com/messages`, with every address mapped to a throwaway
+server on the same computer, this code, and stand-ins for TalkJS, Memberstack and
+Xano:
+
+| Switch | Member | What the page asked and showed |
+| --- | --- | --- |
+| Off, or a 500 | Starter, Brand | One `status` call and nothing else: no file, row, panel, card button or event |
+| On | Starter, a time in the chat | The three files from `@latest` with the page tag's query, one timezone save, no read-time call; the row suggested the time from the text match, and `call_request_suggestion_shown` said `text` |
+| On | Brand | The adapter and the card buttons, one timezone save |
+| `can_send` and `save_timezone` false | Starter with an open request | Request sent with Cancel and no Change; no timezone save |
+| `can_send` and `save_timezone` false | Starter with only chat | No row and no panel |
+| On, same page as staging | Starter, a time in the chat | The files from `@main`, and read-time asked |
+
+Not checked: signed in on staging against JP's real `status` answer, and anything
+on the live site itself.
 
 ## Hand-off contract and adapter
 
@@ -1587,37 +1634,39 @@ Send call request, then Send to the Brand.
   (see [How staging loads Messages](#how-staging-loads-messages)). The Figma
   restyle is on `feature/messages-call-request-row-figma`, not merged, so
   staging still shows the mockup look until that branch lands.
-- **Staging only.** Nothing here runs on thestarters.com, and nothing there
-  even downloads it (below).
+- **Behind JP's switch.** The row loads only when the switch says on for the
+  member (below).
 
 ### What loads where
 
 - [`v3/messages.js`](../../v3/messages.js) decides, after the Memberstack
-  lookup: only a **Starter** (the `talent` plan family) on the exact hosts
-  `the-starters-3-0.webflow.io`, `localhost` or `127.0.0.1` (lower-cased, not
-  a pattern; `window.STARTERS_DEBUG` cannot widen it) gets the row. For
-  everyone else, Brands included and every other host, `messages.js`
-  requests no row file. (Since US-006 a Brand on those hosts gets the adapter
-  and the card buttons; see [Brand card buttons](#brand-card-buttons).)
+  lookup: only a **Starter** (the `talent` plan family) on
+  [the gate's hosts](#the-host-gate), for whom
+  [JP's switch](#the-live-switch) is on, gets the row. For everyone else, Brands
+  included and every other host, `messages.js` requests no row file. (A Brand
+  gets the adapter and the card buttons; see
+  [Brand card buttons](#brand-card-buttons).)
 - It loads `v3/call-request-adapter.js` and `v3/messages-call-request.js` from
   the folder `messages.js` itself was served from, read from its own
   `document.currentScript.src` while it runs: jsDelivr
-  `gh/the-starters/starters-webflow@<ref>/v3/` (staging serves `@main`), or
-  the page's own server on localhost. Any other source loads nothing. No
-  Webflow change is needed.
+  `gh/the-starters/starters-webflow@<ref>/v3/` (staging serves `@main`, the
+  live site `@latest`), or the page's own server on localhost. Any other source
+  loads nothing. No Webflow change is needed.
 - Both files carry `messages.js`'s own query string (on staging
   `?v=1.59.732&s=<time>`, with the page load's refresh marker), so a new value
   on the page tag refreshes them in the browser too.
   The query is used only when it is a `?` and then at most 127 letters,
   digits, `.`, `_`, `~`, `-`, `=` or `&`; anything else (a `/`, `:`, `%`,
-  a second `?`, or longer) loads the files without a query. This runs only
-  after the host and source checks above allow the load, so thestarters.com
-  is unchanged.
-- The download starts during the TalkJS start-up. `messages.js` records the
+  a second `?`, or longer) loads the files without a query.
+- The switch is asked during the TalkJS start-up, and the download starts with
+  its answer. `messages.js` records the
   conversation TalkJS selects before the row arrives, then calls
   `StartersMessagesCallRequest.install({ inbox, session, member, container,
-  selection, isCurrent })` once the inbox is mounted. A remount replaces the
-  row; a stale mount never installs it.
+  selection, canSend, isCurrent })` once the inbox is mounted. A remount asks
+  again and replaces the row; a stale mount never installs it.
+- **Without Send** (`canSend: false`) the row shows only for the Starter's open
+  request, with Cancel and without Change, and for a booked call. In any other
+  chat there is no row, and no TalkJS panel is made.
 - **Failure leaves Messages alone.** A file that fails or takes more than
   15 s, or an install that throws, only logs a staging console warning. The
   inbox, deep links and the Schedule a call button work as before.
@@ -1722,6 +1771,10 @@ Send call request, then Send to the Brand.
 
 ### When read-time runs
 
+On staging and localhost only (`AI_HOSTS`). On the live site nothing below runs:
+the [text match](#the-suggestion) is the only source. The same for a Starter who
+may not send.
+
 The row reads the selected conversation through the page's TalkJS session
 (`session.conversation(id).subscribeMessages`). Chat messages are the
 members' own messages: system messages and `call_request` cards do not count.
@@ -1748,7 +1801,8 @@ members' own messages: system messages and `call_request` cards do not count.
 
 - `agreed` or `proposed` from read-time is the suggestion. `none` with the
   model's own reason means no time: no suggestion.
-- **Fallback to the text match** (the staging test's `CallTime.spot`): on any
+- **The text match** (the staging test's `CallTime.spot`) is the only source on
+  the live site, and the fallback on staging: on any
   failure (network, timeout, any HTTP error, no bearer, a malformed answer)
   and on the "did not read" codes `ai_unavailable`, `switched_off`,
   `cap_reached`, `ai_error`, `ai_refused` and `ai_bad_answer`, the row
@@ -2077,38 +2131,36 @@ HTML. A second press while the first is still running does nothing.
 
 ### What loads where
 
-`v3/messages.js` extends its existing host gate (`callRequestScriptBase`)
-rather than adding a second one:
+`v3/messages.js` uses the same [host gate](#the-host-gate) and the same answer
+from [JP's switch](#the-live-switch) as the row:
 
-- **Staging site and localhost** (exact hosts `the-starters-3-0.webflow.io`,
-  `localhost`, `127.0.0.1`), `messages.js` served from the repository's
-  jsDelivr `v3/` folder or localhost: the adapter loads once for Brands and
-  Starters. Starters also get the row (`messages-call-request.js`); both get
+- **The switch is on**, on one of the gate's hosts, with `messages.js` served
+  from the repository's jsDelivr `v3/` folder or localhost: the adapter loads
+  once for Brands and Starters. Starters also get the row (`messages-call-request.js`); both get
   `call-request-card-actions.js`, which carries `messages.js`'s query like the
   row files. After the inbox mounts, `messages.js` installs it with the
-  inbox, the viewer's role (`brand` or `starter`), the chat container and
-  the Schedule a call controller that `StartersMessagesCalls.install` already
+  inbox, the viewer's role (`brand` or `starter`), the chat container, whether
+  to save the timezone, and the Schedule a call controller that `StartersMessagesCalls.install` already
   returned for the page (Brands; a Starter's is null).
-- **Everywhere else**, thestarters.com and www.thestarters.com included, and
-  any lookalike host: no file is requested, no message action is registered,
-  no timer or listener is added and no global is set, for a Brand, a Starter
-  or a member with no plan. `STARTERS_DEBUG` cannot change that. The card
-  buttons module checks the exact hosts again in `install()`, so even a copy
-  on the page registers nothing off staging.
+- **The switch is not on**: no file is requested and no message action is
+  registered. On **any other host**, lookalikes included, and for a member with
+  no plan, the switch is not even asked. `STARTERS_DEBUG` cannot change that.
+  The card buttons module checks the exact hosts again in `install()`.
 - A file that fails to load, or an install that throws, leaves the inbox and
   the row as they were (one console warning). A stale mount never installs.
 
 **Proof** (unit tests, the same style as the US-004 production differential),
 in `v3/messages.test.js`:
 
-- "on thestarters.com a Brand's page adds nothing: no file, listener,
-  action, timer or install, even with the button code already on the page":
-  for both production hosts, a Brand's, a Starter's and a no-plan run give
-  equal scripts, timers, selection listeners, message actions, mounts,
-  selections and errors, with `STARTERS_DEBUG` on and the adapter, row and
-  card buttons globals planted, and nothing calls them.
-- "thestarters.com and lookalike hosts never request the card buttons for a
-  Brand, not even with STARTERS_DEBUG".
+- "with JP's switch off, a member's page on thestarters.com asks once and
+  otherwise does what a page without call requests does": for both production
+  hosts, a Brand's, a Starter's and a no-plan run give equal scripts, message
+  actions, mounts, selections, warnings and errors, with `STARTERS_DEBUG` on and
+  the adapter, row and card buttons globals planted, and nothing calls them.
+- "unless the switch says on, nothing loads and nothing installs, on staging and
+  on the live site": off, a wrong or empty answer, 401, 403, 500 and no network.
+- "hirethestarters.com and lookalikes never ask the switch and load nothing, not
+  even with STARTERS_DEBUG".
 - The staging tests: a Brand loads the adapter and the card buttons, never
   the row, and installs them as a Brand with the Schedule a call controller;
   a Starter gets them as a Starter.
@@ -2261,15 +2313,12 @@ never printed.
 ## PostHog events
 
 US-007. Six events tell the team how often suggestions show and turn into
-requests, and what Brands do with the card. Staging only: they live in
-files `v3/messages.js` loads only on the exact staging host and localhost,
-and `trackAction` refuses every other host as well.
+requests, and what Brands do with the card. They live in files `v3/messages.js`
+loads only when [JP's switch](#the-live-switch) is on.
 
-`trackAction` reuses client mode's exact host list (`clientModeAllowed`).
-When call requests go live on thestarters.com, the events stay off there
-until that check is split from client mode on purpose: adding the live
-host to `CLIENT_MODE_HOSTS` would also let client mode post cards as the
-member there.
+`trackAction` has its own exact host list, `ANALYTICS_HOSTS`: the live site, the
+staging site and localhost. It is apart from `CLIENT_MODE_HOSTS` on purpose:
+adding the live site there would also let client mode post cards as the member.
 
 ### The events
 
