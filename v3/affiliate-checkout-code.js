@@ -14,6 +14,11 @@
  *      same click, so its gate is unchanged. A button that already has a data-ms-coupon set in
  *      Webflow is left alone. Buttons added later get the code when clicked.
  *
+ * On thestarters.com the token is also kept in the ts_aff cookie on .thestarters.com, because a
+ * Brand can join and pay in the app too and app.thestarters.com cannot read this site's storage.
+ * It holds {t: token, at: first seen (ms), d: days} and ends with the token's 60 days. A ts_aff
+ * cookie that already names an affiliate is left alone.
+ *
  * With no token, no code, or a failed lookup nothing changes: checkout works as before and the
  * Brand can still type a code. Only a Stripe promotion code ID (promo_...) is ever set, so the
  * invoice carries the affiliate's code and aff-stripe-sync credits the right affiliate.
@@ -45,7 +50,11 @@
     var TOKEN_KEY = 'ts:aff:via'
     var ANSWER_KEY = 'ts:aff:code'
     var PARAMS = ['via', 'ref']
-    var KEEP_MS = 60 * 86400000
+    var KEEP_DAYS = 60
+    var KEEP_MS = KEEP_DAYS * 86400000
+    /** The hosts that can share a cookie with the app, and the domain they share. */
+    var SHARED_HOSTS = { 'www.thestarters.com': true, 'thestarters.com': true }
+    var SHARED_DOMAIN = '.thestarters.com'
     var TOKEN_RE = /^[a-z0-9-]{1,64}$/
     var PROMO_RE = /^promo_[A-Za-z0-9]{1,64}$/
 
@@ -84,7 +93,20 @@
         }
     }
 
-    /** The token in the link tracker's ts_aff cookie, or null. */
+    /** Keeps the token where the app can read it, until the 60 days that began at `at` are over. */
+    var shareToken = function (value, at) {
+        if (!SHARED_HOSTS[hostname]) return
+        try {
+            document.cookie =
+                COOKIE_NAME + '=' + encodeURIComponent(JSON.stringify({ t: value, at: at, d: KEEP_DAYS })) +
+                '; max-age=' + Math.max(0, Math.floor((at + KEEP_MS - Date.now()) / 1000)) +
+                '; path=/; domain=' + SHARED_DOMAIN + '; SameSite=Lax; Secure'
+        } catch (error) {
+            /* blocked cookies only mean the app opens checkout without the code */
+        }
+    }
+
+    /** The token in the ts_aff cookie (the link tracker's or this script's), or null. */
     var cookieToken = function () {
         try {
             var parts = String(document.cookie || '').split(';')
@@ -119,9 +141,16 @@
         if (fromCookie) return fromCookie
         var saved = readJson('localStorage', TOKEN_KEY)
         var savedToken = saved && cleanToken(saved.t)
-        if (savedToken && typeof saved.at === 'number' && Date.now() - saved.at < KEEP_MS) return savedToken
+        if (savedToken && typeof saved.at === 'number' && Date.now() - saved.at < KEEP_MS) {
+            shareToken(savedToken, saved.at)
+            return savedToken
+        }
         var fromUrl = urlToken()
-        if (fromUrl) writeJson('localStorage', TOKEN_KEY, { t: fromUrl, at: Date.now() })
+        if (fromUrl) {
+            var now = Date.now()
+            writeJson('localStorage', TOKEN_KEY, { t: fromUrl, at: now })
+            shareToken(fromUrl, now)
+        }
         return fromUrl
     }
 

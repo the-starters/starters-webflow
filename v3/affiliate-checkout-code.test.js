@@ -107,9 +107,16 @@ async function load(opts = {}) {
     }
     window.window = window
     window.STARTERS_AFF_API_BASE = opts.globalBase === undefined ? STAGING_API : opts.globalBase
+    const cookiesSet = []
     const document = {
         readyState: 'complete',
-        cookie: opts.cookie || '',
+        get cookie() {
+            return opts.cookie || ''
+        },
+        set cookie(value) {
+            if (opts.cookiesBlocked) throw new Error('blocked')
+            cookiesSet.push(value)
+        },
         querySelectorAll(selector) {
             assert.equal(selector, '[data-ms-price\\:add]')
             return Object.values(els).concat(extra).filter((el) => el.matches(selector))
@@ -139,6 +146,7 @@ async function load(opts = {}) {
         api,
         els,
         calls,
+        cookiesSet,
         listeners,
         local: window.localStorage,
         session: window.sessionStorage,
@@ -282,6 +290,57 @@ test('on the live site a failed lookup leaves checkout as it was', async () => {
         assert.equal(coupon(page.els.monthly), null)
         assert.equal(coupon(page.els.own), 'STAFFPICK')
     }
+})
+
+/** The one cookie a page set, as {name, value, attributes}. */
+function onlyCookie(page) {
+    assert.equal(page.cookiesSet.length, 1)
+    const [pair, ...attributes] = page.cookiesSet[0].split('; ')
+    const eq = pair.indexOf('=')
+    return { name: pair.slice(0, eq), value: JSON.parse(decodeURIComponent(pair.slice(eq + 1))), attributes }
+}
+
+test('on the live site the link is shared with the app in the ts_aff cookie', async () => {
+    for (const hostname of ['www.thestarters.com', 'thestarters.com']) {
+        const cookie = onlyCookie(await load({ hostname, search: '?via=Maya', globalBase: null }))
+        assert.equal(cookie.name, 'ts_aff')
+        assert.deepEqual(cookie.value, { t: 'maya', at: NOW, d: 60 })
+        assert.deepEqual(cookie.attributes, ['max-age=' + 60 * 86400, 'path=/', 'domain=.thestarters.com', 'SameSite=Lax', 'Secure'], hostname)
+    }
+})
+
+test('a link saved earlier is shared for the rest of its 60 days', async () => {
+    const at = NOW - 59 * DAY_MS
+    const page = await load({
+        hostname: 'www.thestarters.com',
+        search: '?via=jane',
+        globalBase: null,
+        local: storage({ 'ts:aff:via': JSON.stringify({ t: 'maya', at }) }),
+    })
+    const cookie = onlyCookie(page)
+    assert.deepEqual(cookie.value, { t: 'maya', at, d: 60 })
+    assert.equal(cookie.attributes[0], 'max-age=86400')
+})
+
+test('the shared cookie is read back, and one that names an affiliate is never replaced', async () => {
+    const live = { hostname: 'www.thestarters.com', globalBase: null }
+    const first = await load({ ...live, search: '?via=maya' })
+    const next = await load({ ...live, search: '?via=jane', cookie: first.cookiesSet[0].split('; ')[0] })
+    assert.deepEqual(next.calls[0].body, { via: 'maya' })
+    assert.deepEqual(next.cookiesSet, [])
+    const tracker = await load({ ...live, search: '?via=jane', cookie: tsAff({ t: 'noel', v: 'visitor-1234', at: NOW, d: 60 }) })
+    assert.deepEqual(tracker.cookiesSet, [])
+})
+
+test('no cookie without a link, or on staging, where the app could not read it', async () => {
+    assert.deepEqual((await load({ hostname: 'www.thestarters.com', globalBase: null })).cookiesSet, [])
+    assert.deepEqual((await load({ search: '?via=maya' })).cookiesSet, [])
+    assert.deepEqual((await load({ hostname: 'localhost', search: '?via=maya' })).cookiesSet, [])
+})
+
+test('blocked cookies do not stop the code at checkout', async () => {
+    const page = await load({ hostname: 'www.thestarters.com', search: '?via=maya', globalBase: null, cookiesBlocked: true })
+    assert.equal(coupon(page.els.monthly), 'promo_1MayaTest')
 })
 
 test('other hosts do nothing', async () => {
