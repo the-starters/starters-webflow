@@ -7,7 +7,7 @@ const adapterApi = require('./call-request-adapter')
 const {
   createController, install, hostAllowed, gate, mentionsTime, spot, format, inputValues, fromInputs,
   city, readMessages, readAnswer, quoteSourceAt, textMatch, callTypesFrom, openRequest, bookedCall, rowView,
-  panelUrl, selectionOf, READ_TIME_URL, SETTINGS_URLS, PANEL_FALLBACK_MS, PANEL_HEIGHT, TIP_ROOM, FROM_PANEL, TO_PANEL,
+  panelUrl, selectionOf, READ_TIME_URL, BRAND_TIMEZONE_URL, BRAND_TIMEZONE_TIMEOUT_MS, namesOtherClock, needsBrandTimezone, SETTINGS_URLS, PANEL_FALLBACK_MS, PANEL_HEIGHT, TIP_ROOM, FROM_PANEL, TO_PANEL,
   TIP_KEY_PREFIX, DISMISSED_KEY_PREFIX, LAYER_ATTRIBUTE, PANEL_MARKER, ICONS, ICON_FILES, CALENDAR_PAGE, CALL_MINUTES,
 } = row
 
@@ -265,7 +265,7 @@ function page(options = {}) {
   container.clientWidth = options.width || 1000
   const timers = new Map()
   let timerId = 0
-  const calls = { readTime: [], settings: [], bearers: [], panels: [], selectedHandlers: [], subscriptions: [], sends: [], unsubscribed: 0, warnings: [] }
+  const calls = { readTime: [], brandTimezone: [], settings: [], bearers: [], panels: [], selectedHandlers: [], subscriptions: [], sends: [], unsubscribed: 0, warnings: [] }
   const storageMap = new Map(Object.entries(options.storage || {}))
   const storage = {
     getItem: (key) => (storageMap.has(key) ? storageMap.get(key) : null),
@@ -329,6 +329,13 @@ function page(options = {}) {
     if (url === READ_TIME_URL) {
       calls.readTime.push({ body: JSON.parse(init.body), authorization: init.headers.Authorization })
       const answer = typeof options.readTime === 'function' ? options.readTime(readIndex++) : (options.readTime || json(200, AGREED))
+      if (answer instanceof Error) throw answer
+      return answer
+    }
+    // The Brand's saved timezone: the Starter's own unless a test says otherwise.
+    if (url === BRAND_TIMEZONE_URL) {
+      calls.brandTimezone.push({ method: init.method, body: JSON.parse(init.body), authorization: init.headers.Authorization })
+      const answer = typeof options.brandTimezone === 'function' ? options.brandTimezone() : json(200, { brand_tz: options.brandTimezone === undefined ? TZ : options.brandTimezone })
       if (answer instanceof Error) throw answer
       return answer
     }
@@ -589,6 +596,77 @@ test('the text match picks the newest time in the last six chat messages, in eac
   assert.equal(format(match.at, 'America/New_York'), 'Wed, 16 Dec · 6:00 PM')
   assert.equal(match.sourceAt, NOW - 2000)
   assert.equal(textMatch(chat.slice(0, 1), TZ, TZ), null)
+  // The Brand's timezone is unknown: no time, and not the Starter's older one.
+  assert.equal(textMatch(chat, TZ, ''), null)
+  // The Starter's own time never needs it.
+  assert.equal(format(textMatch(chat.slice(2), TZ, '').at, TZ), 'Fri, 18 Dec · 10:00 AM')
+})
+
+test('a message that names another clock than its sender\'s is not read', () => {
+  const winter = new Date('2027-01-05T13:00:00.000Z')
+  const summer = new Date('2027-07-06T13:00:00.000Z')
+  const other = [
+    ['Tomorrow 5pm EST works', 'Asia/Dubai'],
+    ['tomorrow at 5pm ET', 'America/Los_Angeles'],
+    ['5pm tomorrow PT?', 'America/New_York'],
+    ['How about 5 p.m. PST?', 'America/New_York'],
+    ['5pm eastern tomorrow', 'America/Chicago'],
+    ['5 p.m. eastern tomorrow', 'America/Chicago'],
+    ['Thursday 5pm Eastern Standard Time', 'Europe/Berlin'],
+    ['Thursday 17:00 GMT', 'Asia/Manila'],
+    ['5pm London time tomorrow?', 'Asia/Dubai'],
+    ['17:00 Cebu time', 'Asia/Dubai'],
+    ['5pm San Francisco time', 'Asia/Dubai'],
+    ['5pm in Berlin local time', 'Asia/Dubai'],
+    ['tomorrow at 5pm your time', 'Asia/Manila'],
+    ['5pm tomorrow, your local time', 'Asia/Manila'],
+    ['5pm in your timezone?', 'Asia/Manila'],
+    ['Your time, 5pm tomorrow?', 'Asia/Manila'],
+    ['5pm EST / 2pm PST', 'America/New_York'],
+    ['5pm uk time', 'Asia/Dubai'],
+  ]
+  for (const [text, tz] of other) assert.equal(namesOtherClock(text, winter, tz), true, text)
+  const own = [
+    ['Tomorrow at 5pm works', 'Asia/Dubai'],
+    ['tomorrow 5pm EST', 'America/New_York'],
+    ['tomorrow 5pm eastern time', 'America/Toronto'],
+    ['5pm PHT', 'Asia/Manila'],
+    ['5pm Manila time', 'Asia/Manila'],
+    ['5pm New York time', 'America/New_York'],
+    ['5pm GMT', 'Europe/London'],
+    ['5pm my time', 'Asia/Dubai'],
+    ['5pm works, thanks for your time', 'Asia/Dubai'],
+    ['5pm is a good time', 'Asia/Dubai'],
+    ['5pm, or any other time', 'Asia/Dubai'],
+    ['same time, 5pm?', 'Asia/Dubai'],
+    ['5pm works for me, let us eat after', 'Asia/Dubai'],
+    ['at 5 for a central topic', 'Asia/Dubai'],
+    ['', 'Asia/Dubai'],
+  ]
+  for (const [text, tz] of own) assert.equal(namesOtherClock(text, winter, tz), false, text)
+  // People write EST all year; the clock at that moment decides.
+  assert.equal(namesOtherClock('5pm EST', summer, 'America/New_York'), false)
+  assert.equal(namesOtherClock('5pm GMT', summer, 'Europe/London'), true)
+})
+
+test('the text match drops a time on another clock, and does not go back to an older one', () => {
+  const read = (...messages) => readMessages(messages, ME, adapterApi.parseCard).chat
+  const mine = chatMessage('m1', ME, 'Thursday 5pm?', NOW - 3000)
+  assert.equal(format(textMatch(read(mine), TZ, '').at, TZ), THURSDAY_LABEL)
+  assert.equal(textMatch(read(chatMessage('m2', ME, 'Thursday 5pm your time?', NOW - 2000), mine), TZ, TZ), null)
+  assert.equal(textMatch(read(chatMessage('b1', BRAND, 'Make it 6pm EST', NOW - 1000), mine), TZ, TZ), null)
+  assert.equal(format(textMatch(read(chatMessage('b1', BRAND, 'Thursday 11am EST', NOW - 1000), mine), TZ, 'America/New_York').at, TZ), THURSDAY_LABEL)
+  // "Works for me" has no time of its own: the Starter's stands.
+  assert.equal(format(textMatch(read(chatMessage('b1', BRAND, 'Works for me!', NOW - 1000), mine), TZ, '').at, TZ), THURSDAY_LABEL)
+})
+
+test('the Brand\'s timezone is needed only for a time the Brand wrote that can still be ahead', () => {
+  const chat = (sender, text, at) => readMessages([chatMessage('x', sender, text, at)], ME, adapterApi.parseCard).chat
+  assert.equal(needsBrandTimezone(chat(BRAND, 'tomorrow at 5pm?', NOW - 1000), NOW), true)
+  assert.equal(needsBrandTimezone(chat(ME, 'tomorrow at 5pm?', NOW - 1000), NOW), false)
+  assert.equal(needsBrandTimezone(chat(BRAND, 'Thanks!', NOW - 1000), NOW), false)
+  assert.equal(needsBrandTimezone(chat(BRAND, 'tomorrow at 5pm?', NOW - 30 * 86400000), NOW), false)
+  assert.equal(needsBrandTimezone([], NOW), false)
 })
 
 test('call types come from the Starter\'s own settings: bookable means offered', () => {
@@ -928,10 +1006,16 @@ test('read-time with no Xano bearer falls back to the text match', async () => {
   const p = page()
   p.env.getBearer = async () => ''
   p.ready()
-  p.deliver(CONVERSATION, SEED)
+  p.deliver(CONVERSATION, SEED.slice(1))
   await settle()
   assert.equal(p.lastPanelView().label, THURSDAY_LABEL)
   assert.equal(p.controller.snapshot().readTime.lastOutcome, 'text-match')
+  // The Brand's own "Thursday 5pm" needs the Brand's timezone, which cannot be
+  // asked for without a bearer.
+  p.deliver(CONVERSATION, SEED)
+  await settle()
+  assert.equal(p.lastPanelView().mode, 'default')
+  assert.equal(p.calls.brandTimezone.length, 0)
 })
 
 test('a panel that is not ready within 8 seconds gives way to the same row over the chat', async () => {
@@ -1632,8 +1716,10 @@ test('a read-time call that hangs gives up after 20 s, and a second 401 is not r
 
   const refused = page({ readTime: () => json(401, {}) })
   refused.ready()
-  refused.deliver(CONVERSATION, SEED)
+  // The Starter's own time, which needs no other request.
+  refused.deliver(CONVERSATION, SEED.slice(1))
   await settle()
+  assert.equal(refused.lastPanelView().label, THURSDAY_LABEL)
   assert.equal(refused.calls.readTime.length, 2)
   assert.deepEqual(refused.calls.bearers, [false, true])
   assert.equal(refused.controller.snapshot().readTime.lastOutcome, 'text-match')
@@ -2197,6 +2283,79 @@ test('without Send, an open request keeps Cancel and loses Change, even after a 
   rowButton(p, 'cancel').click()
   await settle()
   assert.equal(p.controller.snapshot().dialog, 'cancel')
+})
+
+test('the Brand\'s time is read on the Brand\'s saved clock, asked for once per chat', async () => {
+  const p = await overlayPage({ hostname: 'www.thestarters.com', brandTimezone: 'America/New_York', messages: [chatMessage('b1', BRAND, 'Thursday at 11am?', NOW - 1000)] })
+  assert.deepEqual(p.calls.brandTimezone, [{ method: 'POST', body: { conversation_id: CONVERSATION }, authorization: 'Bearer bearer-1' }])
+  // 11 AM in New York is 5 PM in Berlin.
+  assert.deepEqual(p.controller.snapshot().view, { mode: 'suggest', label: THURSDAY_LABEL, proposed: false })
+
+  p.deliver(CONVERSATION, [chatMessage('b2', BRAND, 'Or Friday 4am?', NOW - 500), chatMessage('b1', BRAND, 'Thursday at 11am?', NOW - 1000)])
+  await settle()
+  assert.equal(p.controller.snapshot().view.label, 'Fri, 18 Dec · 10:00 AM')
+  // Another chat has another Brand, and coming back asks nothing again.
+  p.select({ conversation: { id: OTHER_CONVERSATION }, others: [{ id: 'mem_sb_brandtwo000000000' }] })
+  p.deliver(OTHER_CONVERSATION, [chatMessage('c1', 'mem_sb_brandtwo000000000', 'Friday 4am?', NOW - 400)])
+  await settle()
+  assert.deepEqual(p.calls.brandTimezone.map((call) => call.body.conversation_id), [CONVERSATION, OTHER_CONVERSATION])
+  p.select({ conversation: { id: CONVERSATION }, others: [{ id: BRAND, name: 'Brandy' }] })
+  p.deliver(CONVERSATION, [chatMessage('b1', BRAND, 'Thursday at 11am?', NOW - 1000)])
+  await settle()
+  assert.equal(p.calls.brandTimezone.length, 2)
+  assert.equal(p.controller.snapshot().view.label, THURSDAY_LABEL)
+
+  // The picker shows the same moment on the Brand's clock.
+  rowButton(p, 'open-picker').click()
+  await settle()
+  assert.equal(p.container.querySelector('[data-starters-call-request-tz]').textContent, 'Brandy sees 11:00 AM in New York')
+})
+
+test('an unknown Brand timezone suggests nothing: null, an error, a refusal, junk or no answer', async () => {
+  const messages = [chatMessage('b1', BRAND, 'Thursday at 5pm?', NOW - 1000)]
+  const answers = [null, () => json(500, {}), () => json(403, { message: 'not_allowed' }), () => json(400, { message: 'invalid' }), () => new TypeError('network'), 'Not/AZone', 7, () => json(200, null), () => json(500, { brand_tz: TZ })]
+  for (const brandTimezone of answers) {
+    const p = await overlayPage({ hostname: 'www.thestarters.com', brandTimezone, messages })
+    assert.equal(p.controller.snapshot().view.mode, 'default', String(brandTimezone))
+    assert.equal(p.calls.brandTimezone.length, 1)
+    // The Starter still sends: an empty picker, and no guess at the Brand's clock.
+    rowButton(p, 'open-picker').click()
+    await settle()
+    assert.equal(p.controller.snapshot().picker.time, '')
+    assert.equal(p.container.querySelector('[data-starters-call-request-tz]').hasAttribute('hidden'), true)
+    // Nothing asks again in this chat.
+    p.doc.key('Escape')
+    p.deliver(CONVERSATION, [chatMessage('b2', BRAND, 'Or Friday at 5pm?', NOW - 500)].concat(messages))
+    await settle()
+    assert.equal(p.calls.brandTimezone.length, 1)
+  }
+
+  const slow = page({ hostname: 'www.thestarters.com', brandTimezone: () => new Promise(() => {}) })
+  slow.ready()
+  slow.deliver(CONVERSATION, messages)
+  await settle()
+  assert.equal(slow.lastPanelView().mode, 'default', 'no guess while it waits')
+  assert.equal(BRAND_TIMEZONE_TIMEOUT_MS, 5000)
+  assert.ok([...slow.timers.values()].some((timer) => timer.ms === 5000))
+  slow.fireTimers(BRAND_TIMEZONE_TIMEOUT_MS)
+  await settle()
+  assert.equal(slow.lastPanelView().mode, 'default')
+})
+
+test('the Brand\'s timezone is not asked for when no suggestion needs it', async () => {
+  const live = { hostname: 'www.thestarters.com' }
+  const mine = await overlayPage({ ...live, messages: [chatMessage('m1', ME, 'Thursday at 5pm?', NOW - 1000)] })
+  assert.equal(mine.controller.snapshot().view.label, THURSDAY_LABEL)
+  const plain = await overlayPage({ ...live, messages: [chatMessage('b1', BRAND, 'Thanks!', NOW - 1000)] })
+  const old = await overlayPage({ ...live, messages: [chatMessage('b1', BRAND, 'tomorrow at 5pm?', NOW - 30 * 86400000)] })
+  const noSend = await overlayPage({ ...live, canSend: false, messages: [chatMessage('b1', BRAND, 'Thursday at 5pm?', NOW - 1000)] })
+  // Staging: the AI read the chat, so the text match has nothing to do.
+  const ai = await overlayPage()
+  for (const p of [mine, plain, old, noSend, ai]) assert.equal(p.calls.brandTimezone.length, 0)
+  // Staging, when the AI could not: the text match needs it there too.
+  const fallback = await overlayPage({ readTime: json(500, {}) })
+  assert.equal(fallback.calls.brandTimezone.length, 1)
+  assert.equal(fallback.controller.snapshot().view.label, THURSDAY_LABEL)
 })
 
 test('without Send, the live site\'s text match suggests nothing either', async () => {
