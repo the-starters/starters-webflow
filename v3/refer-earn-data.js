@@ -52,6 +52,10 @@
  * code card's note offers the terms box and Get my code; that joins here with
  * POST /join {accept_terms: true} and loads the page again.
  *
+ * Someone whose account was matched to an affiliate by email alone gets the code, but
+ * /stats answers "unconfirmed" until staff confirm the person. The page then says "We're
+ * checking your account" in place of the earnings, and draws no Get paid card.
+ *
  * After the sections draw, "$[amount]", "within [X] days" and "[payout timing
  * from Program rules]" in the page's text are filled from the program rules.
  *
@@ -407,6 +411,10 @@
             }
             var stats = await post(ctx.base, 'stats', { member_token: token })
             var reply = stats.reply
+            if (reply && reply.ok === true && reply.status === 'unconfirmed') {
+                log('stats: waiting for staff to confirm the account')
+                return { state: 'ready', join: joined.reply, stats: null, unconfirmed: true }
+            }
             var ok = reply && reply.ok === true && reply.status === 'ready'
             if (!ok) log('stats failed (' + stats.status + ')')
             return { state: 'ready', join: joined.reply, stats: ok ? reply : null }
@@ -576,17 +584,29 @@
         })
     }
 
-    /** The code loaded but /stats did not: a note in place of the earnings columns. */
-    var showEarningsFailed = function () {
+    /** Notes in place of the earnings: /stats failed, or staff have not confirmed the account yet. */
+    var EARNINGS_NOTES = {
+        failed: {
+            title: 'We couldn’t load your earnings.',
+            text: 'Your code works. Your referred Brands and totals show here once they load. Try again in a moment.',
+        },
+        unconfirmed: {
+            title: 'We’re checking your account.',
+            text: 'Your code works, so you can share it now. Your Brands and earnings show here once our team has confirmed it’s you.',
+        },
+    }
+
+    /** The code loaded but there are no earnings to show: a note in place of the earnings columns. */
+    var showEarningsNote = function (note) {
         var columns = document.querySelector('.refer-earn_columns')
         if (!columns || columns.parentNode.querySelector(':scope > .refer-earn_error')) return
         var box = document.createElement('div')
         box.className = 'refer-earn_error'
         box.style.display = 'flex'
         var title = document.createElement('b')
-        title.textContent = 'We couldn’t load your earnings.'
+        title.textContent = note.title
         var text = document.createElement('p')
-        text.textContent = 'Your code works. Your referred Brands and totals show here once they load. Try again in a moment.'
+        text.textContent = note.text
         box.appendChild(title)
         box.appendChild(text)
         columns.before(box)
@@ -953,8 +973,8 @@
         afterDraw(function () {
             if (todo.rules) fillPage(todo.rules)
             if (todo.note) showNote(todo.note, ctx)
-            if (todo.earningsFailed) showEarningsFailed()
-            if (result.state === 'ready') {
+            if (todo.earningsFailed) showEarningsNote(result.unconfirmed ? EARNINGS_NOTES.unconfirmed : EARNINGS_NOTES.failed)
+            if (result.state === 'ready' && !result.unconfirmed) {
                 showPayout(ctx, result.stats, todo.earningsFailed).catch(function (error) {
                     log('Get paid card failed: ' + (error && error.message ? error.message : String(error)))
                 })
