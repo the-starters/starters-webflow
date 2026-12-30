@@ -659,12 +659,16 @@ user data). It affects:
   writes the text. The drawn card is not affected: each person sees their
   own device time.
 - **The picker**: the "`<Brand>` sees 9:00 AM in New York" line.
-- **read-time**: the row sends the Starter's zone as `brand_tz`, so a
-  Brand's "5pm" with no zone named is read in the Starter's zone.
+- **The text match**: a Brand's "5pm" is read on the Brand's saved clock, from
+  `talkjs/call-request/brand-timezone/v3` (since 2026-12-30). With no saved
+  zone the row suggests no time.
+- **read-time** (staging only): the row sends the Starter's zone as
+  `brand_tz`, so the AI reads a Brand's "5pm" with no zone named in the
+  Starter's zone.
 
-Until it is saved, the row falls back to the zone read-time says the time was
-meant in, then the open card's `brandTz`, then the Starter's own. In server
-mode JP's `send` uses the saved zone, then the one the row sends, then the
+For the picker's line, a zone the row did not ask for or does not know falls
+back to the zone read-time says the time was meant in, then the open card's
+`brandTz`, then the Starter's own (no line). In server mode JP's `send` uses the saved zone, then the one the row sends, then the
 Starter's. A card keeps the zone it was sent with. Details:
 [Data sources](#data-sources-the-brands-timezone-and-the-call-types).
 
@@ -820,12 +824,11 @@ then JP's switch.
 - [x] **The page.** Asks JP's switch, allows the live hosts, leaves the AI out
       there and sends its events there. `CLIENT_MODE_HOSTS` stays as it is:
       client mode must never post on the live site.
-- [ ] **The Brand's timezone in the suggestion.** Without the AI, a Brand's "5pm"
-      with no zone named is read in the Starter's zone, so the suggested time is
-      wrong when the two live in different zones. The Starter sees and can change
-      it before sending. JP's backend has the Brand's saved zone; the page has no
-      way to read it. See
-      [Data sources](#data-sources-the-brands-timezone-and-the-call-types).
+- [x] **The Brand's timezone in the suggestion.** A Brand's "5pm" is read on the
+      Brand's saved clock. With no saved zone, or a message that names another
+      clock ("5pm EST"), the row suggests no time and the Starter picks it. Many
+      Brands have no saved zone at first: it is saved when they open Messages
+      with the feature on. See [The suggestion](#the-suggestion).
 - [ ] **Theme to the live TalkJS app** (`LmYV8DIA`), after the page files and
       before anyone sends a live card, the staff test included: until then a card
       is plain "Call request" text with no buttons. It is live for all members at
@@ -1813,11 +1816,25 @@ members' own messages: system messages and `call_request` cards do not count.
   failure (network, timeout, any HTTP error, no bearer, a malformed answer)
   and on the "did not read" codes `ai_unavailable`, `switched_off`,
   `cap_reached`, `ai_error`, `ai_refused` and `ai_bad_answer`, the row
-  suggests the newest date and time in the last 6 chat messages, each read in
-  its sender's timezone. The chat is never blocked or told about it. A weekday
+  suggests the newest date and time in the last 6 chat messages, read in its
+  sender's timezone. The chat is never blocked or told about it. A weekday
   named on that same weekday means today until its hour has passed, then the
   same weekday next week, as in the AI's own rule. "Today at 5pm" and a date
   never move.
+- **Whose clock.** A wrong time is worse than no suggestion (JP and Kaeser,
+  2026-12-30), so the text match suggests nothing when it cannot tell:
+  - The Starter's own time is read on the Starter's clock and needs no request.
+  - A Brand's time is read on the Brand's saved clock. The row asks
+    [`brand-timezone`](MESSAGES-CALL-REQUEST-CONTRACT.md#brand-timezone-reading-the-chat)
+    once per chat, only when the newest time in the chat is the Brand's and can
+    still be ahead, and keeps the answer until the page is opened again. While it
+    waits, and when the zone is unknown, there is no suggestion.
+  - A message that names another clock than its sender's is not read: "5pm EST",
+    "5pm London time", "5pm your time". Naming the sender's own clock is fine
+    ("5pm EST" from New York), and zones that show the same time at that moment
+    count as the same. The list of names is `NAMED_CLOCKS`.
+  - The row never goes back to an older message's time, because the newer
+    message replaced it.
 - The time shows in the Starter's timezone. It is not shown when it is past,
   dismissed, or the open request's own time. A time less than 24 hours away
   still shows; sending it answers `too_soon` in the picker.
@@ -1846,19 +1863,18 @@ members' own messages: system messages and `call_request` cards do not count.
   `unavailable` and is tried again next time the picker opens. JP's `send`
   takes the types from the settings itself, so in server mode this list is
   only a hint.
-- **`brandTz`**: no existing source holds a Brand's timezone. Checked
+- **`brandTz`**: the zone the Brand's browser saved (`member/set_timezone/v3`),
+  read with `talkjs/call-request/brand-timezone/v3` when the text match needs it
+  (see [The suggestion](#the-suggestion)). No older source holds one. Checked
   read-only on 2026-12-15: `user_v3`, `brands_v3`, the legacy `brands` table,
   the booking tables (`nylas_bookings_v3` and the booking command and outbox
-  tables), the Brand's Memberstack fields and TalkJS user data. The fallback:
-  the IANA timezone read-time answers with when it differs from the
+  tables), the Brand's Memberstack fields and TalkJS user data. The picker's
+  fallback, when the row has not asked or there is none: the IANA timezone read-time answers with when it differs from the
   Starter's (the zone the time was meant in, for example "9am EST"), else,
   for Change, the open card's `brandTz`, else the Starter's own. read-time
   gets the Starter's timezone as `brand_tz`, so it reads a Brand's "5pm"
-  with no zone named in the Starter's zone.
-  This is an open issue for the owner and JP: storing the Brand's browser
-  timezone (for example at sign-in) would let read-time read the Brand's
-  "5pm" in the Brand's zone and the picker show the Brand's real time. The
-  card is not affected: it shows each person's own device time (see
+  with no zone named in the Starter's zone. The AI runs on staging only; before
+  it goes to the live site, send it the saved zone. The card is not affected: it shows each person's own device time (see
   [Time and call length](#time-and-call-length)).
 
 ### Never

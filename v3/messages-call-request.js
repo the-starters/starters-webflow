@@ -25,6 +25,10 @@
  *   ai_bad_answer), the staging test's text match picks the newest date and
  *   time from the last 6 chat messages instead. Nothing here ever blocks the
  *   chat: every failure ends in the row's own inline note or in no suggestion.
+ * - The text match suggests a time only when it knows whose clock it is on: a
+ *   Brand's time needs the Brand's saved timezone (BRAND_TIMEZONE_URL, asked
+ *   once per chat), and a message that names another clock ("5pm EST", "5pm
+ *   your time") suggests nothing. The Starter picks the time then.
  * - The AI reads the chat only on the AI_HOSTS (staging). On the live site
  *   read-time is never called and the text match is the only source.
  * - A Starter who may not send (install's canSend: false) sees the row only for
@@ -69,6 +73,9 @@
   const AI_HOSTS = Object.freeze(['the-starters-3-0.webflow.io', 'localhost', '127.0.0.1'])
   const XANO = 'https://x08a-5ko8-jj1r.n7c.xano.io'
   const READ_TIME_URL = XANO + '/api:2PphXxRT/talkjs/call-request/read-time/v3'
+  // The timezone the Brand's browser last saved, for a Starter who can send, in
+  // their own chat. { brand_tz: null } when there is none (JP, 2026-12-30).
+  const BRAND_TIMEZONE_URL = XANO + '/api:tCpV3oqd/talkjs/call-request/brand-timezone/v3'
   // The Starter's own call settings (user_v3 auth). readiness.bookable says
   // whether that call type is offered right now.
   const SETTINGS_URLS = Object.freeze({
@@ -91,6 +98,10 @@
   const PANEL_FALLBACK_MS = 8000
   const READ_TIMEOUT_MS = 20000
   const SETTINGS_TIMEOUT_MS = 15000
+  const BRAND_TIMEZONE_TIMEOUT_MS = 5000
+  // A time this far back is over on every clock ("Thursday" can still move a
+  // week), so nobody needs its timezone.
+  const OVER_EVERYWHERE_MS = 9 * 24 * 3600 * 1000
   const FOLLOW_UPS = 3
   const TEXT_MATCH_MESSAGES = 6
   const DISMISSED_LIMIT = 20
@@ -300,6 +311,89 @@
     return zonedToUtc(target.y, target.mo, target.d, clock.h, clock.mi, tz)
   }
 
+  // The clocks people name in a chat, each with one zone that keeps it. Daylight
+  // names share a line with the standard ones: people write EST all year.
+  const NAMED_CLOCKS = (() => {
+    const lines = {
+      'America/New_York': 'est edt et eastern',
+      'America/Chicago': 'cst cdt ct central',
+      'America/Denver': 'mst mdt mt mountain',
+      'America/Los_Angeles': 'pst pdt pt pacific',
+      'America/Sao_Paulo': 'brt',
+      UTC: 'utc gmt',
+      'Europe/London': 'bst uk british',
+      'Europe/Berlin': 'cet cest',
+      'Europe/Athens': 'eet eest',
+      'Europe/Moscow': 'msk',
+      'Africa/Johannesburg': 'sast',
+      'Africa/Nairobi': 'eat',
+      'Asia/Dubai': 'gst',
+      'Asia/Karachi': 'pkt',
+      'Asia/Kolkata': 'ist indian india',
+      'Asia/Singapore': 'sgt',
+      'Asia/Hong_Kong': 'hkt',
+      'Asia/Manila': 'pht philippine philippines ph',
+      'Asia/Tokyo': 'jst',
+      'Asia/Seoul': 'kst',
+      'Australia/Sydney': 'aest aedt',
+      'Pacific/Auckland': 'nzst nzdt',
+    }
+    const clocks = new Map()
+    for (const zone of Object.keys(lines)) for (const name of lines[zone].split(' ')) clocks.set(name, zone)
+    return clocks
+  })()
+  // These are words too, so they count only right after a clock time ("5pm
+  // eastern") or before "time" ("eastern time").
+  const CLOCKS_THAT_ARE_WORDS = new Set(['eastern', 'central', 'mountain', 'pacific', 'uk', 'british', 'eat', 'indian', 'india', 'philippine', 'philippines', 'ph'])
+  // "<word> time" that is no place: "any time", "my time", "a good time".
+  const NOT_A_PLACE = new Set(('a an any some what which that this the same first next last new another other every no my our his her ' +
+    'in on of at for is it and or if good great best better right perfect ideal free full part long more much enough spare extra ' +
+    'call meeting start end lead real one little short works work ok okay fine then there here')
+    .split(' '))
+
+  function isClockWord(token) {
+    return /^\d+$/.test(token) || ['am', 'pm', 'noon', 'midday'].includes(token)
+  }
+
+  // Does the message put its time on another clock than `tz`? "5pm EST" from a
+  // Starter in New York does not; "5pm London time" from one in Dubai does, and
+  // so does "your time". Zones are compared by their clock at that moment, so
+  // any zone that shows the same time is the same.
+  function namesOtherClock(message, at, tz) {
+    // "p.m." is one word here, as "pm" is.
+    const tokens = String(message || '').toLowerCase().replace(/\b([ap])\.\s?m\b\.?/g, '$1m').match(/[a-z]+|\d+/g) || []
+    const other = (zone) => offsetMs(at, zone) !== offsetMs(at, tz)
+    const home = city(tz).toLowerCase()
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i]
+      if (NAMED_CLOCKS.has(token) && (!CLOCKS_THAT_ARE_WORDS.has(token) || (i > 0 && isClockWord(tokens[i - 1])))) {
+        if (other(NAMED_CLOCKS.get(token))) return true
+        continue
+      }
+      if (token !== 'time' && token !== 'timezone') continue
+      let last = i - 1
+      while (last > 0 && ['local', 'standard', 'daylight', 'summer'].includes(tokens[last])) last -= 1
+      if (last < 0) continue
+      const word = tokens[last]
+      if (word === 'your' || word === 'ur') {
+        // "Thanks for your time" names no clock.
+        if (!(last > 0 && ['for', 'of', 'take', 'taking', 'value', 'respect', 'appreciate', 'waste', 'worth'].includes(tokens[last - 1]))) return true
+        continue
+      }
+      if (NAMED_CLOCKS.has(word)) {
+        if (other(NAMED_CLOCKS.get(word))) return true
+        continue
+      }
+      // A place: up to three words between the clock time and "time".
+      const place = []
+      for (let k = last; k >= 0 && place.length < 4 && !isClockWord(tokens[k]) && !NOT_A_PLACE.has(tokens[k]); k -= 1) place.unshift(tokens[k])
+      const start = last - place.length
+      if (!place.length || place.length > 3 || start < 0 || !(isClockWord(tokens[start]) || tokens[start] === 'in')) continue
+      if (place.join(' ') !== home) return true
+    }
+    return false
+  }
+
   // A loose check for "this message talks about when to meet". It does not
   // work out the time: a false yes costs one AI read, a false no misses a
   // suggestion, so it errs towards yes.
@@ -437,14 +531,32 @@
     return 0
   }
 
+  // The newest of the last few chat messages that has a time in it. Whether a
+  // message has one does not depend on the timezone.
+  function newestTime(chat) {
+    return chat.slice(0, TEXT_MATCH_MESSAGES).find((message) => spot(message.text, message.createdAt, 'UTC')) || null
+  }
+
   // The staging test's text match: the newest date and time in the last few
-  // chat messages, each read in its sender's timezone.
+  // chat messages, read in its sender's timezone. Null when that timezone is
+  // unknown ('') or the message names another clock: a wrong time is worse
+  // than no suggestion (JP and Kaeser, 2026-12-30). An older message's time is
+  // no answer either, because the newer one replaced it.
   function textMatch(chat, starterTz, brandTz) {
-    for (const message of chat.slice(0, TEXT_MATCH_MESSAGES)) {
-      const at = spot(message.text, message.createdAt, message.mine ? starterTz : brandTz)
-      if (at) return { at, sourceAt: message.createdAt, status: 'match', timezone: '' }
-    }
-    return null
+    const message = newestTime(chat)
+    const tz = message ? (message.mine ? starterTz : brandTz) : ''
+    if (!tz) return null
+    const at = spot(message.text, message.createdAt, tz)
+    if (namesOtherClock(message.text, at, tz)) return null
+    return { at, sourceAt: message.createdAt, status: 'match', timezone: '' }
+  }
+
+  // Would the Brand's timezone give the text match a time? Only for a time the
+  // Brand wrote that can still be ahead.
+  function needsBrandTimezone(chat, now) {
+    const message = newestTime(chat)
+    return Boolean(message) && !message.mine &&
+      spot(message.text, message.createdAt, 'UTC').getTime() + OVER_EVERYWHERE_MS > now
   }
 
   // Which call types the Starter offers right now, from the two settings
@@ -978,6 +1090,10 @@
           aiFailed: !usesAi,
           readNewestAt: 0,
           brandTz: '',
+          // The Brand's saved timezone: '' until it is known, and for good when
+          // there is none.
+          savedBrandTz: '',
+          askedBrandTz: false,
           sent: null,
           closed: new Set(),
           dismissed: loadDismissed(id),
@@ -1005,7 +1121,7 @@
     /* ---------- suggestion ---------- */
 
     function suggestionFor(state) {
-      if (state.aiFailed) return textMatch(state.chat, starterTz, brandTzOf(state))
+      if (state.aiFailed) return textMatch(state.chat, starterTz, state.savedBrandTz)
       if (!state.ai || state.ai.status === 'none' || !state.ai.at) return null
       return {
         at: state.ai.at,
@@ -1015,10 +1131,12 @@
       }
     }
 
-    // No source holds the Brand's timezone (see the wiring guide). The best
-    // guess is the timezone read-time says the agreed time was meant in;
-    // otherwise the Starter's own.
+    // The Brand's timezone for the picker: the saved one when the text match
+    // asked for it, then the timezone read-time says the agreed time was meant
+    // in, then the open card's; otherwise the Starter's own, which shows no
+    // second time. Only the saved one may read a time out of the chat.
     function brandTzOf(state, open) {
+      if (state.savedBrandTz) return state.savedBrandTz
       if (state.brandTz) return state.brandTz
       if (open && validTimeZone(open.brandTz)) return open.brandTz
       return starterTz
@@ -1107,6 +1225,24 @@
       return result
     }
 
+    // Asked once per chat, and only when the text match has a Brand's time to
+    // read. An error, a refusal, a slow answer and null all mean unknown.
+    function maybeAskBrandTimezone(state) {
+      if (!canSend || !state.aiFailed || state.askedBrandTz || !needsBrandTimezone(state.chat, now())) return
+      state.askedBrandTz = true
+      xano(BRAND_TIMEZONE_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversation_id: state.id }),
+      }, BRAND_TIMEZONE_TIMEOUT_MS).then((response) => {
+        if (destroyed) return
+        const tz = response.status === 200 && response.data ? response.data.brand_tz : null
+        if (!validTimeZone(tz)) return warn('the brand timezone is unknown')
+        state.savedBrandTz = tz
+        render()
+      }).catch(() => warn('the brand timezone read failed'))
+    }
+
     async function readTime(state) {
       state.busy = true
       state.readNewestAt = state.chat.length ? state.chat[0].createdAt : 0
@@ -1114,8 +1250,8 @@
       const response = await xano(READ_TIME_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        // brand_tz: no source holds the Brand's timezone, so the Starter's
-        // is sent (see brandTzOf and the wiring guide).
+        // brand_tz: the Starter's own. The saved one is asked for only when
+        // the text match needs it (see the wiring guide).
         body: JSON.stringify({ conversation_id: state.id, starter_tz: starterTz, brand_tz: starterTz }),
       }, READ_TIMEOUT_MS)
       if (destroyed) return
@@ -1133,6 +1269,7 @@
         stats.readTimeFailures += 1
         stats.lastOutcome = 'text-match'
         warn('read-time fell back to the text match (' + answer.why + ')')
+        maybeAskBrandTimezone(state)
       }
       state.busy = false
       if (state.again) {
@@ -1157,6 +1294,7 @@
       readTime(state).catch(() => {
         state.busy = false
         state.aiFailed = true
+        maybeAskBrandTimezone(state)
         render()
       })
     }
@@ -1174,7 +1312,10 @@
       // A request never opens again, so this also holds when the card closed
       // before the send that made it has answered.
       for (const requestId of read.ended) state.closed.add(requestId)
-      if (current && current.conversationId === id) maybeRead(state)
+      if (current && current.conversationId === id) {
+        maybeRead(state)
+        maybeAskBrandTimezone(state)
+      }
       render()
     }
 
@@ -2066,6 +2207,8 @@
     readAnswer,
     quoteSourceAt,
     textMatch,
+    namesOtherClock,
+    needsBrandTimezone,
     callTypesFrom,
     openRequest,
     bookedCall,
@@ -2077,6 +2220,8 @@
     CALL_MINUTES,
     selectionOf,
     READ_TIME_URL,
+    BRAND_TIMEZONE_URL,
+    BRAND_TIMEZONE_TIMEOUT_MS,
     SETTINGS_URLS,
     PANEL_FALLBACK_MS,
     PANEL_HEIGHT,

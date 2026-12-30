@@ -319,6 +319,22 @@ JP sets the switch in Xano: off, staff, pilot (a small group of Starters) or on.
 In the staff position a Starter on the list gets `not_allowed` for a Brand who is
 not on it.
 
+### brand-timezone (reading the chat)
+
+`talkjs/call-request/brand-timezone/v3`: on which clock did the Brand write "5pm"?
+Built by JP on 2026-12-30, for staging and the live site. The adapter does not
+call it. The Starter's row (`v3/messages-call-request.js`) does, at most once per
+chat and page load, and only when the text match found a time the Brand wrote.
+Request: `{ "conversation_id": "<TalkJS conversation id>" }`.
+
+Response: `200` with `{ "brand_tz": "Asia/Dubai" }`, the zone the Brand's browser
+last saved with `set_timezone`, or `{ "brand_tz": null }` when there is none.
+`403 not_allowed`: not a Starter who can send, or not their chat. `400 invalid`:
+a bad `conversation_id`.
+
+The page treats null, an error, a name the browser does not know and no answer
+in 5 seconds the same way: the zone is unknown, and the row suggests no time.
+
 ### send
 
 Request:
