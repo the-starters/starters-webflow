@@ -506,6 +506,9 @@
         var wrap = box.querySelector('.button_main-wrap')
         if (!wrap || typeof wrap.cloneNode !== 'function') return
         var fresh = wrap.cloneNode(true)
+        fresh.setAttribute('data-button-style', 'primary')
+        var element = fresh.querySelector('.button_main-element')
+        if (element) element.classList.remove(SMALL_BUTTON)
         wrap.replaceWith(fresh)
         var button = fresh.querySelector('button')
         var label = fresh.querySelector('.button_main-text')

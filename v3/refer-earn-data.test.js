@@ -363,7 +363,10 @@ class El {
         this.value = ''
     }
     get classList() {
-        return { contains: (name) => this.className.split(/\s+/).includes(name) }
+        return {
+            contains: (name) => this.className.split(/\s+/).includes(name),
+            remove: (name) => { this.className = this.className.split(/\s+/).filter((c) => c !== name).join(' ') },
+        }
     }
     appendChild(child) {
         child.parentNode = this
@@ -434,15 +437,18 @@ class El {
 }
 
 /** The code card with the note the page's state embed adds: title, text and a Try again that reloads. */
+const SMALL_BUTTON = 'w-variant-27ed3d18-8cbb-ccab-ea95-dfb46e9fe071'
+
 function codeCardNote(reloads) {
     const card = new El('div', 'refer-earn_code-card')
     const box = card.appendChild(new El('div', 'refer-earn_error'))
     box.appendChild(new El('b')).textContent = 'We couldn’t load your code.'
     box.appendChild(new El('p')).textContent = 'Try again in a moment.'
     const wrap = box.appendChild(new El('div', 'button_main-wrap'))
+    wrap.setAttribute('data-button-style', 'secondary')
     const clickable = wrap.appendChild(new El('div', 'clickable_wrap'))
     clickable.appendChild(new El('button', 'clickable_btn')).addEventListener('click', () => reloads.push('page Try again'))
-    const element = wrap.appendChild(new El('div', 'button_main-element'))
+    const element = wrap.appendChild(new El('div', 'button_main-element ' + SMALL_BUTTON))
     element.appendChild(new El('div', 'button_main-text')).textContent = 'Try again'
     return { card, box }
 }
@@ -516,15 +522,40 @@ test('not joined: ticking the terms and pressing Get my code joins with the term
     assert.deepEqual(page.reloads, ['reload'], 'the page loads again and draws the new code')
 })
 
+function assertSmallRetry(wrap) {
+    assert.equal(wrap.querySelector('.button_main-text').textContent, 'Try again')
+    assert.equal(wrap.getAttribute('data-button-style'), 'secondary')
+    assert.ok(wrap.querySelector('.button_main-element').classList.contains(SMALL_BUTTON))
+}
+
+test('account errors keep the small outlined retry button', async () => {
+    for (const join of [{ status: 500, body: null }, { status: 200, body: { ok: true, status: 'ready' } }]) {
+        const { root } = await earningsPage({ join }, { phase: 'after' })
+        assertSmallRetry(root.querySelector('.button_main-wrap'))
+    }
+})
+
 test('not joined: a failed join says so and can be tried again; other answers show their own note', async () => {
     const failed = await notJoinedPage([{ status: 500, body: null }, JOIN_READY])
+    const assertJoin = (disabled, label = 'Get my code') => {
+        const wrap = failed.box.querySelector('.button_main-wrap')
+        assert.equal(wrap.getAttribute('data-button-style'), 'primary')
+        assert.equal(wrap.querySelector('.button_main-element').classList.contains(SMALL_BUTTON), false)
+        assert.equal(wrap.querySelector('.button_main-text').textContent, label)
+        assert.equal(failed.button().disabled, disabled)
+        assert.equal(wrap.getAttribute('aria-disabled'), disabled ? 'true' : null)
+        assert.equal(wrap.style.opacity, disabled ? '0.5' : '')
+    }
+    assertJoin(true)
     failed.checkbox().checked = true
     await failed.checkbox().fire('change')
-    await failed.button().fire('click')
+    assertJoin(false)
+    const pending = failed.button().fire('click')
+    assertJoin(true, 'Creating your code…')
+    await pending
+    assertJoin(false)
     assert.match(failed.box.text(), /Something went wrong\. Try again in a minute\./)
     assert.deepEqual(failed.reloads, [])
-    assert.equal(failed.button().disabled, false, 'Get my code works again')
-    assert.equal(failed.box.querySelector('.button_main-text').textContent, 'Get my code')
     await failed.button().fire('click')
     assert.deepEqual(failed.reloads, ['reload'])
 
@@ -686,7 +717,7 @@ function pageStates(window, document, root, { phase, timing }) {
             await new Promise((resolve) => setTimeout(resolve, 30))
             assert.deepEqual(before, [0, false, false])
         }
-        if (R.D === 'error') assert.equal(noteReads, 1)
+        if (R.D === 'error') assert.equal(noteReads, R.accountMessage ? 1 : 0)
         else {
             assert.equal(draws, 1)
             assert.equal(text.nodeValue, 'You earn $300')
@@ -948,6 +979,7 @@ test('Get paid: a failed read shows a note and Try again, which reads again', as
     assert.equal(page.part('[data-re-payout-row="form"]').hidden, true, 'no field while we don’t know what is on file')
     assert.equal(page.card.hasAttribute('data-re-payout-attention'), false)
 
+    assertSmallRetry(page.wrapOf('re-payout-retry'))
     await page.buttonOf('re-payout-retry').fire('click')
     assert.equal(page.payoutCalls().length, 2)
     assert.equal(page.part('[data-re-payout-row="form"]').hidden, false)
