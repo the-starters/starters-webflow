@@ -32,10 +32,13 @@ function load(answers = {}, opts = {}) {
     if (opts.dom) {
         document.createElement = (tag) => new FakeNode(tag)
         document.createTextNode = (text) => new FakeNode('#text', text)
+        document.getElementById = () => null
+        document.head = new FakeNode('head')
+        document.body = opts.body
     }
     if (opts.globalBase) window.STARTERS_AFF_API_BASE = opts.globalBase
     vm.runInNewContext(source, { window, document, console, setTimeout, Promise, Date, JSON, encodeURIComponent, URLSearchParams })
-    return { api: window.StartersAffiliateJoin, calls, window, storage }
+    return { api: window.StartersAffiliateJoin, calls, window, storage, document }
 }
 
 /** Just enough of a DOM element for the script's el() helper, to check what a view draws. */
@@ -53,7 +56,9 @@ class FakeNode {
     getAttribute(name) {
         return name in this.attrs ? this.attrs[name] : null
     }
-    addEventListener() {}
+    addEventListener(name, handler) {
+        this['on' + name] = handler
+    }
     appendChild(child) {
         this.children.push(child)
         return child
@@ -331,6 +336,58 @@ test('the pop-up links the share kit when set, and drops the offer when the rule
     assert.equal(kit.getAttribute('href'), '/refer-earn')
     assert.equal(kit.textContent, 'Open your share kit→')
     assert.equal(byTag(root, 'p')[0].textContent, 'Share your code with Brands that hire freelancers. When a Brand signs up with it and pays, you earn a reward.')
+})
+
+for (const [name, label, pageClass, popupClass] of [
+    ['signedOut', 'Log in', 'aj-btn', 'aj-btn aj-primary'],
+    ['noCode', 'Try again', 'aj-btn', 'aj-btn aj-outline'],
+    ['error', 'Try again', 'aj-btn aj-secondary', 'aj-btn aj-outline'],
+]) {
+    test(name + ' keeps the page button and uses the pop-up style', () => {
+        const { api } = load({}, { dom: true })
+        for (const [mode, expected] of [['page', pageClass], ['popup', popupClass]]) {
+            const nodes = api.buildView({ name }, { mode, onRetry() {} })
+            const button = nodes.flatMap((node) => byClass(node, 'aj-btn')).find((node) => node.textContent === label)
+            assert.equal(button.className, expected)
+        }
+    })
+}
+
+test('invite keeps its button style through acceptance and code creation on the page and in the pop-up', () => {
+    const { api } = load({}, { dom: true })
+    for (const [mode, expected] of [['page', 'aj-btn'], ['popup', 'aj-btn aj-primary']]) {
+        const nodes = api.buildView({ name: 'invite', rules: RULES }, { mode, onJoin() {} })
+        const [box] = nodes.flatMap((node) => byTag(node, 'input'))
+        const [button] = nodes.flatMap((node) => byTag(node, 'button'))
+        assert.equal(button.textContent, 'Get my code')
+        assert.equal(button.getAttribute('disabled'), '')
+        assert.equal(button.className, expected)
+        box.checked = true
+        box.onchange()
+        assert.equal(button.disabled, false)
+        assert.equal(button.className, expected)
+        button.onclick()
+        assert.equal(button.textContent, 'Creating your code…')
+        assert.equal(button.disabled, true)
+        assert.equal(button.className, expected)
+    }
+})
+
+test('the injected terms checkbox rule overrides the site input reset', () => {
+    const body = new FakeNode('div')
+    body.nodeType = 1
+    body.matches = (selector) => selector === '[data-aff-join]'
+    body.setAttribute('data-aff-join', 'popup')
+    const dialog = new FakeNode('dialog')
+    dialog.hasAttribute = (name) => dialog.getAttribute(name) !== null
+    body.closest = () => dialog
+    const { document } = load({}, { dom: true, body })
+    const css = document.head.children[0].textContent
+    const rule = css.match(/\.aff-join \.aj-terms input\{([^}]+)\}/)[1]
+    assert.match(rule, /(?:^|;)appearance:auto\s*!important/)
+    assert.match(rule, /-webkit-appearance:auto\s*!important/)
+    assert.match(rule, /height:18px\s*!important/)
+    assert.match(css, /\.aff-join--popup \.aj-terms input\{accent-color:var\(--aj-ink\)/)
 })
 
 test('the page keeps its own layout, and other pop-up states sit in the same columns', () => {

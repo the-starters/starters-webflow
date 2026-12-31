@@ -423,7 +423,8 @@
         '.aff-join .aj-btn.aj-secondary:hover{background:var(--aj-bg)}',
         '.aff-join .aj-btn:focus-visible,.aff-join input:focus-visible{outline:3px solid #77a2ab;outline-offset:2px}',
         '.aff-join .aj-terms{display:flex;gap:10px;align-items:flex-start;color:var(--aj-muted);font-size:15px}',
-        '.aff-join .aj-terms input{margin:3px 0 0;width:18px;height:18px;accent-color:var(--aj-accent);flex:none}',
+        '.aff-join .aj-terms input{margin:3px 0 0;width:18px;height:18px!important;-webkit-appearance:auto!important;appearance:auto!important;accent-color:var(--aj-accent);flex:none}',
+        '.aff-join--popup .aj-terms input{accent-color:var(--aj-ink)}',
         '.aff-join .aj-card{border:1px solid var(--aj-line);background:var(--aj-bg);border-radius:16px;padding:18px;display:flex;flex-direction:column;gap:12px}',
         '.aff-join .aj-label{font-size:13px;font-weight:600;color:var(--aj-soft)}',
         '.aff-join .aj-code{font-family:ui-monospace,Menlo,monospace;font-size:32px;font-weight:700;letter-spacing:.08em;color:var(--aj-ink);word-break:break-all}',
@@ -467,10 +468,10 @@
         '.aff-join .aj-value--code{font-size:20px;font-weight:500;line-height:1.3;letter-spacing:.02em}',
         '.aff-join .aj-btn.aj-outline{flex:none;min-height:0;padding:9px 12px;border-radius:4px;border:1.25px solid var(--aj-ink);background:#fff;',
         'color:var(--aj-ink);font-family:inherit;font-size:13px;font-weight:500;line-height:1}',
-        '.aff-join .aj-btn.aj-outline:hover{background:var(--aj-ink);color:#fff}',
+        '.aff-join .aj-btn.aj-outline:hover:not(:disabled){background:var(--aj-ink);color:#fff}',
         '.aff-join .aj-btn.aj-primary{min-height:0;padding:16px 20px;border-radius:4px;background:var(--aj-ink);color:#fff;font-family:inherit;font-size:14px;',
         'font-weight:700;line-height:1.2;letter-spacing:.28px;text-transform:uppercase}',
-        '.aff-join .aj-btn.aj-primary:hover{background:#000;color:#fff}',
+        '.aff-join .aj-btn.aj-primary:hover:not(:disabled){background:#000;color:#fff}',
         '.aff-join .aj-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}',
         '@media (max-width:860px){.aff-join .aj-v2{flex-direction:column;min-height:0}.aff-join .aj-offer{flex:none}',
         '.aff-join .aj-body{flex:none;padding:56px 24px 28px}.aff-join .aj-offer{padding:28px 24px}',
@@ -568,11 +569,11 @@
         loading: function () {
             return [el('p', { className: 'aj-status' }, ['Loading…'])]
         },
-        signedOut: function () {
+        signedOut: function (view, ctx) {
             return [
                 heading('Refer Brands, get paid'),
                 el('p', null, ['Log in to your Starter account to get your referral code and link.']),
-                el('a', { className: 'aj-btn', href: loginHref() }, ['Log in']),
+                el('a', { className: ctx.mode === 'popup' ? 'aj-btn aj-primary' : 'aj-btn', href: loginHref() }, ['Log in']),
             ]
         },
         invite: function (view, ctx) {
@@ -583,7 +584,7 @@
             var terms = ctx.termsUrl
                 ? el('label', { className: 'aj-terms', for: 'aff-join-terms' }, [box, el('span', null, ['I agree to the ', el('a', { href: ctx.termsUrl, target: '_blank', rel: 'noopener' }, ['Friends of The Starters terms']), '.'])])
                 : el('label', { className: 'aj-terms', for: 'aff-join-terms' }, [box, el('span', null, ['I agree to the Friends of The Starters terms.'])])
-            var button = el('button', { type: 'button', className: 'aj-btn', disabled: true }, ['Get my code'])
+            var button = el('button', { type: 'button', className: ctx.mode === 'popup' ? 'aj-btn aj-primary' : 'aj-btn', disabled: true }, ['Get my code'])
             var status = el('p', { className: 'aj-status', role: 'status', 'aria-live': 'polite' })
             box.addEventListener('change', function () {
                 button.disabled = !box.checked
@@ -640,7 +641,7 @@
             ]
         },
         noCode: function (view, ctx) {
-            var button = el('button', { type: 'button', className: 'aj-btn' }, ['Try again'])
+            var button = el('button', { type: 'button', className: ctx.mode === 'popup' ? 'aj-btn aj-outline' : 'aj-btn' }, ['Try again'])
             button.addEventListener('click', function () {
                 button.disabled = true
                 button.textContent = 'Creating your code…'
@@ -661,7 +662,7 @@
             return [heading('We need to check one thing'), el('p', null, ['A referral account already uses your email. We will check it and email you.'])]
         },
         error: function (view, ctx) {
-            var button = el('button', { type: 'button', className: 'aj-btn aj-secondary' }, ['Try again'])
+            var button = el('button', { type: 'button', className: ctx.mode === 'popup' ? 'aj-btn aj-outline' : 'aj-btn aj-secondary' }, ['Try again'])
             button.addEventListener('click', ctx.onRetry)
             var text = view.reason === 'rate_limited' ? 'Too many tries. Wait a minute, then try again.' : 'Something went wrong. Try again in a minute.'
             return [heading('That did not work'), el('p', null, [text]), button]
