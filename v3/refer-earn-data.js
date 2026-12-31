@@ -456,9 +456,13 @@
     }
 
     var afterDraw = function (fn) {
-        // the page's state embed adds its error notes on DOMContentLoaded; run after it
-        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { setTimeout(fn, 0) })
-        else setTimeout(fn, 0)
+        // After R.flush(), Page states has left "loading" if its DOMContentLoaded
+        // listener already ran. Interactive alone can mean either side of that event.
+        var main = document.readyState === 'interactive' && document.querySelector('.main-wrapper')
+        var schedule = function () { setTimeout(fn, 0) }
+        if (document.readyState === 'loading' || (main && main.getAttribute('data-re-state') === 'loading')) {
+            document.addEventListener('DOMContentLoaded', schedule, { once: true })
+        } else schedule()
     }
 
     var fillPage = function (rules) {
@@ -502,6 +506,9 @@
         var wrap = box.querySelector('.button_main-wrap')
         if (!wrap || typeof wrap.cloneNode !== 'function') return
         var fresh = wrap.cloneNode(true)
+        fresh.setAttribute('data-button-style', 'primary')
+        var element = fresh.querySelector('.button_main-element')
+        if (element) element.classList.remove(SMALL_BUTTON)
         wrap.replaceWith(fresh)
         var button = fresh.querySelector('button')
         var label = fresh.querySelector('.button_main-text')
